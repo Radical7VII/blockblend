@@ -34,7 +34,8 @@ def rotation_from_xzy_euler(euler_xyz: Vec3) -> List[float]:
     """
     bx, by, bz = float(euler_xyz[0]), float(euler_xyz[1]), float(euler_xyz[2])
     deg = math.degrees
-    return [deg(bx), deg(-bz), deg(by)]
+    # + 0.0 规整 -0.0 -> 0.0，避免输出里出现负零
+    return [deg(bx) + 0.0, deg(-bz) + 0.0, deg(by) + 0.0]
 
 
 def cube_size_from_dims(dims: Vec3, scale: float) -> List[float]:

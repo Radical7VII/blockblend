@@ -32,7 +32,9 @@ function respond(status: string, json: unknown): string {
 
 export class BlockBlendServer {
   private server: NetServer | null = null;
-  constructor(private net: NetModule, private cb: ServerCallbacks) {}
+  private net: NetModule;
+  private cb: ServerCallbacks;
+  constructor(net: NetModule, cb: ServerCallbacks) { this.net = net; this.cb = cb; }
 
   start(port: number, host = '127.0.0.1'): Promise<void> {
     return new Promise((resolve, reject) => {
