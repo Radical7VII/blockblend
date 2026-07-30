@@ -20,6 +20,7 @@ class MockCube {
   }
   addTo(parent, idx) { this.parent = parent; return this; }
   init() { return this; }
+  extend(data) { Object.assign(this, data); return this; }
   remove() { cubes.delete(this.uuid); }
 }
 class MockGroup {
@@ -41,7 +42,7 @@ globalThis.Format = { id: 'bedrock' };
 globalThis.Undo = {
   initEdit() {}, finishEdit() {}, cancelEdit() {},
 };
-globalThis.Canvas = { updateView() {} };
+globalThis.Canvas = { updateAll() {}, updateView() {} };
 globalThis.Blockbench = { showQuickMessage() {} };
 // Cube.all 是 getter
 Object.defineProperty(MockCube, 'all', { get: () => [...cubes.values()] });

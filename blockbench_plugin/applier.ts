@@ -37,7 +37,7 @@ class Applier {
       this.applyCubes(diff);
       this.lastPayload = payload;
       Undo.finishEdit('BlockBlend sync');
-      Canvas.updateView({ elements: Cube.all, element_aspects: { geometry: true } });
+      Canvas.updateAll();
       return {
         ok: true,
         applied: {
@@ -121,11 +121,15 @@ class Applier {
   private updateCube(c: CubePayload) {
     const cube = this.cubeNodes[c.id];
     if (!cube) { this.addCube(c); return; }
-    cube.name = c.name;
-    cube.from = [...c.origin] as [number, number, number];
-    cube.to = [c.origin[0] + c.size[0], c.origin[1] + c.size[1], c.origin[2] + c.size[2]];
-    cube.origin = [...c.pivot] as [number, number, number];
-    cube.rotation = [...c.rotation] as [number, number, number];
+    // 用 extend() 批量应用属性，这是 Blockbench 内部标准更新路径，
+    // 会触发几何重算；直接逐个赋值 cube.from=... 只改数据不刷新 mesh。
+    cube.extend({
+      name: c.name,
+      from: [...c.origin] as [number, number, number],
+      to: [c.origin[0] + c.size[0], c.origin[1] + c.size[1], c.origin[2] + c.size[2]],
+      origin: [...c.pivot] as [number, number, number],
+      rotation: [...c.rotation] as [number, number, number],
+    });
     const want = this.boneNodes[c.bone];
     if (want && cube.parent !== want) cube.addTo(want, 0);
   }
