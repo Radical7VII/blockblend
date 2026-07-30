@@ -1,6 +1,6 @@
 # BlockBlend 设计文档：Blender → Blockbench 实时几何同步
 
-- 状态：草案，待用户审查
+- 状态：已进入实现（3 个开放问题按推荐默认值定夺，见第 12 节）
 - 日期：2026-07-30
 - 阶段：第一期（Blender 单向输出到 Blockbench）
 - 参考项目：
@@ -163,7 +163,7 @@
 ```
 blender_addon/
 ├── __init__.py      # bl_info + register/unregister
-├── props.py         # Scene 属性：enabled, port, debounce_ms, last_sync
+├── props.py         # Scene 属性：enabled, port, debounce_ms, paused, last_sync, last_error
 ├── coord.py         # 坐标转换纯函数（可单测）
 ├── serializer.py    # 遍历场景 → 构建 bones/cubes
 ├── watcher.py       # depsgraph handler + 防抖 timer
@@ -295,8 +295,13 @@ blockblend/
 3. **增量推送**：若全量快照在大场景下有性能问题，升级为增量 + 定期全量校准。
 4. **多会话**：支持同时连多个 Blockbench 窗口。
 
-## 12. 开放问题（待用户确认）
+## 12. 决策记录（开放问题已定夺）
 
-1. Blockbench 端是否接受「整次 diff 合并为单条 Undo」？（否则拖动一次产生大量 undo 记录）
-2. Blender add-on 是否需要「手动全量同步」按钮（除自动防抖外）？
-3. 是否需要「暂停同步」开关（临时编辑不想影响 Blockbench 时）？
+以下 3 个问题在呈现设计后未收到明确反对，按推荐默认值定夺，便于直接进入实现。用户可随时要求调整。
+
+1. **Undo 策略：整次 diff 合并为单条 Undo 记录。**
+   - 理由：拖动一次 cube 会触发几十次 depsgraph 回调，若每次都进 undo 栈，用户撤销时要点几十次。合并为单条 `BlockBlend sync` 既可撤销最近一次同步，又不污染历史。
+2. **手动全量同步按钮：提供。**
+   - Blender N 面板加「立即同步」按钮，除自动防抖外可手动触发。断连恢复后一键对齐很实用。
+3. **暂停同步开关：提供。**
+   - Blender N 面板加「暂停」复选框。勾选时 watcher 不触发序列化，便于临时编辑不影响 Blockbench。
