@@ -8,16 +8,15 @@ bl_info = {
     "category": "Import-Export",
 }
 
-from . import props, watcher, ui
-
-
 def register():
+    from . import props, watcher, ui
     props.register()
     ui.register()
     watcher.register()
 
 
 def unregister():
+    from . import props, watcher, ui
     watcher.unregister()
     ui.unregister()
     props.unregister()
