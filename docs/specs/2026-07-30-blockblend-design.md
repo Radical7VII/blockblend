@@ -1,0 +1,302 @@
+# BlockBlend 设计文档：Blender → Blockbench 实时几何同步
+
+- 状态：草案，待用户审查
+- 日期：2026-07-30
+- 阶段：第一期（Blender 单向输出到 Blockbench）
+- 参考项目：
+  - [blockbench-mcp-plugin](https://github.com/jasonjgardner/blockbench-mcp-plugin) — Blockbench 内起 HTTP server 的可行路径与 UI 注册模式
+  - [mcblend](https://github.com/Nusiq/mcblend) — Blender↔Bedrock 坐标转换、骨骼映射、Bedrock 格式约束
+
+## 1. 目标与非目标
+
+### 目标
+- 在 Blender 中对 mesh/empty 的增删改、变换、重命名，能近实时（≤200ms 体感延迟）反映到 Blockbench 的 Bedrock 模型中。
+- 支持大型场景（500+ cube）。
+- 仅依赖各软件原生运行时：Blender 用自带 Python（无第三方包），Blockbench desktop 用其内置 Node `net` 模块。
+- 协议简单、无状态、易调试。
+
+### 非目标（第一期）
+- 贴图、UV、材质、颜色的同步。
+- Blockbench → Blender 的反向同步（第二期）。
+- 动画同步。
+- 多窗口/多会话并发同步。
+- 自动安装配置（用户手动装两个插件）。
+
+## 2. 已确认的决策
+
+| 维度 | 决定 |
+|---|---|
+| 模型类型 | 方块/箱体，**Bedrock** 格式 |
+| 同步时机 | 逐操作实时 + 防抖 80ms |
+| 映射范围 | 同步整个场景 |
+| cube 识别 | 每个 mesh 对象 = 一个 cube（取 bounding box） |
+| 坐标单位 | 1 Blender unit = 1 block |
+| 旋转处理 | 物体变换直接映射（允许任意欧拉角） |
+| 传输方向 | Blockbench 起 HTTP server，Blender 主动 POST |
+| 贴图 | 第一期不同步 |
+| 骨骼策略 | **用 Empty（空物体）作为骨骼代理**；无 Empty 父级的 cube 归入默认根骨骼 `bb_root` |
+
+## 3. 总体架构
+
+```
+┌─────────────────────┐     HTTP POST (loopback)      ┌──────────────────────────┐
+│   Blender (add-on)  │ ───────────────────────────►  │  Blockbench (plugin)     │
+│                     │  JSON { bones, cubes, ... }   │                          │
+│  depsgraph 监听     │                               │  net server (:32456)     │
+│  → 防抖 80ms        │  ◄─────────────────────────  │  → diff by id            │
+│  → 序列化快照       │     200 OK / 错误码           │  → 增删改 Group/Cube     │
+│  → urllib POST      │                               │  → 单次 Undo 记录        │
+└─────────────────────┘                               └──────────────────────────┘
+```
+
+- Blender 是唯一的主动推送方。
+- 传输是**全量快照**：每次推送当前场景的完整 bones+cubes 列表，Blockbench 端按 id 做 diff 决定增删改。无增量状态机、无漂移。
+
+### 为何选全量快照而非增量事件
+
+- **简单可靠**：Blender 端无影子状态、无失序恢复、无断连重连协议。
+- **永不漂移**：每次推送就是当前真实状态，出 bug 时一眼定位。
+- **性能足够**：500 cube 的 JSON 约 50KB，本地 loopback 传输 <5ms，Blockbench 按 id diff 重建约几十 ms，防抖 80ms 聚合后用户无感知。
+- **可演进**：若后期真有性能瓶颈，Blockbench 端的 diff 逻辑可直接复用，升级为增量推送。
+
+## 4. 传输协议
+
+### 4.1 请求
+
+- 方法：`POST`
+- 路径：`/sync`
+- 地址：`http://127.0.0.1:<port>/sync`（默认端口 `32456`）
+- Content-Type：`application/json; charset=utf-8`
+- Body：
+
+```json
+{
+  "protocol": "blockblend",
+  "version": 1,
+  "source": "blender",
+  "scene_id": "<blend 文件名或 'untitled'>",
+  "scale": 1.0,
+  "bones": [
+    {
+      "id": "bb_root",
+      "name": "bb_root",
+      "parent": null,
+      "pivot": [0.0, 0.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "<blender obj uuid>",
+      "name": "<对象名>",
+      "parent": "bb_root",
+      "pivot": [0.0, 8.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0]
+    }
+  ],
+  "cubes": [
+    {
+      "id": "<blender obj uuid>",
+      "name": "<对象名>",
+      "bone": "<所属 bone id>",
+      "origin": [-8.0, 0.0, -8.0],
+      "size": [16.0, 8.0, 16.0],
+      "pivot": [0.0, 4.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "inflate": 0.0
+    }
+  ]
+}
+```
+
+### 4.2 字段语义
+
+- `id`：稳定标识，使用 Blender 对象的 `obj.uuid`。跨重命名保持映射。`bb_root` 为保留的虚拟根骨骼 id。
+- `scene_id`：用于 Blockbench 判断是否同一场景切换（切换场景时触发全量重建）。
+- `scale`：Blender unit → block 的比例，默认 1.0。序列化时已乘入坐标，接收端无需再乘。
+- `bone.parent`：父 bone 的 id，`null` 表示挂到 `bb_root`。
+- `cube.bone`：所属骨骼 id（取最近的 Empty 祖先；无则 `bb_root`）。
+- `origin`：Bedrock cube 的最小角点（已转 Bedrock 坐标系）。
+- `size`：Bedrock cube 的尺寸 `[sx, sy, sz]`。
+- `pivot`：旋转中心（Bedrock 坐标系）。
+- `rotation`：欧拉角，单位**度**，`[rx, ry, rz]`。
+- `inflate`：膨胀量，首期恒为 0.0，预留。
+
+### 4.3 响应
+
+- 成功：`200 OK`，body `{"ok": true, "applied": {"bones": N, "cubes": M}}`
+- 协议不匹配：`400`
+- server 内部错误：`500`，body `{"ok": false, "error": "..."}`
+
+### 4.4 健康检查
+
+- `GET /health` → `200 {"ok": true}`，供 Blender 探测连接状态。
+
+## 5. 坐标转换规则（Blender → Bedrock）
+
+借鉴 mcblend 已验证的方法。Blender 默认 Z-up 右手系，Bedrock Y-up。
+
+| 量 | 转换 |
+|---|---|
+| 任意向量 `[x, y, z]` | 重排为 `[x, z, y]`（mcblend 的 `.xzy`） |
+| bone/cube pivot（位置） | 对象 `matrix_world` 的 translation，取 `.xzy` |
+| bone/cube rotation | `matrix_world.to_euler('XZY')` → 取分量 `[x, z, y]` → 翻 Y 符号 `* [1, -1, 1]` → 弧度转角度 |
+| cube size | 对象 `dimensions`（world space，已含父级缩放）取 `.xzy`，再乘 `scale` |
+| cube origin | `pivot - size / 2` |
+
+### 嵌套层级
+
+- Empty 可作为另一个 Empty 的子对象，形成 bone 层级。bone 的 pivot/rotation 取其相对世界坐标（Blockbench 的 Group pivot 本就是世界坐标语义）。
+- mesh 的 `bone` 字段 = 沿 parent 链向上找到的第一个 Empty 的 id；找不到则 `bb_root`。
+
+### 单位与取整
+
+- `1 Blender unit = 1 block`。Bedrock 的 `size` 字段接受小数，首期**不强制取整**，保留几何精度。
+- 若用户希望像素对齐，可在后续版本加「取整」开关。
+
+## 6. Blender add-on 设计
+
+### 6.1 技术约束
+- 纯 Python，Blender 自带解释器。
+- 零第三方依赖：仅用 `urllib.request`、`json`、`threading`、`bpy`、`mathutils`。
+
+### 6.2 模块划分
+
+```
+blender_addon/
+├── __init__.py      # bl_info + register/unregister
+├── props.py         # Scene 属性：enabled, port, debounce_ms, last_sync
+├── coord.py         # 坐标转换纯函数（可单测）
+├── serializer.py    # 遍历场景 → 构建 bones/cubes
+├── watcher.py       # depsgraph handler + 防抖 timer
+├── client.py        # HTTP POST（子线程）
+└── ui.py            # N 面板
+```
+
+### 6.3 关键流程
+
+1. **监听**：注册 `bpy.app.handlers.depsgraph_update_post`，回调中检查变更对象是否为 MESH/EMPTY，是则标记 dirty 并（重新）启动防抖 timer。
+2. **防抖**：用 `bpy.app.timers.register`，间隔 `debounce_ms`（默认 80ms）。timer 触发时若仍 dirty，执行序列化；否则取消。
+3. **序列化**（主线程，必须）：遍历 `bpy.context.scene.objects`，分类为 Empty（→bone）和 MESH（→cube），计算坐标，输出协议 JSON。
+4. **发送**（子线程）：`urllib.request.urlopen` POST，超时 1s。失败静默，更新 `last_sync` 状态为失败。
+5. **状态回写**：成功/失败写入 Scene 属性，UI 面板显示。
+
+### 6.4 注意事项
+- 访问 bpy 数据**必须**在主线程；序列化在主线程完成后，把纯 dict 丢给子线程发送。
+- depsgraph 回调非常高频（拖动时每帧多次），防抖是硬需求。
+- 发送失败不应弹窗（会刷屏），仅更新面板状态指示。
+- 只处理 `obj.type in ('MESH', 'EMPTY')`，跳过 curve/camera/light/armature 等。
+- 检测 parent 循环，跳过环上的对象。
+
+## 7. Blockbench plugin 设计
+
+### 7.1 技术约束
+- TypeScript，用 Bun 构建为单文件 `dist/blockblend.js`。
+- 依赖：`blockbench-types`（dev）、无运行时第三方依赖。
+- 复用 blockbench-mcp-plugin 的 `requireNativeModule("net")` 模式起 TCP server。
+
+### 7.2 模块划分
+
+```
+blockbench_plugin/
+├── index.ts         # BBPlugin.register
+├── server.ts        # net TCP server + 极简 HTTP 解析
+├── diff.ts          # 新旧快照 diff（纯函数，可单测）
+├── applier.ts       # 调用 Blockbench API 应用 diff
+├── types.ts         # 协议 TypeScript 类型
+├── package.json
+└── tsconfig.json
+```
+
+### 7.3 server
+- `requireNativeModule("net")` 创建 TCP server，监听 `127.0.0.1:32456`。
+- 手写极简 HTTP：读 Content-Length，截 body，路由 `POST /sync`、`GET /health`。
+- 不引入完整 HTTP 框架，保持轻量。
+
+### 7.4 diff 逻辑（纯函数）
+输入：上一次应用的快照 `prev`（按 id 索引）、新快照 `next`。输出：
+- `bones.added/removed/updated`
+- `cubes.added/removed/updated`
+
+判定 updated 的条件：比较 name/bone/origin/size/pivot/rotation 字段，任一变化即更新（可用字段拼接的 hash 快速比较）。
+
+### 7.5 applier（应用变更到 Blockbench）
+- **格式检查**：若 `Format.id !== 'bedrock'`，提示用户切换格式后跳过应用（避免污染其他格式项目）。
+- **顺序**：先处理 bones（added → 建 Group，updated → 改属性，removed → 连同子级删除），再处理 cubes。
+- **bone → Group**：`new Group({ name, origin: pivot, rotation })`；parent 通过 `parent` 字段查找已建 Group。
+- **cube → Cube**：`new Cube({ name, from, to, rotation, origin })`；`from = origin`，`to = origin + size`；`addTo: boneGroup`。
+- **removed**：`cube.remove()` / `group.remove()`。
+- **Undo**：整个 diff 包进单次 `Undo.initEdit({...})` / `Undo.finishEdit('BlockBlend sync')`，避免拖动一次产生几百条 undo。
+- **scene_id 变化**：若 `scene_id` 与上次不同，先清空再全量应用。
+
+### 7.6 设置
+- 在 Blockbench Settings 注册「BlockBlend 端口」（默认 32456）。
+- 状态栏小图标显示连接/上次同步。
+
+## 8. 错误处理与边界
+
+| 情况 | 处理 |
+|---|---|
+| Blockbench 未启动 / server 未开 | Blender POST 失败静默，面板显示「未连接」，不弹窗 |
+| Blender 未推送 | Blockbench 正常待命 |
+| 非 mesh/empty 对象 | 序列化跳过 |
+| cube bbox 非整数 | 保留小数 |
+| 嵌套 Empty + mesh 混合 | Empty 链为 bone 层级；mesh 归属最近 Empty 祖先 |
+| parent 循环 | 序列化时检测并跳过环 |
+| 当前 Blockbench 格式非 Bedrock | 提示并跳过应用，不报错 |
+| 协议 version 不匹配 | 返回 400，Blender 端日志记录 |
+| 发送超时 | 1s 超时，丢弃本次，等待下次防抖触发 |
+
+## 9. 项目结构
+
+```
+blockblend/
+├── blender_addon/
+│   ├── __init__.py
+│   ├── props.py
+│   ├── coord.py
+│   ├── serializer.py
+│   ├── watcher.py
+│   ├── client.py
+│   └── ui.py
+├── blockbench_plugin/
+│   ├── index.ts
+│   ├── server.ts
+│   ├── diff.ts
+│   ├── applier.ts
+│   ├── types.ts
+│   ├── package.json
+│   └── tsconfig.json
+├── protocol/
+│   └── schema.json          # 协议 JSON Schema（双端参考）
+├── tests/
+│   ├── test_coord.py        # 坐标转换单测（纯 Python，离 Blender）
+│   ├── test_serializer.py   # 序列化快照测试
+│   └── test_diff.ts         # Blockbench diff 逻辑单测
+├── docs/
+│   └── specs/
+│       └── 2026-07-30-blockblend-design.md
+└── README.md
+```
+
+## 10. 测试策略
+
+- **coord.py 单测**（纯 Python，CI 可跑）：给定 matrix_world（用 mathutils 构造），断言输出 Bedrock 向量。覆盖：单位立方体、单轴旋转、嵌套 parent、负缩放、非整数尺寸。
+- **serializer 快照测试**：构造最小场景（mock bpy 对象列表），断言 JSON 结构。
+- **diff.ts 单测**（Bun test）：给定 prev/next 快照，断言 added/removed/updated 正确。
+- **端到端手动验证**：
+  1. 装 Blockbench 插件 → 打开 Bedrock 项目。
+  2. 装 Blender add-on → 新建场景加几个 Cube + Empty 层级。
+  3. 开启同步 → 拖动 cube → 观察 Blockbench 实时更新。
+  4. 500 cube 压测 → 测延迟与帧率（目标：<300ms 体感，Blockbench 不卡死）。
+
+## 11. 后续路线（非本期）
+
+1. **反向同步**（Blockbench → Blender）：Blockbench 端监听模型变更，POST 回 Blender；Blender 起 HTTP server。
+2. **贴图/UV 同步**：导出贴图 PNG，同步 UV。
+3. **增量推送**：若全量快照在大场景下有性能问题，升级为增量 + 定期全量校准。
+4. **多会话**：支持同时连多个 Blockbench 窗口。
+
+## 12. 开放问题（待用户确认）
+
+1. Blockbench 端是否接受「整次 diff 合并为单条 Undo」？（否则拖动一次产生大量 undo 记录）
+2. Blender add-on 是否需要「手动全量同步」按钮（除自动防抖外）？
+3. 是否需要「暂停同步」开关（临时编辑不想影响 Blockbench 时）？
