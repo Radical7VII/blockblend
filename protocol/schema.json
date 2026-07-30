@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BlockBlend Sync Payload",
+  "type": "object",
+  "required": ["protocol", "version", "source", "scene_id", "scale", "bones", "cubes"],
+  "properties": {
+    "protocol": { "const": "blockblend" },
+    "version": { "const": 1 },
+    "source": { "const": "blender" },
+    "scene_id": { "type": "string" },
+    "scale": { "type": "number", "minimum": 0 },
+    "bones": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "parent", "pivot", "rotation"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "parent": { "type": ["string", "null"] },
+          "pivot": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+        }
+      }
+    },
+    "cubes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "bone", "origin", "size", "pivot", "rotation", "inflate"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "bone": { "type": "string" },
+          "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "size": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "pivot": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "inflate": { "type": "number" }
+        }
+      }
+    }
+  }
+}

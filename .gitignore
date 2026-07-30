@@ -1,0 +1,14 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Node / Blockbench
+node_modules/
+blockbench_plugin/dist/
+
+# Build artifacts
+blockblend_addon.zip
+
+# OS
+.DS_Store
