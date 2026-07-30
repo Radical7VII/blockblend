@@ -115,6 +115,7 @@ class Applier {
     const parent = this.boneNodes[c.bone] ?? this.rootGroup();
     cube.addTo(parent, 0);
     cube.init();
+    this.cubeNodes[c.id] = cube;
   }
 
   private updateCube(c: CubePayload) {
