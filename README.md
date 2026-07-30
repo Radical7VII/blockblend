@@ -1,0 +1,139 @@
+# BlockBlend
+
+Blender → Blockbench 的实时几何同步。在 Blender 中建模（mesh/empty 的增删改、变换、重命名），近实时（防抖 80ms）同步到 Blockbench 的 Bedrock 模型。
+
+第一期：Blender 单向输出到 Blockbench。双向同步与贴图同步在后续路线。
+
+## 架构
+
+```
+Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
+  depsgraph 监听                    net server :32456
+  防抖 80ms                         按 id diff
+  全量快照序列化                    增删改 Group/Cube
+  urllib POST (子线程)              单次 Undo 记录
+```
+
+- Blockbench 起 HTTP server，Blender 主动推送。
+- 全量快照 + Blockbench 端 id diff：无状态、无漂移、易调试。
+- 坐标映射 `[-x, z, y]`（Blender 右手系 Z-up → Blockbench 右手系 Y-up，翻 X 补偿手性）。
+
+## 安装
+
+### Blockbench 插件
+
+1. 构建（首次或更新后）：
+   ```bash
+   cd blockbench_plugin
+   npm install
+   node build.mjs
+   ```
+   生成 `dist/blockblend.js`。
+2. 打开 Blockbench desktop → File → Plugins → Load Plugin from File → 选 `blockbench_plugin/dist/blockblend.js`。
+3. 新建 Bedrock 项目（File → New → Bedrock）。状态栏会提示「BlockBlend 监听 :32456」。
+
+### Blender add-on
+
+1. 打包：
+   ```bash
+   cd blender_addon && zip -r ../blockblend_addon.zip . -x '*.pyc' '__pycache__/*'
+   ```
+   （仓库根已附带构建好的 `blockblend_addon.zip`。）
+2. Blender → Edit → Preferences → Add-ons → Install → 选 `blockblend_addon.zip` → 勾选启用。
+3. N 面板（右侧侧栏）出现「BlockBlend」标签页。
+
+## 使用
+
+1. 两端都打开并加载插件。
+2. Blender N 面板 BlockBlend：设置端口（默认 32456，需与 Blockbench 一致），勾选「启用同步」。
+3. 在 Blender 中建模：Add > Mesh > Cube（同步为 Blockbench cube），Add > Empty（同步为 bone/Group）。把 Cube parent 到 Empty 可建立 bone 层级。
+4. 拖动、旋转、缩放、增删、重命名——Blockbench 实时跟随。
+
+### 面板控件
+
+- **启用同步**：总开关。
+- **暂停**：临时暂停自动同步（不序列化、不发送），编辑不影响 Blockbench。
+- **端口**：HTTP 端口，需与 Blockbench 插件一致。
+- **缩放**：Blender unit → block 比例，默认 1.0。
+- **防抖(ms)**：操作后等待多久再推送，默认 80。
+- **立即同步**：手动触发一次全量推送（断连恢复后对齐用）。
+- **状态**：显示「已连接 / 未连接」与上次同步时间。
+
+## 验证状态（第一期）
+
+端到端手动测试全过（2026-07-31）：
+
+1. Empty 作为 bone，cube parent 到它——Group 创建并跟随移动
+2. 删除 cube——Blockbench 对应 cube 消失
+3. 重命名——cube 名同步
+4. 旋转——方向一致（含 X 翻号补偿）
+5. 暂停开关——勾选后操作不影响 Blockbench
+6. 多 cube——不同位置/尺寸都正确
+
+自动化测试：Python 19 + TypeScript 7，全部通过。
+
+## 已知限制
+
+- 仅同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）。贴图、UV、材质不同步。
+- Blockbench 端整次 diff 合并为单条 Undo（设计决策，避免拖动产生几百条 undo）。
+- cube 的 `size` 保留小数，不强制取整。
+- Blockbench 格式必须是 Bedrock；切到其他格式会提示并跳过应用。
+- 单窗口同步（连一个 Blockbench 实例）。
+
+## 开发
+
+### 项目结构
+
+```
+blockblend/
+├── blender_addon/        # Blender add-on（纯 Python）
+│   ├── coord.py          # 坐标转换纯函数（可单测，无 bpy 依赖）
+│   ├── serializer.py     # 场景 → 协议 payload
+│   ├── client.py         # HTTP POST（子线程）
+│   ├── watcher.py        # depsgraph + 防抖 timer
+│   ├── props.py / ui.py  # 属性与 N 面板
+│   └── __init__.py
+├── blockbench_plugin/    # Blockbench 插件（TypeScript + esbuild）
+│   ├── types.ts          # 协议类型
+│   ├── diff.ts           # 快照 diff（纯函数，可单测）
+│   ├── server.ts         # net TCP + 极简 HTTP
+│   ├── applier.ts        # 应用 diff 到 Blockbench
+│   ├── index.ts          # BBPlugin.register 入口
+│   └── build.mjs
+├── protocol/schema.json  # 协议 JSON Schema
+├── tests/                # Python 单测
+└── docs/                 # 设计文档与实现计划
+```
+
+### 跑测试
+
+```bash
+# Python（需 pytest）
+python -m venv .venv && .venv/bin/pip install pytest
+.venv/bin/python -m pytest tests/
+
+# TypeScript（在 blockbench_plugin/ 下）
+node --test --experimental-strip-types *.test.ts
+```
+
+### 跨语言联调（无需 GUI）
+
+```bash
+# 终端 1：起 Node server（mock Blockbench 全局）
+node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
+
+# 终端 2：用 Python 序列化器 + client 打它
+.venv/bin/python -c "..."   # 见 blockbench_plugin/e2e_harness.mjs 顶部注释
+```
+
+## 设计文档
+
+- [设计 spec](docs/specs/2026-07-30-blockblend-design.md)
+- [实现计划](docs/plans/2026-07-30-blockblend.md)
+
+## 后续路线
+
+1. 反向同步（Blockbench → Blender）
+2. 贴图 / UV 同步
+3. 增量推送（若大场景有性能瓶颈）
+4. 多会话（同时连多个 Blockbench 窗口）

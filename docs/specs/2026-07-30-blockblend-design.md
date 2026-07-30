@@ -1,6 +1,6 @@
 # BlockBlend 设计文档：Blender → Blockbench 实时几何同步
 
-- 状态：已进入实现（3 个开放问题按推荐默认值定夺，见第 12 节）
+- 状态：**第一期已交付并端到端验证通过**（2026-07-31）。6 项手动测试全过：bone 层级跟随、删除、重命名、旋转、暂停、多 cube。坐标映射在实际验证后修正为 `[-x, z, y]`（见 §5 修正）。
 - 日期：2026-07-30
 - 阶段：第一期（Blender 单向输出到 Blockbench）
 - 参考项目：
@@ -130,17 +130,25 @@
 
 - `GET /health` → `200 {"ok": true}`，供 Blender 探测连接状态。
 
-## 5. 坐标转换规则（Blender → Bedrock）
+## 5. 坐标转换规则（Blender → Blockbench/Bedrock）
 
-借鉴 mcblend 已验证的方法。Blender 默认 Z-up 右手系，Bedrock Y-up。
+Blender 与 Blockbench 都是右手系，但「朝上」的轴不同（Blender Z，Blockbench Y）。
+纯 swap 两轴会**翻转旋向**（手性改变），导致 Blockbench 预览镜像、旋转方向相反。
+因此必须翻一个轴来补偿。实测验证采用 **X 翻号** 的映射：
 
 | 量 | 转换 |
 |---|---|
-| 任意向量 `[x, y, z]` | 重排为 `[x, z, y]`（mcblend 的 `.xzy`） |
-| bone/cube pivot（位置） | 对象 `matrix_world` 的 translation，取 `.xzy` |
-| bone/cube rotation | `matrix_world.to_euler('XZY')` → 取分量 `[x, z, y]` → 翻 Y 符号 `* [1, -1, 1]` → 弧度转角度 |
-| cube size | 对象 `dimensions`（world space，已含父级缩放）取 `.xzy`，再乘 `scale` |
+| 任意方向/位置向量 `[x, y, z]` | `[-x, z, y]`（X 翻号，Z→Y，Y→Z） |
+| bone/cube pivot（位置） | 对象 `matrix_world` 的 translation，套用 `[-x, z, y]` |
+| bone/cube rotation | `matrix_world.to_euler('XZY')` 分量 `[bx, by, bz]` → `[-deg(bx), deg(bz), deg(by)]` |
+| cube size | 对象 `dimensions`（world space）`[dx, dy, dz]` → `[dx, dz, dy]` **不翻号**（长度非负），再乘 `scale` |
 | cube origin | `pivot - size / 2` |
+
+### 为什么 X 翻号而不是 Y 或 Z
+
+- mcblend 用纯 `.xzy` swap + 仅 rotation 翻一位，因为它写文件给引擎解析，引擎有自己的补偿，不在乎 Blockbench 内部预览的镜像。
+- 我们要求 Blockbench 预览**视觉一致**，必须在向量层翻一个轴。选 X 是因为验证后 Blender 顶视图朝向与 Blockbench 默认视角一致。
+- size 不翻号：size 是沿轴长度，翻号会让 `to < from` 破坏 cube 几何；origin/pivot 翻号已通过 `pivot - size/2` 自然传递到 from/to。
 
 ### 嵌套层级
 
