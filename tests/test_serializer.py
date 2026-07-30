@@ -17,7 +17,7 @@ class FakeMatrix:
 class FakeObj:
     def __init__(self, name, uuid, otype, matrix, dims=(1.0, 1.0, 1.0), parent=None):
         self.name = name
-        self.uuid = uuid
+        self.blockblend_id = uuid   # _obj_id 优先读此属性
         self.type = otype
         self.matrix_world = matrix
         self.dimensions = dims

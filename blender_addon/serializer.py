@@ -17,6 +17,18 @@ def _is_mesh(obj: Any) -> bool:
     return getattr(obj, "type", None) == 'MESH'
 
 
+def _obj_id(obj: Any) -> str:
+    """对象的稳定标识。优先自定义 blockblend_id property，回退 as_pointer()。
+
+    Blender 的 bpy.types.Object 没有 uuid 属性。as_pointer() 在同一 Blender
+    进程会话内对同一对象稳定；对象被删除重建后会变（符合预期：那就是新对象）。
+    """
+    bid = getattr(obj, "blockblend_id", None)
+    if bid:
+        return str(bid)
+    return f"p{obj.as_pointer()}"
+
+
 def _find_empty_ancestor(obj: Any) -> Any:
     """沿 parent 链向上找第一个 Empty；带循环检测。"""
     seen = set()
@@ -72,9 +84,9 @@ def serialize_scene(scene: Any, scale: float = 1.0) -> Dict[str, Any]:
         pivot = coord.pivot_from_translation(t)
         rot = coord.rotation_from_xzy_euler(e)
         parent_empty = _find_empty_ancestor(obj)
-        parent_id = parent_empty.uuid if parent_empty is not None else BB_ROOT
+        parent_id = _obj_id(parent_empty) if parent_empty is not None else BB_ROOT
         bones.append({
-            "id": obj.uuid, "name": obj.name,
+            "id": _obj_id(obj), "name": obj.name,
             "parent": parent_id, "pivot": pivot, "rotation": rot,
         })
 
@@ -88,9 +100,9 @@ def serialize_scene(scene: Any, scale: float = 1.0) -> Dict[str, Any]:
         size = coord.cube_size_from_dims(d, scale)
         origin = coord.cube_origin_from_pivot_size(pivot, size)
         bone_empty = _find_empty_ancestor(obj)
-        bone_id = bone_empty.uuid if bone_empty is not None else BB_ROOT
+        bone_id = _obj_id(bone_empty) if bone_empty is not None else BB_ROOT
         cubes.append({
-            "id": obj.uuid, "name": obj.name, "bone": bone_id,
+            "id": _obj_id(obj), "name": obj.name, "bone": bone_id,
             "origin": origin, "size": size, "pivot": pivot,
             "rotation": rot, "inflate": 0.0,
         })
