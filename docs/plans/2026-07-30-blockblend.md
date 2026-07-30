@@ -1,3 +1,10 @@
+> **执行状态：已于 2026-07-31 全部实现并端到端验证通过。** 本文件是历史实现计划，保留供未来加功能时参考协议设计与任务拆分。
+> **实际实现以代码 + spec 为准**，与计划的差异：
+> - 坐标映射：计划 Task 2 描述为纯 swap `[x,z,y]`（借鉴 mcblend），实测会破坏右手性导致 Blockbench 预览镜像，**实际修正为 `[-x, z, y]`**（翻 X 补偿）。详见 spec §5。
+> - 构建工具：计划用 Bun，**实际用 esbuild + npm**（`node build.mjs`）。
+> - 测试：计划用 Bun test，**实际用 `node --test --experimental-strip-types`**。
+> - 实现中发现并修复的关键 bug 见 spec §13 或 git log。
+
 # BlockBlend Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

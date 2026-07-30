@@ -197,9 +197,10 @@ blender_addon/
 ## 7. Blockbench plugin 设计
 
 ### 7.1 技术约束
-- TypeScript，用 Bun 构建为单文件 `dist/blockblend.js`。
+- TypeScript，用 **esbuild + npm** 构建为单文件 `dist/blockblend.js`（`node build.mjs`）。
 - 依赖：`blockbench-types`（dev）、无运行时第三方依赖。
 - 复用 blockbench-mcp-plugin 的 `requireNativeModule("net")` 模式起 TCP server。
+- 注意：Node 原生 `--experimental-strip-types` 不支持 TS parameter property（`constructor(private x)`），构造函数须用显式字段赋值。
 
 ### 7.2 模块划分
 
@@ -236,8 +237,8 @@ blockbench_plugin/
 - **scene_id 变化**：若 `scene_id` 与上次不同，先清空再全量应用。
 
 ### 7.6 设置
-- 在 Blockbench Settings 注册「BlockBlend 端口」（默认 32456）。
-- 状态栏小图标显示连接/上次同步。
+- 端口固定为 32456（首期未在 Blockbench Settings 暴露配置项；如需改端口，改 `index.ts` 常量后重建）。
+- 加载时 `Blockbench.showQuickMessage` 提示监听端口。
 
 ## 8. 错误处理与边界
 
@@ -287,9 +288,10 @@ blockblend/
 
 ## 10. 测试策略
 
-- **coord.py 单测**（纯 Python，CI 可跑）：给定 matrix_world（用 mathutils 构造），断言输出 Bedrock 向量。覆盖：单位立方体、单轴旋转、嵌套 parent、负缩放、非整数尺寸。
-- **serializer 快照测试**：构造最小场景（mock bpy 对象列表），断言 JSON 结构。
-- **diff.ts 单测**（Bun test）：给定 prev/next 快照，断言 added/removed/updated 正确。
+- **coord.py 单测**（纯 Python，`pytest`）：给定 matrix_world（用 mathutils 构造），断言输出 Bedrock 向量。覆盖：单位立方体、单轴旋转、嵌套 parent、负缩放、非整数尺寸。
+- **serializer 快照测试**（`pytest`，mock bpy 对象）：断言序列化 JSON 结构。
+- **diff.ts 单测**（`node --test --experimental-strip-types`）：给定 prev/next 快照，断言 added/removed/updated 正确。
+- **跨语言联调**（`blockbench_plugin/e2e_harness.mjs`）：Node 起 server，Python 序列化器+client 打它，验证协议 roundtrip。
 - **端到端手动验证**：
   1. 装 Blockbench 插件 → 打开 Bedrock 项目。
   2. 装 Blender add-on → 新建场景加几个 Cube + Empty 层级。
@@ -313,3 +315,14 @@ blockblend/
    - Blender N 面板加「立即同步」按钮，除自动防抖外可手动触发。断连恢复后一键对齐很实用。
 3. **暂停同步开关：提供。**
    - Blender N 面板加「暂停」复选框。勾选时 watcher 不触发序列化，便于临时编辑不影响 Blockbench。
+
+## 13. 实现踩坑记录（供未来维护参考）
+
+以下为实现过程中踩过、且**未来改动时极易重蹈**的陷阱。改相关模块前先看这里：
+
+1. **Blender `bpy.types.Object` 没有 `.uuid` 属性**。用 `obj.as_pointer()`（会话内稳定）或自定义 `blockblend_id` property。见 `serializer.py:_obj_id`。
+2. **Blender add-on `__init__.py` 不能顶层 `from . import props, watcher, ui`**——会触发 `import bpy`，导致离线 pytest collection 失败。必须把子模块 import 延迟到 `register()` 内部。
+3. **Blockbench Cube 属性更新必须用 `cube.extend({...})` + `Canvas.updateAll()`**。逐个赋值 `cube.from = ...` 只改数据不触发 mesh 重建，视图不刷新。
+4. **坐标映射必须是 `[-x, z, y]` 不是纯 `[x, z, y]`**。纯 swap 破坏右手性，Blockbench 预览镜像、旋转反向。mcblend 用纯 swap 是因为它写文件给引擎解析，引擎自带补偿；我们要求预览视觉一致，必须翻一个轴。见 §5。
+5. **Node `--experimental-strip-types` 不支持 TS parameter property**（`constructor(private x: T)`）。server.ts 构造函数用显式字段赋值。
+6. **`requireNativeModule('net')` 仅 Blockbench desktop 可用**。web 版无此 API，插件加载时检测并提示。
