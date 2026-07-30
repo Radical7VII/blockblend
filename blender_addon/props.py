@@ -1,0 +1,34 @@
+"""Scene 级属性。需在真实 bpy 环境注册。"""
+import bpy
+
+
+def register():
+    bpy.types.Scene.blockblend_enabled = bpy.props.BoolProperty(
+        name="启用同步", default=False,
+        description="开启后场景变更会实时推送到 Blockbench",
+    )
+    bpy.types.Scene.blockblend_paused = bpy.props.BoolProperty(
+        name="暂停", default=False,
+        description="勾选时暂停自动同步（不序列化、不发送）",
+    )
+    bpy.types.Scene.blockblend_port = bpy.props.IntProperty(
+        name="端口", default=32456, min=1, max=65535,
+    )
+    bpy.types.Scene.blockblend_debounce_ms = bpy.props.IntProperty(
+        name="防抖(ms)", default=80, min=0, max=2000,
+    )
+    bpy.types.Scene.blockblend_scale = bpy.props.FloatProperty(
+        name="缩放(Blender→Block)", default=1.0, min=0.001,
+    )
+    bpy.types.Scene.blockblend_status = bpy.props.StringProperty(default="未连接")
+    bpy.types.Scene.blockblend_last_sync = bpy.props.StringProperty(default="")
+
+
+def unregister():
+    for prop in (
+        "blockblend_enabled", "blockblend_paused", "blockblend_port",
+        "blockblend_debounce_ms", "blockblend_scale",
+        "blockblend_status", "blockblend_last_sync",
+    ):
+        if hasattr(bpy.types.Scene, prop):
+            delattr(bpy.types.Scene, prop)
