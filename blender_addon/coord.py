@@ -1,10 +1,17 @@
-"""坐标转换纯函数：Blender 坐标 → Bedrock 坐标。
+"""坐标转换纯函数：Blender 坐标 → Blockbench/Bedrock 坐标。
 
-约定：
-- 输入向量均为 Blender 世界坐标 [x, y, z]（Z up）。
-- 输出均为 Bedrock 坐标 [x, y, z]（Y up）。
-- 旋转输入为 XZY 欧拉弧度，输出为角度。
-不依赖 bpy/mathutils，保证可离线单测。
+坐标系约定：
+- Blender：右手系，Z 轴朝上。轴 (Xb, Yb, Zb)。
+- Blockbench/Bedrock：右手系，Y 轴朝上。轴 (Xq, Yq, Zq)。
+
+为保持视觉一致（Blender 顶视图朝向与 Blockbench 预览一致），采用映射：
+    Xb → -Xq   （X 翻号，补偿 swap 后的旋向反转）
+    Zb →  Yq   （Blender 上方 → BB 上方）
+    Yb →  Zq   （Blender 前方 → BB 前方）
+
+即任意方向向量 v=[bx, by, bz] → [-bx, bz, by]。
+
+尺寸 size 是沿各轴的长度（非负），不翻号，只 swap：[sx, sz, sy]。
 """
 import math
 from typing import Sequence, List
@@ -12,38 +19,45 @@ from typing import Sequence, List
 Vec3 = Sequence[float]
 
 
-def swizzle_xzy(v: Vec3) -> List[float]:
-    """[x, y, z] -> [x, z, y]。"""
-    return [float(v[0]), float(v[2]), float(v[1])]
+def to_bb_vec(v: Vec3) -> List[float]:
+    """方向/位置向量 Blender → Blockbench：[-x, z, y]。"""
+    return [-float(v[0]), float(v[2]), float(v[1])]
 
 
 def pivot_from_translation(t: Vec3) -> List[float]:
-    """对象世界位置 → Bedrock pivot。"""
-    return swizzle_xzy(t)
+    """对象世界位置 → Blockbench pivot。"""
+    return to_bb_vec(t)
 
 
-def rotation_from_xzy_euler(euler_xyz: Vec3) -> List[float]:
-    """Blender 世界旋转（XYZ 轴欧拉弧度）→ Bedrock 旋转角度 [rx, ry, rz]。
+def rotation_from_blender_euler(euler_xyz: Vec3) -> List[float]:
+    """Blender 世界旋转（XYZ 轴欧拉弧度）→ Blockbench 旋转角度 [rx, ry, rz]。
 
-    输入是对象 matrix_world.to_euler('XZY') 的三个分量。mathutils Euler 对象
-    索引固定为 [X轴, Y轴, Z轴]，与构造时传入的旋转 mode 无关。
-    映射（mcblend 实证 .xzy 重排 + 翻第二位）：
-        Bedrock rx = Blender X 分量
-        Bedrock ry = -Blender Z 分量
-        Bedrock rz = Blender Y 分量
+    mathutils Euler 对象索引固定为 [X轴, Y轴, Z轴]，与构造时传入的旋转 mode 无关。
+    结合轴映射 Xb→-Xq, Zb→Yq, Yb→Zq，旋转分量映射为：
+        BB rx = -Blender X 分量   （X 轴翻号 → 绕该轴旋转反向）
+        BB ry =  Blender Z 分量   （Blender 上方轴 → BB Y）
+        BB rz =  Blender Y 分量   （Blender Y → BB Z）
     """
     bx, by, bz = float(euler_xyz[0]), float(euler_xyz[1]), float(euler_xyz[2])
     deg = math.degrees
-    # + 0.0 规整 -0.0 -> 0.0，避免输出里出现负零
-    return [deg(bx) + 0.0, deg(-bz) + 0.0, deg(by) + 0.0]
+    # + 0.0 规整 -0.0 → 0.0
+    return [-deg(bx) + 0.0, deg(bz) + 0.0, deg(by) + 0.0]
 
 
 def cube_size_from_dims(dims: Vec3, scale: float) -> List[float]:
-    """Blender 对象 dimensions [x,y,z] → Bedrock cube size，乘 scale。"""
+    """Blender 对象 dimensions [dx,dy,dz] → BB cube size。
+
+    size 是长度（非负），只 swap 不翻号：[dx, dz, dy]，再乘 scale。
+    """
     s = float(scale)
     return [float(dims[0]) * s, float(dims[2]) * s, float(dims[1]) * s]
 
 
 def cube_origin_from_pivot_size(pivot: Vec3, size: Vec3) -> List[float]:
-    """Bedrock cube 最小角点 = pivot - size/2。"""
+    """BB cube 最小角点 = pivot - size/2。"""
     return [pivot[i] - size[i] / 2.0 for i in range(3)]
+
+
+# 向后兼容旧名（测试与外部调用可能仍用）
+swizzle_xzy = to_bb_vec
+rotation_from_xzy_euler = rotation_from_blender_euler
