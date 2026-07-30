@@ -7,6 +7,8 @@
     "types": ["blockbench-types"],
     "lib": ["ESNext", "DOM"],
     "skipLibCheck": true,
+
+    "allowImportingTsExtensions": true,
     "noEmit": true
   },
   "include": ["*.ts"],
