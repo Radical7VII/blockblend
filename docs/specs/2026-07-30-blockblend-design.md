@@ -109,9 +109,9 @@
 
 ### 4.2 字段语义
 
-- `id`：稳定标识，使用 Blender 对象的 `obj.uuid`。跨重命名保持映射。`bb_root` 为保留的虚拟根骨骼 id。
+- `id`：稳定标识，使用 Blender 对象的 `obj.as_pointer()`（会话内稳定；自定义 `blockblend_id` property 优先）。跨重命名保持映射。`bb_root` 为保留的虚拟根骨骼 id。
 - `scene_id`：用于 Blockbench 判断是否同一场景切换（切换场景时触发全量重建）。
-- `scale`：Blender unit → block 的比例，默认 1.0。序列化时已乘入坐标，接收端无需再乘。
+- `scale`：Blender 米 → Blockbench 像素的换算系数，默认 16（1m=16px=1 格）。序列化时统一乘入 **pivot / size / origin**，接收端无需再乘。
 - `bone.parent`：父 bone 的 id，`null` 表示挂到 `bb_root`。
 - `cube.bone`：所属骨骼 id（取最近的 Empty 祖先；无则 `bb_root`）。
 - `origin`：Bedrock cube 的最小角点（已转 Bedrock 坐标系）。
@@ -139,10 +139,15 @@ Blender 与 Blockbench 都是右手系，但「朝上」的轴不同（Blender Z
 | 量 | 转换 |
 |---|---|
 | 任意方向/位置向量 `[x, y, z]` | `[-x, z, y]`（X 翻号，Z→Y，Y→Z） |
-| bone/cube pivot（位置） | 对象 `matrix_world` 的 translation，套用 `[-x, z, y]` |
-| bone/cube rotation | `matrix_world.to_euler('XZY')` 分量 `[bx, by, bz]` → `[-deg(bx), deg(bz), deg(by)]` |
+| bone/cube pivot（位置） | 局部位置 `R_parent⁻¹ · (t_child − t_parent)`（t 为世界 translation），套用 `[-x, z, y]`，再乘 `scale` |
+| bone/cube rotation | **相对最近 Empty 祖先**的局部 euler `matrix_world @ ancestor.matrix_world.inverted()` → `.to_euler('XZY')` 分量 `[bx, by, bz]` → `[-deg(bx), deg(bz), deg(by)]` |
 | cube size | 对象 `dimensions`（world space）`[dx, dy, dz]` → `[dx, dz, dy]` **不翻号**（长度非负），再乘 `scale` |
-| cube origin | `pivot - size / 2` |
+| cube origin | `pivot - size / 2`（pivot 已乘 scale，故 origin 自然带正确单位） |
+
+> **局部变换而非世界变换**：Blockbench/Bedrock 的层级模型中，子节点的 `origin`/`rotation`
+> 是相对父 bone 的局部值。序列化必须送「子相对最近 Empty 祖先」的局部变换
+> (`obj.matrix_world @ ancestor.matrix_world.inverted()`)，否则父转 θ、子继承 θ 后
+> payload 又写 θ，Blockbench 端叠成 2θ。无 Empty 祖先时（挂 `bb_root`）等价于世界变换。
 
 ### 为什么 X 翻号而不是 Y 或 Z
 
@@ -326,3 +331,8 @@ blockblend/
 4. **坐标映射必须是 `[-x, z, y]` 不是纯 `[x, z, y]`**。纯 swap 破坏右手性，Blockbench 预览镜像、旋转反向。mcblend 用纯 swap 是因为它写文件给引擎解析，引擎自带补偿；我们要求预览视觉一致，必须翻一个轴。见 §5。
 5. **Node `--experimental-strip-types` 不支持 TS parameter property**（`constructor(private x: T)`）。server.ts 构造函数用显式字段赋值。
 6. **`requireNativeModule('net')` 仅 Blockbench desktop 可用**。web 版无此 API，插件加载时检测并提示。
+7. **单位换算必须对 pivot 和 size 同时乘 `scale`，不能只乘 size**。早期实现只在 `cube_size_from_dims` 乘了 scale，`pivot_from_translation` 没乘 → cube 变大但位置仍是米单位，导致尺寸/位置比例错乱、cube 飘移。1 Blender 米 = 16 Blockbench 像素（一格），故 `blockblend_scale` 默认 16.0 而非 1.0。`origin = pivot - size/2` 因 pivot 已乘 scale而自动带正确单位。
+8. **子节点必须送局部变换，不能送世界变换；且位置与旋转要分开算**。早期实现 `_matrix_parts` 直接取 `matrix_world`，父 Empty 转 45°、子 mesh 继承 45°（世界旋转）后 payload 里父和子的 rotation 都是 45°，Blockbench 端父 bone 转 45° + cube 自带 45° 叠成 90°（用户报告「转 45 变 90」）。
+   - **局部旋转** = `(obj.matrix_world @ ancestor.matrix_world.inverted()).to_euler('XZY')` —— 消掉父旋转，得到子自身旋转。这部分用矩阵乘的 euler 分解是对的。
+   - **局部位置** = `R_parent⁻¹ · (t_child − t_parent)` —— **不能**用上面那个矩阵的 `to_translation()`！它等于 `R_child·(−t_parent)+t_child`，在父有旋转时会把子的世界旋转卷进位置，导致 pivot 随父旋转漂移（用户报告「pivot point 跟着动」）。Bedrock 语义要求 cube 的 pivot/from/to 数值在 bone 未旋转的局部坐标系里固定，cube 视觉上跟着 bone 转。
+   - 见 `_local_matrix_parts` 与 `_apply_rot_inv`。无 Empty 祖先时（挂 `bb_root`）回退世界变换。

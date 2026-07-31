@@ -18,7 +18,8 @@ def register():
         name="防抖(ms)", default=80, min=0, max=2000,
     )
     bpy.types.Scene.blockblend_scale = bpy.props.FloatProperty(
-        name="缩放(Blender→Block)", default=1.0, min=0.001,
+        name="缩放(Blender→Block)", default=16.0, min=0.001,
+        description="Blender 米 → Blockbench 像素换算系数，1m=16px（一格）",
     )
     bpy.types.Scene.blockblend_status = bpy.props.StringProperty(default="未连接")
     bpy.types.Scene.blockblend_last_sync = bpy.props.StringProperty(default="")

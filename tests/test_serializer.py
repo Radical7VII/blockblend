@@ -2,16 +2,147 @@ import math
 from blender_addon.serializer import serialize_scene
 
 
+def _matmul(a, b):
+    """4x4 矩阵乘法。"""
+    out = [[0.0] * 4 for _ in range(4)]
+    for i in range(4):
+        for j in range(4):
+            out[i][j] = sum(a[i][k] * b[k][j] for k in range(4))
+    return out
+
+
+def _identity():
+    return [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
+
+
+def _rot_x(a):
+    c, s = math.cos(a), math.sin(a)
+    m = _identity()
+    m[1][1], m[1][2], m[2][1], m[2][2] = c, -s, s, c
+    return m
+
+
+def _rot_y(a):
+    c, s = math.cos(a), math.sin(a)
+    m = _identity()
+    m[0][0], m[0][2], m[2][0], m[2][2] = c, s, -s, c
+    return m
+
+
+def _rot_z(a):
+    c, s = math.cos(a), math.sin(a)
+    m = _identity()
+    m[0][0], m[0][1], m[1][0], m[1][1] = c, -s, s, c
+    return m
+
+
+def _transl(t):
+    m = _identity()
+    for i in range(3):
+        m[i][3] = float(t[i])
+    return m
+
+
+def _from_t_euler(translation, eul_xyz):
+    """由 translation 和 XYZ 分量欧拉合成 4x4（旋转按 X→Y→Z 顺序）。
+
+    serializer 调用的是 to_euler('XZY')，但 mathutils 的 Matrix.to_euler(order)
+    与构造顺序无关——它从旋转矩阵反解出指定 order 的分量。这里我们只需要：
+    给定一个旋转，能 round-trip 出来。为简化，FakeMatrix 限定为「绕单轴旋转」
+    或零旋转场景，此时任意 order 的分解都无歧义且与存入角度一致。
+    """
+    rx, ry, rz = (float(eul_xyz[0]), float(eul_xyz[1]), float(eul_xyz[2]))
+    m = _matmul(_rot_z(rz), _matmul(_rot_y(ry), _rot_x(rx)))
+    for i in range(3):
+        m[i][3] = float(translation[i])
+    return m
+
+
+def _det3(m):
+    """3x3 行列式（取左上 3x3）。"""
+    return (
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    )
+
+
+def _adjugate3(m):
+    """3x3 伴随矩阵（转置余子式）。"""
+    cof = [[0.0] * 3 for _ in range(3)]
+    for i in range(3):
+        for j in range(3):
+            sub = [[m[r][c] for c in range(3) if c != j] for r in range(3) if r != i]
+            d = sub[0][0] * sub[1][1] - sub[0][1] * sub[1][0]
+            cof[i][j] = d * (1 if (i + j) % 2 == 0 else -1)
+    # 转置
+    return [[cof[j][i] for j in range(3)] for i in range(3)]
+
+
+def _invert4(m):
+    """4x4 仿射逆（假设左上 3x3 可逆）。"""
+    det = _det3(m)
+    inv_det = 1.0 / det
+    adj = _adjugate3(m)
+    r = [[adj[i][j] * inv_det for j in range(3)] for i in range(3)]
+    out = _identity()
+    for i in range(3):
+        for j in range(3):
+            out[i][j] = r[i][j]
+    # 逆的平移 = -R⁻¹ · t
+    t = [m[i][3] for i in range(3)]
+    for i in range(3):
+        out[i][3] = -sum(r[i][k] * t[k] for k in range(3))
+    return out
+
+
 class FakeMatrix:
-    """模拟 mathutils.Matrix，仅暴露本插件用到的方法。"""
-    def __init__(self, translation, eul_xzy=(0.0, 0.0, 0.0)):
-        self._t = translation
-        self._e = eul_xzy
+    """模拟 mathutils.Matrix（4x4），支持 translation/旋转合成、@ 与 inverted()。
+
+    限定：旋转部分需可由 to_euler('XZY') 无歧义反解（零旋转或绕单轴旋转），
+    这覆盖本插件测试全部场景。mathutils.Matrix 索引为 [row][col]。
+    """
+    def __init__(self, translation, eul_xyz=(0.0, 0.0, 0.0)):
+        self._m = _from_t_euler(translation, eul_xyz)
+    @classmethod
+    def _from_rows(cls, rows):
+        obj = cls.__new__(cls)
+        obj._m = [list(r) for r in rows]
+        return obj
+    def __matmul__(self, other):
+        return FakeMatrix._from_rows(_matmul(self._m, other._m))
+    def inverted(self):
+        return FakeMatrix._from_rows(_invert4(self._m))
+    def __getitem__(self, row):
+        # mathutils Matrix 支持 m[row][col] 索引
+        return self._m[row]
     def to_translation(self):
-        return self._t
+        return (self._m[0][3], self._m[1][3], self._m[2][3])
     def to_euler(self, order):
+        # 仅支持无歧义场景：取旋转部分，反解各轴角度。
+        # 绕单轴或零旋转时，XZY 与 XYZ 分量一致。
         assert order == 'XZY'
-        return self._e
+        m = self._m
+        # 用 ZYX 反解（等价于先提取 Z）。对单轴旋转足够。
+        # 这里用通用：ry = -asin(m[0][2]) 等，但为稳健只取单轴分量。
+        # 简化：检测哪个轴在转。
+        r00, r01, r02 = m[0][0], m[0][1], m[0][2]
+        r10, r11, r12 = m[1][0], m[1][1], m[1][2]
+        r20, r21, r22 = m[2][0], m[2][1], m[2][2]
+        # Z 轴旋转：r00=r11=cos, r01=-sin, r10=sin
+        if abs(r02) < 1e-9 and abs(r20) < 1e-9 and abs(r12) < 1e-9 and abs(r21) < 1e-9:
+            rz = math.atan2(r10, r00)
+            return (0.0, 0.0, rz)
+        # X 轴旋转：r11=r22=cos, r12=-sin, r21=sin
+        if abs(r00) < 1e-9 and abs(r20) < 1e-9 and abs(r01) < 1e-9 and abs(r02) < 1e-9:
+            rx = math.atan2(r21, r11)
+            return (rx, 0.0, 0.0)
+        # Y 轴旋转：r00=r22=cos, r02=sin, r20=-sin
+        if abs(r01) < 1e-9 and abs(r10) < 1e-9 and abs(r12) < 1e-9 and abs(r21) < 1e-9:
+            ry = math.atan2(-r20, r00)
+            return (0.0, ry, 0.0)
+        # 兜底：返回近似（多轴旋转测试不使用）
+        return (math.atan2(-r12, r22), math.asin(max(-1.0, min(1.0, r02))), math.atan2(-r10, r00))
 
 
 class FakeObj:
@@ -88,3 +219,72 @@ def test_parent_cycle_does_not_crash():
     scene = {"objects": [a, b], "name": "x"}
     # 不应抛异常
     serialize_scene(scene, scale=1.0)
+
+
+def test_child_cube_rotation_is_local_not_world():
+    """父 Empty 绕 Blender Z（上方）转 45°，子 cube 自身无局部旋转。
+
+    旧实现送世界旋转 → 子 payload rotation 也是 45°，Blockbench 端父 bone 45°
+    + cube 45° 叠成 90°（用户报告的「转 45 变 90」）。正确行为：子送相对父的
+    局部旋转 = 0°，Blockbench 里子只继承父的 45°。
+
+    父在原点转 45°，子继承父旋转（世界矩阵 = 父旋转矩阵），故子世界也是 45°，
+    但相对父的局部旋转为 0。
+    """
+    angle = math.radians(45.0)
+    parent_rot = FakeMatrix((0.0, 0.0, 0.0), eul_xyz=(0.0, 0.0, angle))
+    empty = FakeObj("Body", "uE", 'EMPTY', parent_rot)
+    # 子 cube 世界矩阵 = 父旋转（继承），自身无额外局部旋转
+    cube = FakeObj("Head", "uC", 'MESH', FakeMatrix((0.0, 0.0, 0.0), eul_xyz=(0.0, 0.0, angle)), parent=empty)
+    scene = {"objects": [empty, cube], "name": "x"}
+    payload = serialize_scene(scene, scale=1.0)
+
+    bones = {b["id"]: b for b in payload["bones"]}
+    cube_payload = payload["cubes"][0]
+
+    # 父 bone 携带 45°（绕 BB Y，因 Blender Z→BB Y）
+    assert abs(bones["uE"]["rotation"][1] - 45.0) < 1e-6
+    # 子 cube 旋转必须为 0（局部），而非 45°（世界）—— 这是回归保护
+    for i in range(3):
+        assert abs(cube_payload["rotation"][i]) < 1e-6, \
+            f"子 cube rotation[{i}] 应为局部 0°，实际 {cube_payload['rotation'][i]}"
+
+
+def test_child_cube_position_is_local_not_world():
+    """父 Empty 平移到 (0, 8, 0)，子 cube 相对父位于 (0, 0, 0)（同世界位置）。
+
+    子世界位置 = (0, 8, 0)，但相对父的局部位置 = (0, 0, 0)。payload 应送局部。
+    """
+    empty = FakeObj("Body", "uE", 'EMPTY', FakeMatrix((0.0, 8.0, 0.0)))
+    cube = FakeObj("Head", "uC", 'MESH', FakeMatrix((0.0, 8.0, 0.0)), parent=empty)
+    scene = {"objects": [empty, cube], "name": "x"}
+    payload = serialize_scene(scene, scale=1.0)
+
+    cube_payload = payload["cubes"][0]
+    # 局部位置 0 → pivot 0（轴映射后仍 0）
+    for i in range(3):
+        assert abs(cube_payload["pivot"][i]) < 1e-9
+
+
+def test_child_pivot_stable_under_parent_rotation():
+    """父 Empty 绕 Blender Z（上方）转 45°，子 cube 相对父局部位置 (1, 0, 0)。
+
+    旧实现用 (matrix_world @ ancestor.inverted()).to_translation() 取位置，
+    该值会被父旋转的逆错误地卷进子的世界旋转，导致 pivot 随父旋转漂移
+    （用户报告「pivot point 跟着动」）。正确：局部位置 = R_parent⁻¹·(t_child−t_parent)，
+    父转 45°、子局部 (1,0,0) 不变 → pivot 经轴映射 [-x,z,y] 恒为 [-1, 0, 0]。
+
+    子世界位置 = 父旋转作用于 (1,0,0) = (cos45, sin45, 0)；
+    子世界旋转 = 45°（继承父）。
+    """
+    pa = math.radians(45.0)
+    parent = FakeObj("Body", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0), eul_xyz=(0.0, 0.0, pa)))
+    child_world_t = (math.cos(pa), math.sin(pa), 0.0)
+    cube = FakeObj("Head", "uC", 'MESH', FakeMatrix(child_world_t, eul_xyz=(0.0, 0.0, pa)), parent=parent)
+    payload = serialize_scene({"objects": [parent, cube], "name": "x"}, scale=1.0)
+
+    cp = payload["cubes"][0]
+    # 局部 (1,0,0) → 轴映射 [-x,z,y] → [-1, 0, 0]，与父是否旋转无关
+    assert abs(cp["pivot"][0] - (-1.0)) < 1e-6, f"pivot[0] 应 -1，实际 {cp['pivot'][0]}"
+    assert abs(cp["pivot"][1]) < 1e-6
+    assert abs(cp["pivot"][2]) < 1e-6

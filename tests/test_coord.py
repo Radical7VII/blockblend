@@ -11,8 +11,13 @@ def test_to_bb_vec_maps_xyz_to_neg_x_z_y():
 
 
 def test_pivot_from_translation():
-    # 位置向量同 to_bb_vec
+    # scale 默认 1.0：位置向量同 to_bb_vec
     assert pivot_from_translation((1.0, 2.0, 3.0)) == [-1.0, 3.0, 2.0]
+
+
+def test_pivot_from_translation_applies_scale():
+    # 1m=16px：先轴映射 [-1,3,2] 再乘 16
+    assert pivot_from_translation((1.0, 2.0, 3.0), scale=16.0) == [-16.0, 48.0, 32.0]
 
 
 def test_rotation_identity_is_zero():
