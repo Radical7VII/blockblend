@@ -20,13 +20,19 @@ Vec3 = Sequence[float]
 
 
 def to_bb_vec(v: Vec3) -> List[float]:
-    """方向/位置向量 Blender → Blockbench：[-x, z, y]。"""
+    """方向/位置向量 Blender → Blockbench：[-x, z, y]（纯轴映射，不含单位换算）。"""
     return [-float(v[0]), float(v[2]), float(v[1])]
 
 
-def pivot_from_translation(t: Vec3) -> List[float]:
-    """对象世界位置 → Blockbench pivot。"""
-    return to_bb_vec(t)
+def pivot_from_translation(t: Vec3, scale: float = 1.0) -> List[float]:
+    """对象世界位置 → Blockbench pivot。
+
+    先做轴映射 [-x, z, y]，再乘 scale（Blender 米 → BB 像素，1m=16px）。
+    scale=1.0 时等价于纯 to_bb_vec，保持向后兼容。
+    """
+    s = float(scale)
+    v = to_bb_vec(t)
+    return [v[i] * s for i in range(3)]
 
 
 def rotation_from_blender_euler(euler_xyz: Vec3) -> List[float]:
