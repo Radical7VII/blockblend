@@ -20,22 +20,17 @@
 
 - Task 1(协议 v2):`82a8c3f`(types/schema/server)+ `dc1a308`(schema 数值约束 + spec 通道必填定稿)。双审查 PASS。
 - Task 2(coord):`2ebf38f` + 修复 `6c50510`(注释区间修正/死代码清理/边界测试)。17 用例。双审查 PASS。
-- Task 3(serializer):实现已提交 `bf2f573`,pytest 42 passed。**质量审查 = Needs fixes,3 个 Important 未修,spec 审查未收齐(会话中断)**。
+- Task 3(serializer):实现 `bf2f573`,**修复 `38edd37`(50 passed)**——7 项审查问题全部处理:帧 0 不丢(None 判断)、scale 改从矩阵取(_local_matrix_scale,Empty.dimensions 恒 0 的坑)、通道独立帧集(_channel_frames,无 keyframe 通道输出 [])、length 用 frame_range、rest 帧不落动画区间(first=min(frame_range[0],首 keyframe),scene.frame_start 不参与——实测修正了 spec 原公式)、非零 rest delta 测试、FakeMatrix/FakeScene 支持 scale。spec §5.2 同步修正。
 
-**Task 3 待修清单(按质量审查报告,必须修完才能继续):**
+**Task 3 修复清单(已全部完成,提交 38edd37):**
 
-1. **[Important] `_collect_action_frames` 的 `or` 兜底吞帧 0 keyframe**:`lo = getattr(scene, "frame_start", None) or 1` 把 `frame_start=0` 当 falsy 换成 1,帧 0 的 keyframe 被静默丢弃(已复现)。改 None 判断:`lo = getattr(scene, "frame_start", None); lo = 1 if lo is None else lo`;`hi ... or 250` 同理。补帧范围钳制测试。
-2. **[Important] 非零 rest 的 delta 语义从未被断言**:现有用例 rest 都是 0。加:rest 在 (3,0,0) 动画到 (5,0,0) → delta=[-2,0,0];rotation rest 30°→pose 100° → delta 70°。
-3. **[Important] FakeScene 保真度不足**:`_update_obj_matrix` 每帧整体覆写 matrix_world,scale 动画测不了(delta 恒 0),父子动画组合错误。至少让 scale 通道可测(scale→dimensions 联动)。
-
-**Minor(择要):** docstring 声称「通道独立帧集」但实现是帧并集(修注释);`ignored_mesh` 计数被 `_` 丢弃是死值(去掉返回值或进 payload);采样热循环每帧重算 `_find_empty_ancestor`(帧循环外缓存);`serialize_animations` 补返回类型标注 `-> Tuple[List[Dict[str, Any]], int]`。
-
-**Task 3 spec 审查补充(2026-08-01 后台完成,与质量审查合并):**
-
-4. **[中] 无 keyframe 的通道被塞入恒等帧而非空数组**:frames 是全通道并集,实现对每个通道遍历全部 frames → 仅 location 动画时 rotation 输出 [0,0,0]×N、scale 输出 [1,1,1]×N。违反 spec §4.3「某一通道无 keyframe 时为空数组 []」且与示例 scale: [] 冲突。改按通道独立帧集输出(每通道只取该通道有 keyframe 的帧),同时消除 docstring 自相矛盾。
-5. **[中] scale 数据源错误**:实现用 `obj.dimensions`(经 cube_size_from_dims),但 Empty.dimensions 恒 (0,0,0)(bound_box 全零,Blender 5.1 实测)→ scale 通道恒 [1,1,1],Empty scale 动画静默丢失。spec §5 表要求「局部 scale」= 从局部矩阵取 scale 分量(mcblend 用 get_local_matrix().to_scale())。改从 `_local_matrix_parts` 的矩阵取 scale,补 scale 动画测试。
-6. **[低] length 公式**:实现 `(frames[-1]−first)/fps`(裁剪后最后采样帧),spec 为 `(frame_range[1]−frame_range[0])/fps`。末 keyframe 被 scene.frame_end 裁剪或 frame_range 与 keyframe 不符时偏小。改直接用 action.frame_range。
-7. **[低] rest_frame**:实现 `max(first−1, 0)`,spec 为 `max(action 首帧−1, scene.frame_start−1)`。默认 frame_start=1 时等价,可顺手对齐。
+~~1. [Important] `_collect_action_frames` 的 `or` 兜底吞帧 0 keyframe~~ → `_frame_range_lo/hi` None 判断
+~~2. [Important] 非零 rest 的 delta 语义从未被断言~~ → 新增 2 用例
+~~3. [Important] FakeScene 保真度不足~~ → FakeMatrix/FakeScene 支持 scale
+~~4. [中] 无 keyframe 的通道被塞入恒等帧~~ → `_channel_frames` 通道独立帧集
+~~5. [中] scale 数据源错误~~ → `_local_matrix_scale` 从矩阵取
+~~6. [低] length 公式~~ → 用 action.frame_range
+~~7. [低] rest_frame~~ → 实测修正:scene.frame_start 不参与,first=min(frame_range[0],首 keyframe);spec §5.2 同步改
 
 **后续任务:** Task 4 diff.ts 动画级 diff → Task 5 applier.ts 动画应用 → Task 6 props/watcher/ui mesh 提示 → Task 7 e2e + 文档 + 真实 Blender 冒烟。每任务仍按 TDD + 双审查(可手动或派 subagent 照做)。
 
