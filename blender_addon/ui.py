@@ -38,6 +38,8 @@ class BlockBlendPanel(bpy.types.Panel):
         if scene.blockblend_last_error:
             # Blender label 无 tooltip 参数（报错重灾区）；错误串来自 client.py 均较短，完整显示
             box.label(text=scene.blockblend_last_error, icon='ERROR')
+        if scene.blockblend_anim_warning:
+            box.label(text=scene.blockblend_anim_warning, icon='INFO')
         if scene.blockblend_last_sync:
             box.label(text=f"上次同步: {scene.blockblend_last_sync}")
 

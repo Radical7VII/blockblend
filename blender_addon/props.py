@@ -26,6 +26,9 @@ def register():
     bpy.types.Scene.blockblend_last_error = bpy.props.StringProperty(
         default="", description="最近一次同步失败的详细信息",
     )
+    bpy.types.Scene.blockblend_anim_warning = bpy.props.StringProperty(
+        default="", description="动画同步提示(如 mesh 动画被忽略)",
+    )
     # 对象级稳定标识：随 .blend 保存，跨会话稳定；空串回退到会话内 as_pointer()
     bpy.types.Object.blockblend_id = bpy.props.StringProperty(
         name="BlockBlend ID", default="",
@@ -38,6 +41,7 @@ def unregister():
         "blockblend_enabled", "blockblend_paused", "blockblend_port",
         "blockblend_debounce_ms", "blockblend_scale",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
+        "blockblend_anim_warning",
     ):
         if hasattr(bpy.types.Scene, prop):
             delattr(bpy.types.Scene, prop)

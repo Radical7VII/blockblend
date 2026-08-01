@@ -41,6 +41,24 @@ def _on_depsgraph_update(scene, depsgraph):
         bpy.app.timers.register(_timer_callback, first_interval=delay)
 
 
+def _serialize(scene):
+    """序列化 + 更新动画警告。返回 payload 或 None(失败)。
+
+    mesh 有 action 时被忽略(Bedrock cube 不能动画),计数写入面板提示。
+    """
+    try:
+        payload = serialize_scene(scene, scale=scene.blockblend_scale)
+    except Exception as e:
+        scene.blockblend_last_error = f"序列化失败: {e}"
+        return None
+    from .serializer import serialize_animations
+    _, ignored = serialize_animations(scene, scale=scene.blockblend_scale)
+    scene.blockblend_anim_warning = (
+        f"{ignored} 个 mesh 动画未同步(Bedrock cube 不能动画)"
+        if ignored else "")
+    return payload
+
+
 def _timer_callback():
     """在主线程被 timers 调用。返回 None 取消 timer；返回数字表示下次间隔。"""
     global _timer, _dirty
@@ -56,10 +74,8 @@ def _timer_callback():
         _timer = None
         return None
     _dirty = False
-    try:
-        payload = serialize_scene(scene, scale=scene.blockblend_scale)
-    except Exception as e:
-        scene.blockblend_last_error = f"序列化失败: {e}"
+    payload = _serialize(scene)
+    if payload is None:
         _timer = None
         return None
     port = scene.blockblend_port
@@ -113,10 +129,8 @@ def _retry_callback():
         global _retry_attempt
         _retry_attempt = 0
         return None
-    try:
-        payload = serialize_scene(scene, scale=scene.blockblend_scale)
-    except Exception as e:
-        scene.blockblend_last_error = f"序列化失败: {e}"
+    payload = _serialize(scene)
+    if payload is None:
         return None
     port = scene.blockblend_port
     threading.Thread(target=_send, args=(payload, port), daemon=True).start()
@@ -128,7 +142,9 @@ def sync_now():
     scene = bpy.context.scene
     if scene is None:
         return
-    payload = serialize_scene(scene, scale=scene.blockblend_scale)
+    payload = _serialize(scene)
+    if payload is None:
+        return
     port = scene.blockblend_port
     threading.Thread(target=_send, args=(payload, port), daemon=True).start()
 
