@@ -95,7 +95,7 @@ export class BlockBlendServer {
     } else if (method === 'POST' && path === '/sync') {
       try {
         const p = JSON.parse(body) as SyncPayload;
-        if (p.protocol !== 'blockblend' || p.version !== 1) {
+        if (p.protocol !== 'blockblend' || p.version !== 2) {
           resp = respond(BAD, { ok: false, error: 'protocol mismatch' });
         } else {
           const r = this.cb.onSync(p);

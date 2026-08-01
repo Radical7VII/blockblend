@@ -2,10 +2,10 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "BlockBlend Sync Payload",
   "type": "object",
-  "required": ["protocol", "version", "source", "scene_id", "scale", "bones", "cubes"],
+  "required": ["protocol", "version", "source", "scene_id", "scale", "bones", "cubes", "animations"],
   "properties": {
     "protocol": { "const": "blockblend" },
-    "version": { "const": 1 },
+    "version": { "const": 2 },
     "source": { "const": "blender" },
     "scene_id": { "type": "string" },
     "scale": { "type": "number", "minimum": 0 },
@@ -38,6 +38,43 @@
           "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
           "inflate": { "type": "number" }
         }
+      }
+    },
+    "animations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "length", "loop", "fps", "bones"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "length": { "type": "number" },
+          "loop": { "enum": ["loop", "once"] },
+          "fps": { "type": "number" },
+          "bones": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": ["rotation", "position", "scale"],
+              "properties": {
+                "rotation": { "type": "array", "items": { "$ref": "#/$defs/keyframe" } },
+                "position": { "type": "array", "items": { "$ref": "#/$defs/keyframe" } },
+                "scale": { "type": "array", "items": { "$ref": "#/$defs/keyframe" } }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "keyframe": {
+      "type": "object",
+      "required": ["time", "value", "interpolation"],
+      "properties": {
+        "time": { "type": "number" },
+        "value": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+        "interpolation": { "enum": ["linear", "step", "catmullrom"] }
       }
     }
   }

@@ -19,12 +19,13 @@ export interface CubePayload {
 
 export interface SyncPayload {
   protocol: 'blockblend';
-  version: 1;
+  version: 2;
   source: 'blender';
   scene_id: string;
   scale: number;
   bones: BonePayload[];
   cubes: CubePayload[];
+  animations: AnimationPayload[];
 }
 
 export interface BoneDiff {
@@ -43,4 +44,25 @@ export interface Diff {
   bones: BoneDiff;
   cubes: CubeDiff;
   sceneChanged: boolean;
+}
+
+export interface KeyframePayload {
+  time: number;
+  value: [number, number, number];
+  interpolation: 'linear' | 'step' | 'catmullrom';
+}
+
+export interface BoneChannel {
+  rotation: KeyframePayload[];
+  position: KeyframePayload[];
+  scale: KeyframePayload[];
+}
+
+export interface AnimationPayload {
+  id: string;
+  name: string;
+  length: number;
+  loop: 'loop' | 'once';
+  fps: number;
+  bones: Record<string, BoneChannel>;
 }
