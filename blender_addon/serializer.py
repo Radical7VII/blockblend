@@ -395,18 +395,20 @@ def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
                         interp = _frame_interpolation(action, channel, f, entries[0][0])
                         val = per_bone[bid][channel][f]
                         chans[channel].append({
-                            "time": round((f - first) / fps, 4),
+                            # time = 帧号/fps:Blender 帧 N 对应 Blockbench 帧 N
+                            # (不减去首帧偏移,帧 0→0、帧 1→1/fps)
+                            "time": round(f / fps, 4),
                             "value": [round(v, 4) for v in val],
                             "interpolation": interp,
                         })
                 bones_out[bid] = chans
 
             use_cyclic = bool(getattr(action, "use_cyclic", False))
-            # length 用 action.frame_range(spec §4.3),非最后一个采样帧
+            # length 覆盖到 action 末帧(帧号/fps),与 time 同映射
             if frame_range:
-                length = (float(frame_range[1]) - first) / fps
+                length = float(frame_range[1]) / fps
             else:
-                length = (frames[-1] - first) / fps
+                length = frames[-1] / fps
             animations.append({
                 "id": action_name,
                 "name": action_name,

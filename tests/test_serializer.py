@@ -439,7 +439,7 @@ def test_empty_action_single_keyframe_rest_delta_zero():
     assert anim["fps"] == 24
     ch = anim["bones"]["uE"]["position"]
     assert len(ch) == 1
-    assert ch[0]["time"] == 0.0
+    assert abs(ch[0]["time"] - 1.0 / 24.0) < 1e-3  # 帧 1 → 1/fps(帧号直映,不归一化)
     assert ch[0]["value"] == [0.0, 0.0, 0.0]
     assert ch[0]["interpolation"] == "linear"
 
@@ -460,8 +460,8 @@ def test_position_animation_delta_and_axis_mapping():
     anim = payload["animations"][0]
     ch = anim["bones"]["uE"]["position"]
     assert len(ch) == 2
-    # time = (frame − 首帧 1)/fps
-    assert abs(ch[1]["time"] - 9.0 / 24.0) < 1e-6
+    # time = 帧号/fps:帧 10 → 10/24(帧号直映,不归一化)
+    assert abs(ch[1]["time"] - 10.0 / 24.0) < 1e-3
     # 帧 10 位置 (2,0,0) → [-x, z, y] → [-2, 0, 0];rest 为 0
     assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
     assert abs(ch[1]["value"][1]) < 1e-6
@@ -659,7 +659,7 @@ def test_length_uses_frame_range_not_last_keyframe():
     scene = FakeScene([e])
     payload = serialize_scene(scene, scale=1.0)
     length = payload["animations"][0]["length"]
-    assert abs(length - 39.0 / 24.0) < 1e-4
+    assert abs(length - 40.0 / 24.0) < 1e-4  # 末帧 40 / fps(帧号直映)
 
 
 def test_rest_frame_uses_scene_frame_start():
