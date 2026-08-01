@@ -30,6 +30,13 @@
 
 **Minor(择要):** docstring 声称「通道独立帧集」但实现是帧并集(修注释);`ignored_mesh` 计数被 `_` 丢弃是死值(去掉返回值或进 payload);采样热循环每帧重算 `_find_empty_ancestor`(帧循环外缓存);`serialize_animations` 补返回类型标注 `-> Tuple[List[Dict[str, Any]], int]`。
 
+**Task 3 spec 审查补充(2026-08-01 后台完成,与质量审查合并):**
+
+4. **[中] 无 keyframe 的通道被塞入恒等帧而非空数组**:frames 是全通道并集,实现对每个通道遍历全部 frames → 仅 location 动画时 rotation 输出 [0,0,0]×N、scale 输出 [1,1,1]×N。违反 spec §4.3「某一通道无 keyframe 时为空数组 []」且与示例 scale: [] 冲突。改按通道独立帧集输出(每通道只取该通道有 keyframe 的帧),同时消除 docstring 自相矛盾。
+5. **[中] scale 数据源错误**:实现用 `obj.dimensions`(经 cube_size_from_dims),但 Empty.dimensions 恒 (0,0,0)(bound_box 全零,Blender 5.1 实测)→ scale 通道恒 [1,1,1],Empty scale 动画静默丢失。spec §5 表要求「局部 scale」= 从局部矩阵取 scale 分量(mcblend 用 get_local_matrix().to_scale())。改从 `_local_matrix_parts` 的矩阵取 scale,补 scale 动画测试。
+6. **[低] length 公式**:实现 `(frames[-1]−first)/fps`(裁剪后最后采样帧),spec 为 `(frame_range[1]−frame_range[0])/fps`。末 keyframe 被 scene.frame_end 裁剪或 frame_range 与 keyframe 不符时偏小。改直接用 action.frame_range。
+7. **[低] rest_frame**:实现 `max(first−1, 0)`,spec 为 `max(action 首帧−1, scene.frame_start−1)`。默认 frame_start=1 时等价,可顺手对齐。
+
 **后续任务:** Task 4 diff.ts 动画级 diff → Task 5 applier.ts 动画应用 → Task 6 props/watcher/ui mesh 提示 → Task 7 e2e + 文档 + 真实 Blender 冒烟。每任务仍按 TDD + 双审查(可手动或派 subagent 照做)。
 
 **验证基线:** `.venv/bin/python -m pytest tests/` = 42 passed;`cd blockbench_plugin && node --test --experimental-strip-types *.test.ts` = 7 passed;HEAD = `bf2f573`。
