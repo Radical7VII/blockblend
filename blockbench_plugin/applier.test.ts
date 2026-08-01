@@ -9,6 +9,7 @@ let cubeSeq = 0, groupSeq = 0;
 
 class MockCube {
   constructor(opts) {
+    this.type = 'cube';
     this.uuid = `cube_${++cubeSeq}`;
     this.name = opts.name;
     this.from = opts.from;
@@ -16,7 +17,9 @@ class MockCube {
     this.origin = opts.origin;
     this.rotation = opts.rotation;
     this.parent = null;
+    this.children = [];
     cubes.set(this.uuid, this);
+    if (globalThis.Outliner) { Outliner.root.push(this); Outliner.nodes.push(this); }
   }
   addTo(parent, idx) { this.parent = parent; return this; }
   init() { return this; }
@@ -25,11 +28,14 @@ class MockCube {
 }
 class MockGroup {
   constructor(opts) {
+    this.type = 'group';
     this.uuid = `group_${++groupSeq}`;
     this.name = opts.name;
     this.origin = opts.origin;
     this.rotation = opts.rotation;
+    this.children = [];
     groups.set(this.uuid, this);
+    if (globalThis.Outliner) { Outliner.root.push(this); Outliner.nodes.push(this); }
   }
   addTo(parent, idx) { return this; }
   init() { return this; }
@@ -38,6 +44,7 @@ class MockGroup {
 
 globalThis.Cube = MockCube;
 globalThis.Group = MockGroup;
+globalThis.Outliner = { root: [], nodes: [] };
 globalThis.Format = { id: 'bedrock' };
 globalThis.Undo = {
   initEdit() {}, finishEdit() {}, cancelEdit() {},
@@ -113,6 +120,64 @@ test('连续两次同 id 不同位置 → 第二次应为 updated，不新建', 
   const cubeCountAfter2 = cubes.size;
   assert.equal(cubeCountAfter2, 1, '第二次不应新建 cube（应更新已有的）');
   assert.equal(r2.applied.cubes, 1, 'updated 计入 applied.cubes（added+updated）');
+});
+
+test('BB 原生 group/cube（id == uuid）→ 复用不复制', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  // 预置原生节点：直接构造 MockGroup/MockCube（自动进 Outliner.root）
+  const nativeGroup = new MockGroup({ name: 'Arm', origin: [0, 8, 0], rotation: [0, 0, 0] });
+  const nativeCube = new MockCube({
+    name: 'C', from: [0, 0, 0], to: [1, 1, 1], origin: [0, 0, 0], rotation: [0, 0, 0],
+  });
+  const p = {
+    protocol: 'blockblend', version: 2, source: 'blender', scene_id: 's1', scale: 1,
+    bones: [
+      { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] },
+      { id: nativeGroup.uuid, name: 'Arm', parent: 'bb_root', pivot: [0, 8, 0], rotation: [0, 0, 0] },
+    ],
+    cubes: [{
+      id: nativeCube.uuid, name: 'C', bone: nativeGroup.uuid,
+      origin: [0, 0, 0], size: [1, 1, 1], pivot: [0.5, 0.5, 0.5], rotation: [0, 0, 0], inflate: 0,
+    }],
+  };
+  const r = applier.apply(p);
+  assert.equal(r.applied.bones, 1);
+  assert.equal(groups.size, 1, '原生 group 复用，不复制新节点');
+  assert.equal(cubes.size, 1, '原生 cube 复用，不复制新节点');
+  assert.equal(applier.getBoneId(nativeGroup), nativeGroup.uuid, '反查表已绑定原生节点');
+  assert.equal(applier.getCubeId(nativeCube), nativeCube.uuid);
+  // 再次 apply：幂等，仍不新建
+  applier.apply(p);
+  assert.equal(groups.size, 1);
+  assert.equal(cubes.size, 1);
+});
+
+test('挂在 group 下的原生 cube（id == uuid）→ 复用不复制', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  // group 下嵌 cube（用户场景：empty 下的 cube）
+  const g = new MockGroup({ name: 'Arm', origin: [0, 8, 0], rotation: [0, 0, 0] });
+  const c = new MockCube({
+    name: 'C', from: [0, 0, 0], to: [1, 1, 1], origin: [0, 0, 0], rotation: [0, 0, 0],
+  });
+  g.children.push(c);
+  c.parent = g;
+  const p = {
+    protocol: 'blockblend', version: 2, source: 'blender', scene_id: 's1', scale: 1,
+    bones: [
+      { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] },
+      { id: g.uuid, name: 'Arm', parent: 'bb_root', pivot: [0, 8, 0], rotation: [0, 0, 0] },
+    ],
+    cubes: [{
+      id: c.uuid, name: 'C', bone: g.uuid,
+      origin: [0, 0, 0], size: [1, 1, 1], pivot: [0.5, 0.5, 0.5], rotation: [0, 0, 0], inflate: 0,
+    }],
+  };
+  applier.apply(p);
+  assert.equal(groups.size, 1, '原生 group 复用');
+  assert.equal(cubes.size, 1, 'group 下的原生 cube 复用，不复制');
+  assert.equal(applier.getCubeId(c), c.uuid);
+  applier.apply(p);
+  assert.equal(cubes.size, 1, '幂等重放仍不新建');
 });
 
 test('动画 added 创建 Animation 与 keyframes', () => {

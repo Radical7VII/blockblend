@@ -1,6 +1,7 @@
 /// <reference types="blockbench-types" />
 import { BlockBlendServer } from './server.ts';
 import { applier } from './applier.ts';
+import { serializeProject } from './snapshot.ts';
 import type { SyncPayload } from './types.ts';
 
 let server: BlockBlendServer | null = null;
@@ -28,6 +29,7 @@ BBPlugin.register('blockblend', {
     server = new BlockBlendServer(net as any, {
       onSync: (p: SyncPayload) => applier.apply(p),
       onHealth: () => true,
+      onSnapshot: () => serializeProject(),
     });
     server.start(port).then(() => {
       Blockbench.showQuickMessage(`BlockBlend 监听 :${port}`, 2000);

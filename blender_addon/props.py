@@ -69,10 +69,10 @@ def register():
     bpy.types.Scene.blockblend_anim_warning = bpy.props.StringProperty(
         default="", description="动画同步提示(如 mesh 动画被忽略)",
     )
-    # 对象级稳定标识：随 .blend 保存，跨会话稳定；空串回退到会话内 as_pointer()
+    # 对象级稳定标识：随 .blend 保存，跨会话稳定；序列化时为空自动生成 uuid 并写回
     bpy.types.Object.blockblend_id = bpy.props.StringProperty(
         name="BlockBlend ID", default="",
-        description="跨会话稳定标识；留空则使用会话内指针 id",
+        description="跨会话稳定标识；无需手动设置，插件自动生成",
     )
 
 

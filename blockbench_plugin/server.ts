@@ -18,6 +18,7 @@ interface NetModule {
 export interface ServerCallbacks {
   onSync: (payload: SyncPayload) => { ok: boolean; error?: string; applied?: { bones: number; cubes: number } };
   onHealth: () => boolean;
+  onSnapshot: () => { ok: boolean; payload?: SyncPayload; error?: string };
 }
 
 const OK = 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n';
@@ -92,6 +93,14 @@ export class BlockBlendServer {
     let resp: string;
     if (method === 'GET' && path === '/health') {
       resp = respond(OK, { ok: this.cb.onHealth() });
+    } else if (method === 'GET' && path === '/snapshot') {
+      try {
+        const r = this.cb.onSnapshot();
+        resp = r.ok ? respond(OK, r.payload) : respond(ERR, r);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        resp = respond(ERR, { ok: false, error: msg });
+      }
     } else if (method === 'POST' && path === '/sync') {
       try {
         const p = JSON.parse(body) as SyncPayload;

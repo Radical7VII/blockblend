@@ -12,6 +12,15 @@ class Applier {
   private animNodes: Record<string, Animation> = {};
   private animWarnings: string[] = [];
 
+  // 反向同步反查映射:BB 对象 → Blender 上次推送的 payload id(snapshot 序列化用)
+  public boneIds: Map<Group, string> = new Map();
+  public cubeIds: Map<Cube, string> = new Map();
+  public animIds: Map<Animation, string> = new Map();
+
+  getBoneId(g: Group): string | undefined { return this.boneIds.get(g); }
+  getCubeId(c: Cube): string | undefined { return this.cubeIds.get(c); }
+  getAnimId(a: Animation): string | undefined { return this.animIds.get(a); }
+
   private ensureBedrock(): boolean {
     if (typeof Format === 'undefined') return false;
     if (Format.id !== 'bedrock') {
@@ -28,6 +37,7 @@ class Applier {
     }
     for (const id in this.animNodes) { this.animNodes[id]?.remove(false, false); }
     this.boneNodes = {}; this.cubeNodes = {}; this.animNodes = {};
+    this.boneIds.clear(); this.cubeIds.clear(); this.animIds.clear();
     this.animWarnings = [];
   }
 
@@ -40,11 +50,13 @@ class Applier {
       };
     }
     const diff = computeDiff(this.lastPayload, payload);
+    const uuidBones = this.indexUuidBones();
+    const uuidCubes = this.indexUuidCubes();
     Undo.initEdit({ outliner: true, elements: Cube.all, selection: true });
     try {
       if (diff.sceneChanged) this.clearAll();
-      this.applyBones(payload, diff);
-      this.applyCubes(diff);
+      this.applyBones(payload, diff, uuidBones);
+      this.applyCubes(diff, uuidCubes);
       this.applyAnimations(diff);
       this.lastPayload = payload;
       Undo.finishEdit('BlockBlend sync');
@@ -63,19 +75,70 @@ class Applier {
     }
   }
 
+  // 全树索引：payload id == 节点 uuid 时复用既有节点（BB 原生工程 / 插件
+  // 重启后内存表为空）。查找顺序：本会话表 → uuid 索引 → 新建。
+  // 优先用 Outliner.nodes（引擎维护的扁平全量列表：Project.groups + 
+  // Project.elements，含嵌套），单遍过滤即可覆盖所有层级；回退 root 树遍历。
+  private indexUuidBones(): Map<string, Group> {
+    const m = new Map<string, Group>();
+    const collect = (node: OutlinerNode) => {
+      if (node.type === 'group') {
+        m.set(node.uuid, node as Group);
+        if ((node as Group).children?.length) {
+          for (const c of (node as Group).children) collect(c);
+        }
+      } else if (node.type === 'cube' && (node as Cube).children?.length) {
+        for (const c of (node as Cube).children) collect(c);
+      }
+    };
+    if (typeof Outliner === 'undefined') return m;
+    const nodes = Outliner.nodes;
+    if (nodes) {
+      for (const n of nodes) collect(n);
+      return m;
+    }
+    for (const n of Outliner.root ?? []) collect(n);
+    return m;
+  }
+
+  private indexUuidCubes(): Map<string, Cube> {
+    const m = new Map<string, Cube>();
+    const collect = (node: OutlinerNode) => {
+      if (node.type === 'cube') {
+        m.set(node.uuid, node as Cube);
+        if ((node as Cube).children?.length) {
+          for (const c of (node as Cube).children) collect(c);
+        }
+      } else if (node.type === 'group' && (node as Group).children?.length) {
+        for (const c of (node as Group).children) collect(c);
+      }
+    };
+    if (typeof Outliner === 'undefined') return m;
+    const nodes = Outliner.nodes;
+    if (nodes) {
+      for (const n of nodes) collect(n);
+      return m;
+    }
+    for (const n of Outliner.root ?? []) collect(n);
+    return m;
+  }
+
   private rootGroup(): Group | undefined { return this.boneNodes[ROOT_ID]; }
 
-  private applyBones(payload: SyncPayload, diff: Diff) {
+  private applyBones(payload: SyncPayload, diff: Diff, uuidBones: Map<string, Group>) {
     const byId: Record<string, BonePayload> = {};
     for (const b of payload.bones) byId[b.id] = b;
     for (const id of diff.bones.removed) {
       if (id !== ROOT_ID) this.boneNodes[id]?.remove();
+      const g = this.boneNodes[id];
+      if (g) this.boneIds.delete(g);
       delete this.boneNodes[id];
     }
     const ordered = this.topoOrder([...diff.bones.added, ...diff.bones.updated], byId);
     for (const b of ordered) {
       if (b.id === ROOT_ID) continue;
       let g = this.boneNodes[b.id];
+      if (!g) g = uuidBones.get(b.id);  // BB 原生节点（id == uuid）→ 复用，不复制
       if (!g) {
         g = new Group({
           name: b.name,
@@ -85,12 +148,13 @@ class Applier {
         const parent = b.parent ? this.boneNodes[b.parent] : this.rootGroup();
         g.addTo(parent, 0);
         g.init();
-        this.boneNodes[b.id] = g;
       } else {
         g.name = b.name;
         g.origin = [...b.pivot] as [number, number, number];
         g.rotation = [...b.rotation] as [number, number, number];
       }
+      this.boneNodes[b.id] = g;
+      this.boneIds.set(g, b.id);
     }
   }
 
@@ -107,15 +171,20 @@ class Applier {
     return out;
   }
 
-  private applyCubes(diff: Diff) {
-    for (const id of diff.cubes.removed) { this.cubeNodes[id]?.remove(); delete this.cubeNodes[id]; }
-    for (const c of diff.cubes.added) this.addCube(c);
+  private applyCubes(diff: Diff, uuidCubes: Map<string, Cube>) {
+    for (const id of diff.cubes.removed) {
+      const cube = this.cubeNodes[id];
+      if (cube) { cube.remove(); this.cubeIds.delete(cube); }
+      delete this.cubeNodes[id];
+    }
+    for (const c of diff.cubes.added) this.addCube(c, uuidCubes);
     for (const c of diff.cubes.updated) this.updateCube(c);
   }
 
   private applyAnimations(diff: Diff) {
     for (const id of diff.animations.removed) {
-      this.animNodes[id]?.remove(false, false);
+      const anim = this.animNodes[id];
+      if (anim) { anim.remove(false, false); this.animIds.delete(anim); }
       delete this.animNodes[id];
     }
     for (const a of diff.animations.added) this.addAnimation(a);
@@ -126,6 +195,7 @@ class Applier {
     const anim = new Animation({ name: a.name, length: a.length, loop: a.loop });
     anim.add(false);
     this.animNodes[a.id] = anim;
+    this.animIds.set(anim, a.id);
     this.fillAnimation(anim, a);
   }
 
@@ -168,7 +238,15 @@ class Applier {
     }
   }
 
-  private addCube(c: CubePayload) {
+  private addCube(c: CubePayload, uuidCubes: Map<string, Cube>) {
+    const existing = this.cubeNodes[c.id] ?? uuidCubes.get(c.id);
+    if (existing) {
+      // BB 原生 cube（id == uuid）→ 复用并走更新路径，不复制
+      this.cubeNodes[c.id] = existing;
+      this.cubeIds.set(existing, c.id);
+      this.updateCube(c);
+      return;
+    }
     const to: [number, number, number] = [
       c.origin[0] + c.size[0], c.origin[1] + c.size[1], c.origin[2] + c.size[2],
     ];
@@ -183,6 +261,7 @@ class Applier {
     cube.addTo(parent, 0);
     cube.init();
     this.cubeNodes[c.id] = cube;
+    this.cubeIds.set(cube, c.id);
   }
 
   private updateCube(c: CubePayload) {

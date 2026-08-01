@@ -6,7 +6,7 @@
   "properties": {
     "protocol": { "const": "blockblend" },
     "version": { "const": 2 },
-    "source": { "const": "blender" },
+    "source": { "enum": ["blender", "blockbench"] },
     "scene_id": { "type": "string" },
     "scale": { "type": "number", "minimum": 0 },
     "bones": {
@@ -36,7 +36,20 @@
           "size": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
           "pivot": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
           "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-          "inflate": { "type": "number" }
+          "inflate": { "type": "number" },
+          "uv": {
+            "type": ["object", "null"],
+            "properties": {
+              "north": { "$ref": "#/$defs/cube_face_uv" },
+              "east": { "$ref": "#/$defs/cube_face_uv" },
+              "south": { "$ref": "#/$defs/cube_face_uv" },
+              "west": { "$ref": "#/$defs/cube_face_uv" },
+              "up": { "$ref": "#/$defs/cube_face_uv" },
+              "down": { "$ref": "#/$defs/cube_face_uv" }
+            }
+          },
+          "texture": { "type": ["string", "null"] },
+          "texture_size": { "type": ["array", "null"], "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
         }
       }
     },
@@ -68,6 +81,14 @@
     }
   },
   "$defs": {
+    "cube_face_uv": {
+      "type": "object",
+      "required": ["uv"],
+      "properties": {
+        "uv": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+        "rotation": { "type": "number" }
+      }
+    },
     "keyframe": {
       "type": "object",
       "required": ["time", "value", "interpolation"],

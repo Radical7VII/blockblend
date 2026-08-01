@@ -6,6 +6,13 @@ export interface BonePayload {
   rotation: [number, number, number];
 }
 
+export interface CubeFaceUV {
+  /** 像素矩形 [x1, y1, x2, y2]，BB 纹理坐标（左上原点，v 向下） */
+  uv: [number, number, number, number];
+  /** 面 UV 旋转（0/90/180/270，BB face.rotation） */
+  rotation: number;
+}
+
 export interface CubePayload {
   id: string;
   name: string;
@@ -15,12 +22,18 @@ export interface CubePayload {
   pivot: [number, number, number];
   rotation: [number, number, number];
   inflate: number;
+  /** 六面 UV（像素矩形）；仅含 enabled 的面。无纹理时为 null */
+  uv: Partial<Record<'north' | 'east' | 'south' | 'west' | 'up' | 'down', CubeFaceUV>> | null;
+  /** 主纹理（材质）名；无纹理为 null */
+  texture: string | null;
+  /** 主纹理像素尺寸 [宽, 高]，Blender 端 UV 归一化用；无纹理为 null */
+  texture_size: [number, number] | null;
 }
 
 export interface SyncPayload {
   protocol: 'blockblend';
   version: 2;
-  source: 'blender';
+  source: 'blender' | 'blockbench';
   scene_id: string;
   scale: number;
   bones: BonePayload[];
