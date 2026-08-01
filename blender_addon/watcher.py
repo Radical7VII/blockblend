@@ -68,12 +68,14 @@ def _serialize(scene):
     mesh 有 action 时被忽略(Bedrock cube 不能动画),计数写入面板提示。
     """
     try:
-        payload = serialize_scene(scene, scale=_scale())
+        payload = serialize_scene(scene, scale=_scale(),
+                                  time_mode=scene.blockblend_time_mode)
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
         return None
     from .serializer import serialize_animations
-    _, ignored = serialize_animations(scene, scale=_scale())
+    _, ignored = serialize_animations(scene, scale=_scale(),
+                                      time_mode=scene.blockblend_time_mode)
     scene.blockblend_anim_warning = (
         f"{ignored} 个 mesh 动画未同步(Bedrock cube 不能动画)"
         if ignored else "")

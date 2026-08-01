@@ -26,6 +26,8 @@ class BlockBlendPanel(bpy.types.Panel):
         sub.prop(scene, "blockblend_paused", toggle=True)
 
         # 连接：端口在偏好设置
+        # 动画时间映射：帧号直映（默认）/ 时间归一化
+        layout.prop(scene, "blockblend_time_mode")
         # 状态框：状态 + 立即同步同行，错误 tooltip 全量
         box = layout.box()
         row = box.row()

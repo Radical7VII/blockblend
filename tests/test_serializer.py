@@ -1,5 +1,14 @@
 import math
-from blender_addon.serializer import serialize_scene
+import pytest
+from blender_addon.serializer import serialize_scene, _anim_cache
+
+
+@pytest.fixture(autouse=True)
+def _clear_anim_cache():
+    """每个测试前清空动画指纹缓存,避免测试间串扰。"""
+    _anim_cache.clear()
+    yield
+    _anim_cache.clear()
 
 
 def _matmul(a, b):
@@ -430,7 +439,7 @@ def test_empty_action_single_keyframe_rest_delta_zero():
     assert anim["fps"] == 24
     ch = anim["bones"]["uE"]["position"]
     assert len(ch) == 1
-    assert ch[0]["time"] == 0.0
+    assert abs(ch[0]["time"] - 1.0 / 24.0) < 1e-3  # 帧 1 → 1/fps(帧号直映,不归一化)
     assert ch[0]["value"] == [0.0, 0.0, 0.0]
     assert ch[0]["interpolation"] == "linear"
 
@@ -451,8 +460,8 @@ def test_position_animation_delta_and_axis_mapping():
     anim = payload["animations"][0]
     ch = anim["bones"]["uE"]["position"]
     assert len(ch) == 2
-    # time = (frame − 首帧 1)/fps
-    assert abs(ch[1]["time"] - 9.0 / 24.0) < 1e-6
+    # time = 帧号/fps:帧 10 → 10/24(帧号直映,不归一化)
+    assert abs(ch[1]["time"] - 10.0 / 24.0) < 1e-3
     # 帧 10 位置 (2,0,0) → [-x, z, y] → [-2, 0, 0];rest 为 0
     assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
     assert abs(ch[1]["value"][1]) < 1e-6
@@ -650,7 +659,7 @@ def test_length_uses_frame_range_not_last_keyframe():
     scene = FakeScene([e])
     payload = serialize_scene(scene, scale=1.0)
     length = payload["animations"][0]["length"]
-    assert abs(length - 39.0 / 24.0) < 1e-4
+    assert abs(length - 40.0 / 24.0) < 1e-4  # 末帧 40 / fps(帧号直映)
 
 
 def test_rest_frame_uses_scene_frame_start():
@@ -689,3 +698,108 @@ def test_rest_frame_before_first_keyframe():
     # 采样帧裁剪到 [20, 40] → 只留帧 30;rest=帧 4(值 5)→ delta = 7−5 = 2 → [-2,0,0]
     assert len(ch) == 1
     assert abs(ch[0]["value"][0] - (-2.0)) < 1e-6
+
+
+def test_animation_cache_hit_avoids_resampling():
+    """几何变更(不动动画)时命中指纹缓存,复用上次动画输出。
+
+    回归:旧实现每次 serialize 都 frame_set 采样动画,用户在 Blender 旋转物体
+    (未提交 keyframe)会被动画系统按采样帧重算矩阵而拽回原位。缓存使纯几何
+    变更不再触发采样。
+    """
+    from blender_addon.serializer import _anim_cache
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 1.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)]))
+    scene = FakeScene([e])
+
+    p1 = serialize_scene(scene, scale=1.0)
+    assert len(_anim_cache) == 1, "首次应写入缓存"
+    anim1 = p1["animations"][0]["bones"]["uE"]["position"]
+
+    # 几何变更:移动 Empty 但不动 action/keyframe → 应命中缓存
+    e.matrix_world = FakeMatrix((5.0, 0.0, 0.0))
+    p2 = serialize_scene(scene, scale=1.0)
+    anim2 = p2["animations"][0]["bones"]["uE"]["position"]
+    assert anim2 == anim1, "几何变更不应改变动画输出(缓存命中)"
+    assert len(_anim_cache) == 1, "命中不应新增缓存条目"
+
+
+def test_animation_cache_invalidated_on_keyframe_change():
+    """动画数据变化(keyframe 值)时指纹失效,重新采样。"""
+    from blender_addon.serializer import _anim_cache
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    act = FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 1.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)])
+    e.animation_data = FakeAnimationData(act)
+    scene = FakeScene([e])
+
+    p1 = serialize_scene(scene, scale=1.0)
+    anim1 = p1["animations"][0]["bones"]["uE"]["position"]
+
+    # 改 keyframe 值:帧 10 从 1.0 → 3.0
+    act.fcurves[0].keyframe_points[1].co = (10, 3.0)
+    p2 = serialize_scene(scene, scale=1.0)
+    anim2 = p2["animations"][0]["bones"]["uE"]["position"]
+    assert anim2 != anim1, "keyframe 变更应重新采样"
+    assert abs(anim2[1]["value"][0] - (-3.0)) < 1e-6, "新采样值应为 -3(翻 X)"
+
+
+def test_time_mode_normalized_maps_first_frame_to_zero():
+    """归一化模式:动画首帧映射到 time 0。"""
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(10, 0.0), (20, 1.0)], axis=0),
+                 _fcurve('location', [(10, 0.0)], axis=1),
+                 _fcurve('location', [(10, 0.0)], axis=2)],
+        frame_range=(10, 20)))
+    scene = FakeScene([e])
+    payload = serialize_scene(scene, scale=1.0, time_mode='normalized')
+    ch = payload["animations"][0]["bones"]["uE"]["position"]
+    assert len(ch) == 2
+    # 首帧 10 → time 0;帧 20 → (20−10)/24
+    assert abs(ch[0]["time"]) < 1e-6
+    assert abs(ch[1]["time"] - 10.0 / 24.0) < 1e-3
+    length = payload["animations"][0]["length"]
+    assert abs(length - 10.0 / 24.0) < 1e-3  # (末帧−首帧)/fps
+
+
+def test_time_mode_frame_direct_keeps_frame_number():
+    """帧号直映模式(默认):帧 10 → time 10/24,不归一化。"""
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(10, 0.0), (20, 1.0)], axis=0),
+                 _fcurve('location', [(10, 0.0)], axis=1),
+                 _fcurve('location', [(10, 0.0)], axis=2)],
+        frame_range=(10, 20)))
+    scene = FakeScene([e])
+    payload = serialize_scene(scene, scale=1.0, time_mode='frame')
+    ch = payload["animations"][0]["bones"]["uE"]["position"]
+    assert abs(ch[0]["time"] - 10.0 / 24.0) < 1e-3
+    assert abs(ch[1]["time"] - 20.0 / 24.0) < 1e-3
+    length = payload["animations"][0]["length"]
+    assert abs(length - 20.0 / 24.0) < 1e-3  # 末帧/fps
+
+
+def test_time_mode_change_invalidates_cache():
+    """切换时间模式 → 指纹失效,重新采样(缓存含 time_mode)。"""
+    from blender_addon.serializer import _anim_cache
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(10, 0.0), (20, 1.0)], axis=0),
+                 _fcurve('location', [(10, 0.0)], axis=1),
+                 _fcurve('location', [(10, 0.0)], axis=2)],
+        frame_range=(10, 20)))
+    scene = FakeScene([e])
+
+    p1 = serialize_scene(scene, scale=1.0, time_mode='frame')
+    t1 = p1["animations"][0]["bones"]["uE"]["position"][0]["time"]
+    p2 = serialize_scene(scene, scale=1.0, time_mode='normalized')
+    t2 = p2["animations"][0]["bones"]["uE"]["position"][0]["time"]
+    assert abs(t1 - 10.0 / 24.0) < 1e-3
+    assert abs(t2) < 1e-6
+    assert len(_anim_cache) == 2, "两种模式各占一个缓存条目"
