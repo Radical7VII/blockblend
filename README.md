@@ -34,12 +34,8 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 
 ### Blender add-on
 
-1. 打包：
-   ```bash
-   cd blender_addon && zip -r ../blockblend_addon.zip . -x '*.pyc' '__pycache__/*'
-   ```
-   （仓库根已附带构建好的 `blockblend_addon.zip`。）
-2. Blender → Edit → Preferences → Add-ons → Install → 选 `blockblend_addon.zip` → 勾选启用。
+1. 把 `blender_addon/` 目录放入 Blender 的 addons 目录（macOS：`~/Library/Application Support/Blender/<版本>/scripts/addons/`），或在 VSCode 里用 Blender 扩展开发模式直接链接仓库目录。
+2. Blender → Edit → Preferences → Add-ons → 找到 BlockBlend → 勾选启用。
 3. N 面板（右侧侧栏）出现「BlockBlend」标签页。
 
 ## 使用

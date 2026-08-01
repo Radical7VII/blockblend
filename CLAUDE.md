@@ -36,8 +36,8 @@ cd blockbench_plugin && node --test --experimental-strip-types *.test.ts
 # 构建 Blockbench 插件 → dist/blockblend.js
 cd blockbench_plugin && node build.mjs
 
-# 打包 Blender add-on → blockblend_addon.zip
-cd blender_addon && zip -r ../blockblend_addon.zip . -x '*.pyc' '__pycache__/*'
+# Blender add-on 无需打包：把 blender_addon/ 链接到 Blender addons 目录
+#（或 VSCode 扩展开发模式），改完在 Blender 里刷新即可
 
 # 跨语言联调（无需 GUI）
 node --experimental-strip-types blockbench_plugin/e2e_harness.mjs

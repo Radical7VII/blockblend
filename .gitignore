@@ -7,8 +7,5 @@ __pycache__/
 node_modules/
 blockbench_plugin/dist/
 
-# Build artifacts
-blockblend_addon.zip
-
 # OS
 .DS_Store
