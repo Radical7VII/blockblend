@@ -37,7 +37,7 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。映射与 mcblend 同步�
 ## 常用命令
 
 ```bash
-# Python 测试（111 个，无需 Blender）
+# Python 测试（128 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
 .venv/bin/python -m pytest tests/
 
 # TS 测试（34 个，无需 Blockbench）
