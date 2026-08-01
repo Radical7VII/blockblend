@@ -1,4 +1,8 @@
-"""N 面板「BlockBlend」。"""
+"""N 面板「BlockBlend」。
+
+布局：主开关（同行紧凑）→ 端口/缩放/防抖平铺 → 状态框（含立即同步）
+→ 选中对象（仅选中时显示）。控件量小，不做折叠。
+"""
 import bpy
 
 
@@ -12,34 +16,42 @@ class BlockBlendPanel(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        col = layout.column()
-        col.prop(scene, "blockblend_enabled")
-        col.prop(scene, "blockblend_paused")
-        col.prop(scene, "blockblend_port")
-        col.prop(scene, "blockblend_scale")
-        col.prop(scene, "blockblend_debounce_ms")
-        layout.separator()
+
+        # 主开关：启用同步 + 暂停（未启用时暂停置灰）
+        row = layout.row(align=True)
+        row.prop(scene, "blockblend_enabled", toggle=True)
+        sub = row.row(align=True)
+        sub.enabled = scene.blockblend_enabled
+        sub.prop(scene, "blockblend_paused", toggle=True)
+
+        # 连接与换算：端口 / 缩放 / 防抖
+        layout.prop(scene, "blockblend_port")
+        layout.prop(scene, "blockblend_scale")
+        layout.prop(scene, "blockblend_debounce_ms")
+
+        # 状态框：状态 + 立即同步同行，错误 tooltip 全量
         box = layout.box()
+        row = box.row()
         icon = 'LINKED' if scene.blockblend_status == "已连接" else 'UNLINKED'
-        box.label(text=f"状态: {scene.blockblend_status}", icon=icon)
+        row.label(text=f"状态: {scene.blockblend_status}", icon=icon)
+        row.operator("blockblend.sync_now", text="立即同步", icon='FILE_REFRESH')
         if scene.blockblend_last_error:
-            box.label(text=scene.blockblend_last_error[:120], icon='ERROR')
+            box.label(text=scene.blockblend_last_error[:120], icon='ERROR',
+                      tooltip=scene.blockblend_last_error)
         if scene.blockblend_last_sync:
             box.label(text=f"上次同步: {scene.blockblend_last_sync}")
-        layout.separator()
-        layout.operator("blockblend.sync_now", text="立即同步", icon='FILE_REFRESH')
-        layout.separator()
-        # 选中对象的稳定 id 管理
-        layout.label(text="选中对象", icon='OBJECT_DATA')
+
+        # 选中对象的稳定 id 管理：仅在有选中对象时显示
         obj = context.active_object
         if obj is not None:
-            row = layout.row()
-            row.prop(obj, "blockblend_id", text="ID")
+            layout.separator()
+            box = layout.box()
+            box.label(text="选中对象", icon='OBJECT_DATA')
+            row = box.row(align=True)
+            row.prop(obj, "blockblend_id", text="")
+            row.operator("blockblend.gen_id", text="生成", icon='FILE_NEW')
             if not obj.blockblend_id:
-                layout.label(text="留空 = 会话内 id（重开文件会变）", icon='INFO')
-            layout.operator("blockblend.gen_id", text="生成随机 ID", icon='FILE_NEW')
-        else:
-            layout.label(text="未选中对象", icon='INFO')
+                box.label(text="留空 = 会话内 id（重开文件会变）", icon='INFO')
 
 
 class BlockBlendSyncNowOperator(bpy.types.Operator):
