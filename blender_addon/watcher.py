@@ -16,6 +16,27 @@ _retry_attempt = 0
 _retry_timer = None
 
 
+def _prefs():
+    """当前 addon 的偏好设置；未注册/不可用时返回 None。"""
+    addon = bpy.context.preferences.addons.get(__package__)
+    return addon.preferences if addon is not None else None
+
+
+def _debounce_ms():
+    prefs = _prefs()
+    return prefs.blockblend_debounce_ms if prefs is not None else 80
+
+
+def _scale():
+    prefs = _prefs()
+    return prefs.blockblend_scale if prefs is not None else 16.0
+
+
+def _port():
+    prefs = _prefs()
+    return prefs.blockblend_port if prefs is not None else 32456
+
+
 def _has_relevant_change(depsgraph):
     """只对 MESH/EMPTY 变更感兴趣。"""
     try:
@@ -37,7 +58,7 @@ def _on_depsgraph_update(scene, depsgraph):
     _dirty = True
     global _timer
     if _timer is None:
-        delay = max(0.001, scene.blockblend_debounce_ms / 1000.0)
+        delay = max(0.001, _debounce_ms() / 1000.0)
         bpy.app.timers.register(_timer_callback, first_interval=delay)
 
 
@@ -47,13 +68,13 @@ def _serialize(scene):
     mesh 有 action 时被忽略(Bedrock cube 不能动画),计数写入面板提示。
     """
     try:
-        payload = serialize_scene(scene, scale=scene.blockblend_scale,
+        payload = serialize_scene(scene, scale=_scale(),
                                   time_mode=scene.blockblend_time_mode)
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
         return None
     from .serializer import serialize_animations
-    _, ignored = serialize_animations(scene, scale=scene.blockblend_scale,
+    _, ignored = serialize_animations(scene, scale=_scale(),
                                       time_mode=scene.blockblend_time_mode)
     scene.blockblend_anim_warning = (
         f"{ignored} 个 mesh 动画未同步(Bedrock cube 不能动画)"
@@ -80,10 +101,10 @@ def _timer_callback():
     if payload is None:
         _timer = None
         return None
-    port = scene.blockblend_port
+    port = _port()
     threading.Thread(target=_send, args=(payload, port), daemon=True).start()
     # 短周期再跑一次，把期间产生的新变更吃掉
-    return max(0.001, scene.blockblend_debounce_ms / 1000.0)
+    return max(0.001, _debounce_ms() / 1000.0)
 
 
 def _send(payload, port):
@@ -134,7 +155,7 @@ def _retry_callback():
     payload = _serialize(scene)
     if payload is None:
         return None
-    port = scene.blockblend_port
+    port = _port()
     threading.Thread(target=_send, args=(payload, port), daemon=True).start()
     return None
 
@@ -147,7 +168,7 @@ def sync_now():
     payload = _serialize(scene)
     if payload is None:
         return
-    port = scene.blockblend_port
+    port = _port()
     threading.Thread(target=_send, args=(payload, port), daemon=True).start()
 
 
