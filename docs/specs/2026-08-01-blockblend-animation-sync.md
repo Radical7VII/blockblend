@@ -101,15 +101,15 @@
 
 - `animations`：完整动画集合（全量快照）。无动画时为空数组 `[]`。
 - `id` / `name`：action 名。Blender data-block 名全局唯一，重命名 action = 删旧建新。
-- `length`：动画时长（秒），`(action.frame_range 末帧 − 首帧) / fps`。
+- `length`：动画时长（秒），`(action.frame_range 末帧 − 首帧) / fps`。非负（`minimum: 0`）。
 - `loop`：`'loop'`（use_cyclic）或 `'once'`。
-- `fps`：场景 `scene.render.fps`，供 Blockbench 端展示/换算参考。
+- `fps`：场景 `scene.render.fps`，供 Blockbench 端展示/换算参考。正数（`exclusiveMinimum: 0`）。
 - `bones`：**按 bone_id 分组**的通道字典。key：bone id（即一期 bones 数组中的 id，`bb_root` 或 Empty 的 blockblend_id）；value：`rotation` / `position` / `scale` 三个通道数组。
 - 通道数组：每项为 keyframe `{ time, value, interpolation }`。
   - `time`：秒，`(frame − 首帧) / fps`。
   - `value`：`[x, y, z]`，**相对 rest pose 的 delta**（mcblend 语义），已套 `[-x, z, y]` 映射与 scale 换算。
   - `interpolation`：`'linear' | 'step' | 'catmullrom'`。
-- 某一通道无 keyframe 时为空数组 `[]`（或缺失，双端按空数组处理）。
+- 某一通道无 keyframe 时为空数组 `[]`。**三通道（rotation/position/scale）必填**（serializer 始终输出三通道，Blockbench 端按必填处理，不兼容缺失）。
 
 ## 5. 坐标与变换规则（动画）
 

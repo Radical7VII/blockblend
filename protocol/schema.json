@@ -48,9 +48,9 @@
         "properties": {
           "id": { "type": "string" },
           "name": { "type": "string" },
-          "length": { "type": "number" },
+          "length": { "type": "number", "minimum": 0 },
           "loop": { "enum": ["loop", "once"] },
-          "fps": { "type": "number" },
+          "fps": { "type": "number", "exclusiveMinimum": 0 },
           "bones": {
             "type": "object",
             "additionalProperties": {
@@ -72,7 +72,7 @@
       "type": "object",
       "required": ["time", "value", "interpolation"],
       "properties": {
-        "time": { "type": "number" },
+        "time": { "type": "number", "minimum": 0 },
         "value": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
         "interpolation": { "enum": ["linear", "step", "catmullrom"] }
       }
