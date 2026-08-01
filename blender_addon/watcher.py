@@ -41,10 +41,19 @@ def _port():
 
 
 def _has_relevant_change(depsgraph):
-    """只对 MESH/EMPTY 变更感兴趣。"""
+    """MESH/EMPTY 变更，或 Action 数据块变更（增删 keyframe 只发 Action 事件）。
+
+    增删 keyframe（keyframe_insert 第二个起、keyframe_delete）的 depsgraph 事件
+    里只有 Action 数据块（type=None），会被 MESH/EMPTY 类型过滤吞掉 → BB 不更新。
+    拖动已有 keyframe 的 co / 改插值会连带发 EMPTY 事件，原本就能捕获。
+    serializer 采样只读不写、frame_set 不触发 depsgraph，故 Action 更新一定是
+    外部编辑，无反馈循环风险。Blender 5.1 headless 实测确认（2026-08-01）。
+    """
     try:
         for upd in depsgraph.updates:
             obj = upd.id
+            if isinstance(obj, bpy.types.Action):
+                return True
             if getattr(obj, "type", None) in ('MESH', 'EMPTY'):
                 return True
     except Exception:

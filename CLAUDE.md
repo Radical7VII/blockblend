@@ -15,6 +15,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **`requireNativeModule('net')` 仅 desktop 版可用**。加载时检测，web 版提示。
 - **动画 keyframe 帧号不做 scene.frame range 裁剪**：Blender 默认 frame_start=1，按它裁剪会把帧 0 的 keyframe 吞掉（动画整个丢失）。scene 播放范围只决定 length 与 time 偏移，见 `serializer.py`。
 - **动画 length 跟随播放范围**：`length = (frame_end−frame_start)/fps`。改 Blender 播放范围后，动画指纹必须含 frame_start/end，且 watcher 要识别播放范围变化（depsgraph 更新里 scene id 是 type None，会被 MESH/EMPTY 过滤吞掉）——两层都漏过，导致「改长度 BB 不动」。
+- **动画 keyframe 增删的 depsgraph 事件只含 Action 数据块（type=None）**：会被「只认 MESH/EMPTY」的 `_has_relevant_change` 过滤吞掉 → 增删 keyframe 不触发同步。修复：加 `isinstance(id, bpy.types.Action)` 分支。拖动 `keyframe.co` / 改插值会连带发 EMPTY 事件所以正常；`frame_set`（播放/拖时间轴）完全不触发 depsgraph，播放联动需另做。Blender 5.1 headless 实测（2026-08-01）。
 - **反向同步（BB → BL）动画 keyframe 值是相对 rest pose 的 delta**（Blockbench 源码验证：播放 tick 先 `showDefaultPose` 复位到静态姿态、再 `bone.rotation += keyframe 值`）。Blender 端 fcurve 值 = 静态 rest + 映射(delta)（逐轴加减/乘）；直接抄绝对值会在 rest 非零时 double 叠加。见 `docs/specs/2026-08-01-blockblend-reverse-sync.md` §5.2。
 - **Blender 5.x 禁止对 RNA 数据块任意属性赋值**：action 身份存自定义属性必须走 item 语法 `action['blockblend_id'] = id`。且 **Blender 5.x Action 无 `.fcurves`**（keyframe 在 action slots），读写 fcurve 必须经 importer 的 `_fcurves_for` 兼容层（`bpy_extras.anim_utils.action_get_channelbag_for_slot`）。
 - **mesh.from_pydata 是追加语义**：重建 cube 网格前必须 `mesh.clear_geometry()`，否则顶点叠加。

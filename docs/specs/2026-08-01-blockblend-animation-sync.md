@@ -188,9 +188,9 @@ Bedrock 动画的 bone 通道值是**相对模型静止姿态的偏移**，不�
 
 ### 6.3 watcher.py
 
-- fcurve 编辑会 tag depsgraph → 现有 `depsgraph_update_post` 自动捕获，无需新监听。
+- fcurve 编辑（拖动 `keyframe_points[i].co` / 改 `interpolation`）会连带发对象 transform 事件 → 现有 `depsgraph_update_post` 自动捕获。**但增删 keyframe（`keyframe_insert` 第二个起、`keyframe_delete`）的 depsgraph 事件里只有 Action 数据块（type=None），会被 MESH/EMPTY 过滤吞掉** → `_has_relevant_change` 加 `isinstance(id, bpy.types.Action)` 分支修复。Blender 5.1 headless 实测（2026-08-01）。
 - **播放范围触发（实测 2026-08-01）**：改 `scene.frame_start/end` 会触发 depsgraph 更新，但更新里 id 是 scene 自身（type None），会被 `_has_relevant_change` 的 MESH/EMPTY 过滤吞掉 → 需跟踪上次播放范围（`_last_frame_range`），变化即视为相关变更。否则动画 length（跟随播放范围）改不动。
-- **风险点（实测验证）**：若动画编辑（Graph Editor 拖动 keyframe）不触发 depsgraph 更新，则补一个低频率轮询（如每 2s 比较 action 指纹：`(action 名, fcurve 数, 各 keyframe 帧/值 hash)`），变化即标记 dirty。
+- **动画编辑触发（实测 2026-08-01）**：拖动 keyframe / 改插值能触发（连带发 EMPTY 事件）；增删 keyframe 只发 Action 事件，已用 `isinstance(id, bpy.types.Action)` 修复；`frame_set`（播放/拖时间轴）**完全不触发 depsgraph**（fired=0）——播放联动需另做，不在二期范围。**无需 action 指纹轮询**（原「风险点」假设已证伪）。
 
 ### 6.4 ui.py
 
