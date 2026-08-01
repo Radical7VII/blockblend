@@ -10,7 +10,19 @@ type FaceDir = typeof FACE_DIRS[number];
 
 // cube 主纹理 → 名字 + 尺寸（Blender 端 UV 归一化用）。
 // Cube.texture 可为 Texture 对象或 uuid 字符串；找不到返回 null。
-function resolveTexture(tex: Texture | string | false | undefined) {
+// 兜底：cube 级无纹理时找第一个启用面的 face.texture（bbmodel 常把纹理
+// 挂在 face 级）。
+function resolveTexture(tex: Texture | string | false | undefined,
+                        faces?: CubeFace[] | Record<string, CubeFace>) {
+  if (!tex) {
+    // face 级兜底：第一个带纹理的启用面
+    for (const face of Object.values(faces ?? {})) {
+      if (face && face.enabled !== false && face.texture) {
+        tex = face.texture;
+        break;
+      }
+    }
+  }
   if (!tex) return null;
   const t = typeof tex === 'string'
     ? (Project.textures ?? []).find((x) => x.uuid === tex)
@@ -34,17 +46,23 @@ function mapInterpolation(interp: string): KeyframePayload['interpolation'] {
 }
 
 // 提取单个通道的 keyframe 序列;time 单位为秒(与 animation.length 一致)。
-// kf.get 返回 number|string,molang 表达式字符串经 Number() 得 NaN,兜底 0。
+// BB 4.x keyframe 值可能是 molang 表达式字符串（如 ysm 头发物理动画）——
+// 无法序列化，跳过该 keyframe（数值 keyframe 保留）。修复：molang 被
+// Number() 成 NaN 后落到 0，scale 0 会让 Blender 端 bone 塌缩成点。
 function extractChannel(kfs: _Keyframe[]): KeyframePayload[] {
-  return (kfs ?? []).map((kf) => ({
-    time: kf.time,
-    value: [
-      Number(kf.get('x')) || 0,
-      Number(kf.get('y')) || 0,
-      Number(kf.get('z')) || 0,
-    ],
-    interpolation: mapInterpolation(kf.interpolation),
-  }));
+  const out: KeyframePayload[] = [];
+  for (const kf of kfs ?? []) {
+    const raw = [kf.get('x'), kf.get('y'), kf.get('z')];
+    // 任一轴是字符串（molang 表达式）→ 整帧跳过
+    if (raw.some((v) => typeof v === 'string')) continue;
+    const num = raw.map((v) => Number(v));
+    out.push({
+      time: kf.time,
+      value: [num[0] || 0, num[1] || 0, num[2] || 0],
+      interpolation: mapInterpolation(kf.interpolation),
+    });
+  }
+  return out;
 }
 
 export function serializeProject(): SnapshotResult {
@@ -75,7 +93,7 @@ export function serializeProject(): SnapshotResult {
       } else if (node.type === 'cube') {
         const c = node as Cube;
         const id = applier.getCubeId(c) ?? c.uuid;
-        const tex = resolveTexture(c.texture);
+        const tex = resolveTexture(c.texture, c.faces);
         let uv: CubePayload['uv'] = null;
         if (tex) {
           uv = {};

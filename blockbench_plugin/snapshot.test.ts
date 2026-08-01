@@ -346,8 +346,7 @@ test('bezier→catmullrom,molang 字符串兜底 0,hold→once', () => {
   assert.equal(a.loop, 'once', '非 loop 值(含 hold)一律映射 once');
   const ch = a.bones[g.uuid];
   assert.equal(ch.rotation[0].interpolation, 'catmullrom');
-  assert.deepEqual(ch.rotation[1].value, [0, 0, 0], 'molang 字符串转 NaN 兜底 0');
-  assert.equal(ch.rotation[1].interpolation, 'linear');
+  assert.equal(ch.rotation.length, 1, 'molang 字符串 keyframe 跳过（防 scale 0 塌缩）');
 });
 
 test('非 Bedrock 格式返回 error', () => {

@@ -26,6 +26,9 @@ _BB_INTERP = {
     "bezier": "BEZIER",
 }
 
+# mcblend 面名（SyncPayload uv 键与 Bedrock 一致）
+_MC_SIDES = ('north', 'south', 'east', 'west', 'up', 'down')
+
 # ── cube 网格拓扑（与 _rebuild_mesh 的 faces 定义一一对应）──────────────
 # from_pydata faces 顺序：north(z0), south(z1), down(y0), up(y1), west(x0), east(x1)
 _FACE_SIDES = ('north', 'south', 'down', 'up', 'west', 'east')
@@ -205,9 +208,106 @@ def _parent_bone(empty: Any, parent: Any) -> None:
         empty.matrix_parent_inverse = parent.matrix_world.inverted()
 
 
-def _rebuild_mesh(mesh: Any, cube: Dict[str, Any], scale: float) -> None:
-    """按 payload cube 重建 mesh：顶点(角点−pivot 映射) + 面 + UV 层。
+def _rebuild_mesh(mesh: Any, obj: Any, cube: Dict[str, Any], scale: float) -> None:
+    """按 payload cube 重建 mesh —— mcblend 技术（与 json 导入同一构建路径）。
 
+    主路径（正尺寸 + 无 face.rotation）：标准 1×1×1 cube 顶点 →
+    CubePolygonsSolver 从 bound_box 求解六面 → _set_uv（uv/uv_size 像素 →
+    0..1，V 翻转，缺省面 0 面积纹理外）→ _mc_set_size → _mc_translate
+    （与 mcimport.build_with_empties 完全同序列）。
+    回退路径（负尺寸 BB 镜像 cube，或 face.rotation ≠ 0 的 Blockbench 扩展
+    面——mcblend UV 格式无法表达旋转）：查表 _FACE_UV_CORNERS
+    （与 mcblend MC_MAPPING_UV_ORDERS 交叉验证一致）。
+    """
+    uv_data = cube.get("uv") or {}
+    tex_size = cube.get("texture_size")
+    has_uv = bool(uv_data) and tex_size is not None
+    neg = any(s < 0 for s in cube["size"])
+    rotated = has_uv and any(
+        int(f.get("rotation", 0) or 0) != 0 for f in uv_data.values())
+    if neg or rotated or not has_uv:
+        _rebuild_mesh_legacy(mesh, cube, scale)
+        return
+    _rebuild_mesh_mc(mesh, obj, cube, scale, tex_size)
+
+
+def _rebuild_mesh_mc(mesh: Any, obj: Any, cube: Dict[str, Any], scale: float,
+                     tex_size: Any) -> None:
+    """mcblend 构建序列：标准 cube → CubePolygons 求解 UV → 尺寸/平移。
+
+    scale 归一化（s = 16/scale）后走 mcblend 变换函数（内部 /16）；
+    scale = 16（默认）时与导入完全一致。
+    """
+    from .mcimport import (CoordinatesConverter, CubePolygons, _mc_set_size,
+                           _mc_translate, _set_uv, default_uv_for)
+    import numpy as np
+
+    origin = cube["origin"]
+    size = cube["size"]
+    pivot = cube["pivot"]
+    uv_data = cube.get("uv") or {}
+
+    # 1. 标准 1×1×1 cube（8 顶点 ±0.5，6 面）——与 primitive_cube_add 同构
+    mesh.clear_geometry()
+    verts = [(-0.5, -0.5, -0.5), (-0.5, -0.5, 0.5), (-0.5, 0.5, -0.5),
+             (-0.5, 0.5, 0.5), (0.5, -0.5, -0.5), (0.5, -0.5, 0.5),
+             (0.5, 0.5, -0.5), (0.5, 0.5, 0.5)]
+    faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1),
+             (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    mesh.from_pydata(verts, [], faces)
+    try:
+        mesh.update()  # bound_box 刷新（CubePolygons.build 采样用）
+    except Exception:
+        pass
+
+    # 2. UV（变换前采样，mcblend 原版顺序）：缺省面 0 面积（纹理外）
+    w, h = float(tex_size[0]), float(tex_size[1])
+    if w > 0 and h > 0:
+        conv = CoordinatesConverter(
+            np.array([[0, w], [0, h]]), np.array([[0, 1], [1, 0]]))
+        cp = CubePolygons.build(obj, mirror=False)
+        layers = getattr(mesh, "uv_layers", None)
+        if layers is not None:
+            active = getattr(layers, "active", None)
+            if active is None or len(getattr(active, "data", [])) != 24:
+                if active is not None:
+                    try:
+                        layers.remove(active)
+                    except Exception:
+                        pass
+                active = layers.new()
+            uv_mc = {side: {"uv": [0.0, -1.0], "uv_size": [0.0, 0.0]}
+                     for side in _MC_SIDES}
+            for side, f in uv_data.items():
+                u0, v0, u1, v1 = (float(x) for x in f["uv"])
+                if u1 - u0 == 0.0 and v1 - v0 == 0.0:
+                    # autouv 元素：BB 未展开（face.uv 缺失 → [0,0,0,0]），
+                    # 用 Bedrock 默认 box 展开生成可见 UV
+                    default = default_uv_for(
+                        cast_size(size))[side]
+                    uv_mc[side] = default
+                else:
+                    uv_mc[side] = {"uv": [u0, v0],
+                                   "uv_size": [u1 - u0, v1 - v0]}
+            _set_uv(conv, cp, uv_mc, active)
+
+    # 3. 几何：scale 归一化后走 mcblend 变换
+    s = 16.0 / scale
+    _mc_set_size(obj, [v * s for v in size],
+                 inflate=float(cube.get("inflate") or 0.0) * s)
+    _mc_translate(obj, [v * s for v in origin], [v * s for v in size],
+                  [v * s for v in pivot])
+
+
+def cast_size(size: Any) -> Any:
+    """size → 默认 UV 展开用的 (int, int, int)（default_uv_for 要求）。"""
+    return (int(size[0]), int(size[1]), int(size[2]))
+
+
+def _rebuild_mesh_legacy(mesh: Any, cube: Dict[str, Any], scale: float) -> None:
+    """查表回退：负尺寸镜像 cube / face.rotation ≠ 0 的面。
+
+    顶点(角点−pivot 映射) + 面 + UV 层：
     - 有 UV 数据（带纹理）时只保留 uv 中的面（BB enabled 面），并按
       Blockbench 渲染语义写 UV 层（角查表 _FACE_UV_CORNERS + face.rotation）；
     - 无纹理时保留全部 6 面，不建 UV 层（用户后续自行 unwrap）；
@@ -306,7 +406,7 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
     obj.rotation_euler = coord.rotation_to_blender_euler(cube["rotation"])
     obj.location = coord.to_bl_vec(cube["pivot"], scale)
     mesh.name = cube["name"]
-    _rebuild_mesh(mesh, cube, scale)
+    _rebuild_mesh(mesh, obj, cube, scale)
     # 材质：主纹理名 → mesh 材质槽（名字保留，用户后续自行指定图像）
     texture_name = cube.get("texture")
     if texture_name:
@@ -570,6 +670,9 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
 
     # 4. parenting（mcblend keep-transform：matrix_parent_inverse 抵消父变换，
     #    子世界位置保持 = 绝对 pivot；顶层 bone/cube 无父）
+    #    每步必须 view_layer.update()（与 mcblend build_with_empties 原版一致）：
+    #    嵌套时父的 matrix_world 要刷新后取逆，否则 parent_inverse 用旧矩阵，
+    #    子世界位置被拉回原点附近（用户实测：大量 cube 堆叠成点/空）。
     for b in bones:
         if b.get("id") == BB_ROOT:
             continue
@@ -578,6 +681,7 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
         parent = (bone_objs.get(parent_id)
                   if parent_id and parent_id != BB_ROOT else None)
         if empty is not None:
+            _refresh_matrices()
             _parent_bone(empty, parent)
     for c in cubes:
         obj = cube_objs.get(c["id"])
@@ -585,6 +689,7 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
         parent = (bone_objs.get(bone_id)
                   if bone_id and bone_id != BB_ROOT else None)
         if obj is not None:
+            _refresh_matrices()
             obj.parent = parent
             if parent is not None:
                 obj.matrix_parent_inverse = parent.matrix_world.inverted()

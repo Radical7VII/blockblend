@@ -114,6 +114,33 @@ def mc_rotation_components(r: Collection[float]) -> Tuple[float, float, float]:
                 tuple(float(a) * math.pi / 180.0 for a in arr))
 
 
+def default_uv_for(size: Vector3d, mirror: bool = False,
+                   uv: Vector2d = (0.0, 0.0)) -> Dict[str, Any]:
+    """Bedrock 默认 box UV 展开（mcblend `ModelLoader._create_default_uv` 同款布局）。
+
+    供同步（importer）在面缺失显式 UV（BB autouv 元素 → face.uv 为空）时
+    生成可见 UV。
+    """
+    width, height, depth = (int(i) for i in size)
+
+    def _face(size: Vector2d, uv: Vector2d):
+        return {"uv_size": size, "uv": uv}
+
+    face1 = _face((depth, height), (uv[0], uv[1] + depth))
+    face2 = _face((width, height), (uv[0] + depth, uv[1] + depth))
+    face3 = _face((depth, height), (uv[0] + depth + width, uv[1] + depth))
+    face4 = _face((width, height), (uv[0] + 2 * depth + width, uv[1] + depth))
+    face5 = _face((width, depth), (uv[0] + depth, uv[1]))
+    face6 = _face((width, -depth), (uv[0] + depth + width, uv[1] + depth))
+    if mirror:
+        face_west, face_east = face1, face3
+    else:
+        face_east, face_west = face1, face3
+    return {
+        "north": face2, "south": face4, "east": face_east,
+        "west": face_west, "up": face5, "down": face6}
+
+
 # ── ModelLoader：Bedrock geometry json 解析 + 默认值（mcblend importer.py 原版） ──
 
 
