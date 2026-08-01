@@ -25,6 +25,39 @@ def _action_of(obj: Any):
     return getattr(ad, "action", None)
 
 
+def _action_fcurves(action: Any, obj: Any = None):
+    """取 action 的 fcurve 列表,兼容 Blender 4.4+ action slots。
+
+    Blender 4.4 起 Action 不再有 `.fcurves` 属性,keyframe 数据移到
+    action slots(经 `action_get_channelbag_for_slot(action, action_slot)`
+    取 channelbag 再 .fcurves)。4.3 及更早直接 action.fcurves。
+    传 obj 以访问其 animation_data.action_slot(无则回退 action.slots[0])。
+    返回空列表表示不可用。
+    """
+    fcurves = getattr(action, "fcurves", None)
+    if fcurves is not None:
+        return list(fcurves)
+    try:
+        from bpy_extras import anim_utils
+    except ImportError:
+        return []
+    slot = None
+    if obj is not None:
+        ad = getattr(obj, "animation_data", None)
+        if ad is not None:
+            slot = getattr(ad, "action_slot", None)
+    if slot is None:
+        slots = getattr(action, "slots", None)
+        if slots and len(slots) > 0:
+            slot = slots[0]
+    if slot is None:
+        return []
+    cb = anim_utils.action_get_channelbag_for_slot(action, slot)
+    if cb is None:
+        return []
+    return list(getattr(cb, "fcurves", []))
+
+
 def _fcurve_channel(fcurve: Any) -> str:
     """fcurve.data_path → 通道名('rotation'/'position'/'scale')或 ''(忽略)。"""
     dp = getattr(fcurve, "data_path", "")
@@ -165,10 +198,10 @@ def _frame_range_hi(scene: Any) -> float:
     return 250.0 if v is None else float(v)
 
 
-def _collect_action_frames(action: Any, scene: Any) -> List[float]:
+def _collect_action_frames(action: Any, scene: Any, obj: Any = None) -> List[float]:
     """action 全部 keyframe 帧号并集(限制在 scene.frame range 内),去重排序。"""
     frames: set = set()
-    for fc in getattr(action, "fcurves", []):
+    for fc in _action_fcurves(action, obj):
         if not _fcurve_channel(fc):
             continue
         for kp in getattr(fc, "keyframe_points", []):
@@ -179,13 +212,13 @@ def _collect_action_frames(action: Any, scene: Any) -> List[float]:
     return sorted(f for f in frames if lo <= f <= hi)
 
 
-def _channel_frames(action: Any, channel: str, scene: Any) -> List[float]:
+def _channel_frames(action: Any, channel: str, scene: Any, obj: Any = None) -> List[float]:
     """指定通道(keyframe 帧号并集(限制在 scene.frame range 内),去重排序。
 
     用于通道独立帧集输出:每个通道只输出该通道有 keyframe 的帧。
     """
     frames: set = set()
-    for fc in getattr(action, "fcurves", []):
+    for fc in _action_fcurves(action, obj):
         if _fcurve_channel(fc) != channel:
             continue
         for kp in getattr(fc, "keyframe_points", []):
@@ -195,12 +228,12 @@ def _channel_frames(action: Any, channel: str, scene: Any) -> List[float]:
     return sorted(f for f in frames if lo <= f <= hi)
 
 
-def _frame_interpolation(action: Any, channel: str, frame: float) -> str:
+def _frame_interpolation(action: Any, channel: str, frame: float, obj: Any = None) -> str:
     """该通道在指定帧的 keyframe 插值映射;无匹配 keyframe 时默认 linear。
 
     LINEAR→linear, CONSTANT→step, 其余(BEZIER 等)→catmullrom。
     """
-    for fc in getattr(action, "fcurves", []):
+    for fc in _action_fcurves(action, obj):
         if _fcurve_channel(fc) != channel:
             continue
         for kp in getattr(fc, "keyframe_points", []):
@@ -254,7 +287,7 @@ def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
             action = _action_of(entries[0][0])
             if action is None:
                 continue
-            frames = _collect_action_frames(action, scene)
+            frames = _collect_action_frames(action, scene, entries[0][0])
             if not frames:
                 continue
             frame_range = getattr(action, "frame_range", None)
@@ -274,7 +307,8 @@ def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
                 anc_cache[bid] = _find_empty_ancestor(obj)
 
             # rest pose:每个 Empty 的 (pivot, rot, scale)
-            scene.frame_set(rest_frame)
+            # frame_set 要求 int 参数(Blender 5.1 实测拒绝 float)
+            scene.frame_set(int(rest_frame))
             rest: Dict[str, tuple] = {}
             for obj, bid in entries:
                 ancestor = anc_cache[bid]
@@ -291,7 +325,7 @@ def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
             for _, bid in entries:
                 per_bone[bid] = {"rotation": {}, "position": {}, "scale": {}}
             for f in frames:
-                scene.frame_set(f)
+                scene.frame_set(int(f))
                 for obj, bid in entries:
                     ancestor = anc_cache[bid]
                     t, e, _ = _local_matrix_parts(obj, ancestor)
@@ -310,8 +344,8 @@ def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
             for obj, bid in entries:
                 chans: Dict[str, list] = {"rotation": [], "position": [], "scale": []}
                 for channel in ("rotation", "position", "scale"):
-                    for f in _channel_frames(action, channel, scene):
-                        interp = _frame_interpolation(action, channel, f)
+                    for f in _channel_frames(action, channel, scene, entries[0][0]):
+                        interp = _frame_interpolation(action, channel, f, entries[0][0])
                         val = per_bone[bid][channel][f]
                         chans[channel].append({
                             "time": round((f - first) / fps, 4),

@@ -165,6 +165,8 @@ Bedrock 动画的 bone 通道值是**相对模型静止姿态的偏移**，不�
 ### 6.1 serializer.py
 
 - 新增 `serialize_animations(scene, scale)`，返回 `animations` 列表。
+- 新增 `_action_fcurves(action, obj)` 适配层：**Blender 4.4+ 的 Action 没有 `.fcurves` 属性**（keyframe 数据移到 action slots，经 `bpy_extras.anim_utils.action_get_channelbag_for_slot(action, action_slot)` 取 channelbag）；4.3 及更早回退 `action.fcurves`。真实 Blender 5.1 冒烟实测确认（2026-08-01）。
+- **`scene.frame_set()` 要求 int 参数**（Blender 5.1 拒绝 float）——rest 帧与采样帧均需 `int()` 转换。
 - 流程：
   1. 遍历 `scene.objects`，只处理 Empty；取 `obj.animation_data.action`，无则跳过。
   2. 按 action 名分组（共享 action 合并）。记录每个 action 绑定的 Empty 列表与各自 bone_id。
