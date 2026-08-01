@@ -159,11 +159,94 @@ class FakeObj:
         return 42
 
 
+class FakeKeyframePoint:
+    def __init__(self, frame, value, interpolation='LINEAR'):
+        self.co = (frame, value)
+        self.interpolation = interpolation
+
+
+class FakeFCurve:
+    def __init__(self, data_path, keyframes, array_index=0):
+        self.data_path = data_path
+        self.keyframe_points = keyframes
+        self.array_index = array_index
+
+
+class FakeAction:
+    def __init__(self, name, fcurves, frame_range=(1, 40), use_cyclic=False):
+        self.name = name
+        self.fcurves = fcurves
+        self.frame_range = frame_range
+        self.use_cyclic = use_cyclic
+
+
+class FakeAnimationData:
+    def __init__(self, action):
+        self.action = action
+
+
+class FakeScene:
+    """模拟 bpy 场景:objects + frame_set 驱动 fake 对象 matrix_world。
+
+    简化:frame_set 时按 fcurve 线性插值更新每个有 action 对象的矩阵。
+    仅支持单轴旋转测试(与 FakeMatrix.to_euler 限制一致)。
+    """
+
+    def __init__(self, objects, name='x', fps=24, frame_start=1, frame_end=40):
+        self.objects = objects
+        self.name = name
+        self.render = type('R', (), {'fps': fps})()
+        self.frame_start = frame_start
+        self.frame_end = frame_end
+        self.frame_current = 1
+
+    def frame_set(self, frame, subframe=0.0):
+        self.frame_current = float(frame) + float(subframe)
+        for obj in self.objects:
+            self._update_obj_matrix(obj)
+
+    def _fcurve_value(self, fcurve, frame):
+        pts = sorted(fcurve.keyframe_points, key=lambda p: p.co[0])
+        if not pts:
+            return None
+        if frame <= pts[0].co[0]:
+            return pts[0].co[1]
+        if frame >= pts[-1].co[0]:
+            return pts[-1].co[1]
+        for a, b in zip(pts, pts[1:]):
+            if a.co[0] <= frame <= b.co[0]:
+                span = b.co[0] - a.co[0]
+                t = 0.0 if span == 0 else (frame - a.co[0]) / span
+                return a.co[1] + t * (b.co[1] - a.co[1])
+        return pts[-1].co[1]
+
+    def _update_obj_matrix(self, obj):
+        ad = getattr(obj, 'animation_data', None)
+        if ad is None or ad.action is None:
+            return
+        frame = self.frame_current
+        loc = [0.0, 0.0, 0.0]
+        rot = [0.0, 0.0, 0.0]
+        scl = [1.0, 1.0, 1.0]
+        for fc in ad.action.fcurves:
+            v = self._fcurve_value(fc, frame)
+            if v is None:
+                continue
+            if fc.data_path == 'location':
+                loc[fc.array_index] = v
+            elif fc.data_path == 'rotation_euler':
+                rot[fc.array_index] = v
+            elif fc.data_path == 'scale':
+                scl[fc.array_index] = v
+        obj.matrix_world = FakeMatrix(
+            tuple(loc), eul_xyz=tuple(rot))
+
+
 def test_empty_scene_has_only_root_bone():
     scene = {"objects": [], "name": "untitled"}
     payload = serialize_scene(scene, scale=1.0)
     assert payload["protocol"] == "blockblend"
-    assert payload["version"] == 1
+    assert payload["version"] == 2
     assert payload["scene_id"] == "untitled"
     assert payload["bones"] == [{
         "id": "bb_root", "name": "bb_root", "parent": None,
@@ -299,3 +382,142 @@ def test_child_pivot_stable_under_parent_rotation():
     assert abs(cp["pivot"][0] - (-1.0)) < 1e-6, f"pivot[0] 应 -1，实际 {cp['pivot'][0]}"
     assert abs(cp["pivot"][1]) < 1e-6
     assert abs(cp["pivot"][2]) < 1e-6
+
+
+def _fcurve(data_path, kfs, axis=0):
+    """kfs: (frame, value) 或 (frame, value, interpolation) 元组列表。"""
+    pts = []
+    for t in kfs:
+        if len(t) == 3:
+            pts.append(FakeKeyframePoint(t[0], t[1], t[2]))
+        else:
+            pts.append(FakeKeyframePoint(t[0], t[1]))
+    return FakeFCurve(data_path, pts, axis)
+
+
+def test_no_animation_means_empty_animations():
+    scene = FakeScene([FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))])
+    payload = serialize_scene(scene, scale=1.0)
+    assert payload["version"] == 2
+    assert payload["animations"] == []
+
+
+def test_empty_action_single_keyframe_rest_delta_zero():
+    """单个 keyframe 且值=rest → 通道一个 keyframe,delta 全 0。"""
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Walk", [_fcurve('location', [(1, 0.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)]))
+    scene = FakeScene([e])
+    payload = serialize_scene(scene, scale=1.0)
+    assert len(payload["animations"]) == 1
+    anim = payload["animations"][0]
+    assert anim["id"] == "Walk" and anim["name"] == "Walk"
+    assert anim["loop"] == "once"
+    assert anim["fps"] == 24
+    ch = anim["bones"]["uE"]["position"]
+    assert len(ch) == 1
+    assert ch[0]["time"] == 0.0
+    assert ch[0]["value"] == [0.0, 0.0, 0.0]
+    assert ch[0]["interpolation"] == "linear"
+
+
+def test_position_animation_delta_and_axis_mapping():
+    """位置动画:帧 1 静止 (0,0,0),帧 10 在 Blender +X 方向 2 米。
+
+    rest 在帧 1 之前(帧 0)。帧 10 的局部位置 (2,0,0) → BB [-2, 0, 0] × scale 1。
+    delta = pose − rest = [-2, 0, 0]。
+    """
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 2.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)]))
+    scene = FakeScene([e], fps=24)
+    payload = serialize_scene(scene, scale=1.0)
+    anim = payload["animations"][0]
+    ch = anim["bones"]["uE"]["position"]
+    assert len(ch) == 2
+    # time = (frame − 首帧 1)/fps
+    assert abs(ch[1]["time"] - 9.0 / 24.0) < 1e-6
+    # 帧 10 位置 (2,0,0) → [-x, z, y] → [-2, 0, 0];rest 为 0
+    assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
+    assert abs(ch[1]["value"][1]) < 1e-6
+    assert abs(ch[1]["value"][2]) < 1e-6
+    # 帧 1(keyframe 帧)也输出,值为 rest delta = 0
+    assert abs(ch[0]["value"][0]) < 1e-9
+
+
+def test_rotation_animation_bezier_maps_to_catmullrom():
+    """BEZIER 插值 → catmullrom;旋转经 [-x,z,y] 映射与 rest delta。"""
+    import math
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Spin", [_fcurve('rotation_euler', [(1, 0.0, 'BEZIER')], axis=0),
+                 _fcurve('rotation_euler', [(1, 0.0, 'BEZIER')], axis=1),
+                 _fcurve('rotation_euler', [(1, 0.0, 'BEZIER'),
+                                            (20, math.radians(90.0), 'BEZIER')], axis=2)],
+        frame_range=(1, 20)))
+    scene = FakeScene([e])
+    payload = serialize_scene(scene, scale=1.0)
+    anim = payload["animations"][0]
+    ch = anim["bones"]["uE"]["rotation"]
+    # 采样帧 = {1, 20}(该通道 keyframe 帧);插值取各帧 BEZIER → catmullrom
+    assert len(ch) == 2
+    assert ch[0]["interpolation"] == "catmullrom"
+    assert ch[1]["interpolation"] == "catmullrom"
+    # 帧 20 旋转 90°(绕 Blender Z)→ BB [-0, +90, 0](Z→Y 映射,翻 X 无影响)
+    assert abs(ch[1]["value"][1] - 90.0) < 1e-6
+
+
+def test_constant_interpolation_maps_to_step():
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Teleport",
+        [_fcurve('location', [(1, 0.0, 'LINEAR'), (8, 1.0, 'CONSTANT')], axis=0),
+         _fcurve('location', [(1, 0.0)], axis=1),
+         _fcurve('location', [(1, 0.0)], axis=2)],
+        frame_range=(1, 8)))
+    scene = FakeScene([e])
+    payload = serialize_scene(scene, scale=1.0)
+    ch = payload["animations"][0]["bones"]["uE"]["position"]
+    # position 通道采样帧 = {1, 8};帧 8 是 CONSTANT → step,帧 1 是 LINEAR → linear
+    assert len(ch) == 2
+    assert ch[0]["interpolation"] == "linear"
+    assert ch[1]["interpolation"] == "step"
+
+
+def test_shared_action_merges_into_one_animation():
+    """两个 Empty 共享同一 action → 一个 animation,bones 两个通道。"""
+    a = FakeObj("A", "uA", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    b = FakeObj("B", "uB", 'EMPTY', FakeMatrix((5.0, 0.0, 0.0)))
+    act = FakeAction("Shared", [_fcurve('location', [(1, 0.0), (10, 1.0)], axis=0),
+                                _fcurve('location', [(1, 0.0)], axis=1),
+                                _fcurve('location', [(1, 0.0)], axis=2)])
+    a.animation_data = FakeAnimationData(act)
+    b.animation_data = FakeAnimationData(act)
+    scene = FakeScene([a, b])
+    payload = serialize_scene(scene, scale=1.0)
+    assert len(payload["animations"]) == 1
+    bones = payload["animations"][0]["bones"]
+    assert "uA" in bones and "uB" in bones
+
+
+def test_mesh_action_ignored_with_count():
+    """mesh 有 action → 忽略,不计入 animations,返回提示计数。"""
+    m = FakeObj("M", "uM", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
+    m.animation_data = FakeAnimationData(FakeAction(
+        "MeshAnim", [_fcurve('location', [(1, 0.0)], axis=0)]))
+    scene = FakeScene([m])
+    payload = serialize_scene(scene, scale=1.0)
+    assert payload["animations"] == []
+
+
+def test_loop_mapping_use_cyclic():
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Loop", [_fcurve('location', [(1, 0.0)], axis=0)], use_cyclic=True))
+    scene = FakeScene([e])
+    payload = serialize_scene(scene, scale=1.0)
+    assert payload["animations"][0]["loop"] == "loop"

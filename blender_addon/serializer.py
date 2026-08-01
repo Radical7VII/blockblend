@@ -17,6 +17,26 @@ def _is_mesh(obj: Any) -> bool:
     return getattr(obj, "type", None) == 'MESH'
 
 
+def _action_of(obj: Any):
+    """对象的活动 action;无 animation_data 或无 action 时返回 None。"""
+    ad = getattr(obj, "animation_data", None)
+    if ad is None:
+        return None
+    return getattr(ad, "action", None)
+
+
+def _fcurve_channel(fcurve: Any) -> str:
+    """fcurve.data_path → 通道名('rotation'/'position'/'scale')或 ''(忽略)。"""
+    dp = getattr(fcurve, "data_path", "")
+    if dp == "location":
+        return "position"
+    if dp == "rotation_euler":
+        return "rotation"
+    if dp == "scale":
+        return "scale"
+    return ""
+
+
 def _obj_id(obj: Any) -> str:
     """对象的稳定标识。优先自定义 blockblend_id property，回退 as_pointer()。
 
@@ -115,6 +135,145 @@ def _apply_rot_inv(vec: Any, matrix: Any):
     return (nx, ny, nz)
 
 
+def _collect_action_frames(action: Any, scene: Any) -> List[float]:
+    """action 全部 keyframe 帧号并集(限制在 scene.frame range 内),去重排序。"""
+    frames: set = set()
+    for fc in getattr(action, "fcurves", []):
+        if not _fcurve_channel(fc):
+            continue
+        for kp in getattr(fc, "keyframe_points", []):
+            f = float(kp.co[0])
+            frames.add(f)
+    lo = getattr(scene, "frame_start", None) or 1
+    hi = getattr(scene, "frame_end", None) or 250
+    return sorted(f for f in frames if lo <= f <= hi)
+
+
+def _frame_interpolation(action: Any, channel: str, frame: float) -> str:
+    """该通道在指定帧的 keyframe 插值映射;无匹配 keyframe 时默认 linear。
+
+    LINEAR→linear, CONSTANT→step, 其余(BEZIER 等)→catmullrom。
+    """
+    for fc in getattr(action, "fcurves", []):
+        if _fcurve_channel(fc) != channel:
+            continue
+        for kp in getattr(fc, "keyframe_points", []):
+            if abs(float(kp.co[0]) - frame) < 1e-9:
+                interp = getattr(kp, "interpolation", "LINEAR")
+                if interp == "CONSTANT":
+                    return "step"
+                if interp == "LINEAR":
+                    return "linear"
+                return "catmullrom"
+    return "linear"
+
+
+def serialize_animations(scene: Any, scale: float = 16.0):
+    """序列化场景中 Empty 的动画为 animations 数组。
+
+    采样式导出(mcblend 同款):
+    1. 按 action 名分组(共享 action 合并为一个 animation)。
+    2. rest pose:frame_set(首帧−1)采样每个 Empty 的局部变换(动画开始前静止)。
+    3. 逐 keyframe 帧 frame_set 重采样,相对 rest 算 delta,套 [-x,z,y] 映射。
+    4. 通道独立帧集:每个通道只输出该通道有 keyframe 的帧。
+
+    返回 (animations_list, ignored_mesh_count)。
+    """
+    if isinstance(scene, dict):
+        return [], 0
+    objects = getattr(scene, "objects", [])
+    fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
+
+    # 按 action 名分组:action -> [(obj, bone_id), ...]
+    by_action: Dict[str, List] = {}
+    ignored_mesh = 0
+    for obj in objects:
+        action = _action_of(obj)
+        if action is None:
+            continue
+        otype = getattr(obj, "type", None)
+        if otype != 'EMPTY':
+            if otype == 'MESH':
+                ignored_mesh += 1
+            continue
+        by_action.setdefault(action.name, []).append((obj, _obj_id(obj)))
+
+    if not by_action:
+        return [], ignored_mesh
+
+    animations: List[Dict[str, Any]] = []
+    original_frame = getattr(scene, "frame_current", 1)
+    try:
+        for action_name, entries in by_action.items():
+            action = _action_of(entries[0][0])
+            if action is None:
+                continue
+            frames = _collect_action_frames(action, scene)
+            if not frames:
+                continue
+            frame_range = getattr(action, "frame_range", None)
+            first = float(frame_range[0]) if frame_range else frames[0]
+            rest_frame = max(first - 1, 0)
+
+            # rest pose:每个 Empty 的 (pivot, rot, size)
+            scene.frame_set(rest_frame)
+            rest: Dict[str, tuple] = {}
+            for obj, bid in entries:
+                ancestor = _find_empty_ancestor(obj)
+                t, e, d = _local_matrix_parts(obj, ancestor)
+                rest[bid] = (
+                    coord.pivot_from_translation(t, scale),
+                    coord.rotation_from_xzy_euler(e),
+                    coord.cube_size_from_dims(d, scale),
+                )
+
+            # 逐帧采样,按 bid 索引缓存(共享 action 多对象互不覆盖)
+            per_bone: Dict[str, Dict[str, Dict[float, list]]] = {}
+            for _, bid in entries:
+                per_bone[bid] = {"rotation": {}, "position": {}, "scale": {}}
+            for f in frames:
+                scene.frame_set(f)
+                for obj, bid in entries:
+                    ancestor = _find_empty_ancestor(obj)
+                    t, e, d = _local_matrix_parts(obj, ancestor)
+                    pivot = coord.pivot_from_translation(t, scale)
+                    rot = coord.rotation_from_xzy_euler(e)
+                    size = coord.cube_size_from_dims(d, scale)
+                    rp, rr, rs = rest[bid]
+                    per_bone[bid]["rotation"][f] = coord.rotation_delta_near(rot, rr)
+                    per_bone[bid]["position"][f] = [pivot[i] - rp[i] for i in range(3)]
+                    per_bone[bid]["scale"][f] = [
+                        size[i] / rs[i] if rs[i] else 1.0 for i in range(3)]
+
+            bones_out: Dict[str, Dict[str, list]] = {}
+            for obj, bid in entries:
+                chans: Dict[str, list] = {"rotation": [], "position": [], "scale": []}
+                for channel in ("rotation", "position", "scale"):
+                    for f in frames:
+                        interp = _frame_interpolation(action, channel, f)
+                        val = per_bone[bid][channel][f]
+                        chans[channel].append({
+                            "time": round((f - first) / fps, 4),
+                            "value": [round(v, 4) for v in val],
+                            "interpolation": interp,
+                        })
+                bones_out[bid] = chans
+
+            use_cyclic = bool(getattr(action, "use_cyclic", False))
+            animations.append({
+                "id": action_name,
+                "name": action_name,
+                "length": round((frames[-1] - first) / fps, 4),
+                "loop": "loop" if use_cyclic else "once",
+                "fps": fps,
+                "bones": bones_out,
+            })
+    finally:
+        scene.frame_set(original_frame)
+
+    return animations, ignored_mesh
+
+
 def serialize_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
     """序列化一个 Blender 场景为 BlockBlend payload。
 
@@ -167,12 +326,14 @@ def serialize_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
             "rotation": rot, "inflate": 0.0,
         })
 
+    animations, _ = serialize_animations(scene, scale)
     return {
         "protocol": "blockblend",
-        "version": 1,
+        "version": 2,
         "source": "blender",
         "scene_id": scene_name,
         "scale": float(scale),
         "bones": bones,
         "cubes": cubes,
+        "animations": animations,
     }
