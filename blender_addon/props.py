@@ -1,5 +1,30 @@
-"""Scene 级属性。需在真实 bpy 环境注册。"""
+"""属性与偏好设置。需在真实 bpy 环境注册。"""
 import bpy
+
+
+class BlockBlendPreferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+
+    # 低频设置：在 Preferences > Add-ons > BlockBlend 中操作（Blender 5.x 要求
+    # 类内注解声明，register_class 时才收集进 RNA；运行时赋值不生效）
+    blockblend_port: bpy.props.IntProperty(
+        name="端口", default=32456, min=1, max=65535,
+        description="HTTP 端口，需与 Blockbench 插件一致",
+    )
+    blockblend_debounce_ms: bpy.props.IntProperty(
+        name="防抖(ms)", default=80, min=0, max=2000,
+        description="场景变更后延迟多久推送（毫秒）",
+    )
+    blockblend_scale: bpy.props.FloatProperty(
+        name="缩放(Blender→Block)", default=16.0, min=0.001,
+        description="Blender 米 → Blockbench 像素换算系数，1m=16px（一格）",
+    )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "blockblend_port")
+        layout.prop(self, "blockblend_scale")
+        layout.prop(self, "blockblend_debounce_ms")
 
 
 def register():
@@ -11,20 +36,12 @@ def register():
         name="暂停", default=False,
         description="勾选时暂停自动同步（不序列化、不发送）",
     )
-    bpy.types.Scene.blockblend_port = bpy.props.IntProperty(
-        name="端口", default=32456, min=1, max=65535,
-    )
-    bpy.types.Scene.blockblend_debounce_ms = bpy.props.IntProperty(
-        name="防抖(ms)", default=80, min=0, max=2000,
-    )
-    bpy.types.Scene.blockblend_scale = bpy.props.FloatProperty(
-        name="缩放(Blender→Block)", default=16.0, min=0.001,
-        description="Blender 米 → Blockbench 像素换算系数，1m=16px（一格）",
-    )
+    # 偏好设置（Preferences > Add-ons > BlockBlend）
+    bpy.utils.register_class(BlockBlendPreferences)
     bpy.types.Scene.blockblend_time_mode = bpy.props.EnumProperty(
         name="时间模式",
         items=(
-            ('frame', "帧号", "Blender 帧 N 对应 Blockbench 帧 N（time=frame/fps，不归一化）"),
+            ('frame', "帧号", "相对播放范围起点偏移（frame_start 映射到 0，负帧 clamp）"),
             ('normalized', "时间换算", "动画首帧归一化到 0（time=(frame−首帧)/fps）"),
         ),
         default='frame',
@@ -47,8 +64,7 @@ def register():
 
 def unregister():
     for prop in (
-        "blockblend_enabled", "blockblend_paused", "blockblend_port",
-        "blockblend_debounce_ms", "blockblend_scale", "blockblend_time_mode",
+        "blockblend_enabled", "blockblend_paused", "blockblend_time_mode",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
         "blockblend_anim_warning",
     ):
@@ -56,3 +72,7 @@ def unregister():
             delattr(bpy.types.Scene, prop)
     if hasattr(bpy.types.Object, "blockblend_id"):
         delattr(bpy.types.Object, "blockblend_id")
+    try:
+        bpy.utils.unregister_class(BlockBlendPreferences)
+    except RuntimeError:
+        pass

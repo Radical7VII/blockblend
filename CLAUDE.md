@@ -8,6 +8,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **Blender `bpy.types.Object` 没有 `.uuid`**。用 `obj.as_pointer()`（会话内稳定）。见 `serializer.py:_obj_id`。
 - **Blender add-on `__init__.py` 子模块 import 必须延迟到 `register()` 内部**。顶层 `from . import props` 会拉入 `bpy`，破坏离线 pytest。
 - **Blockbench Cube 更新必须用 `cube.extend({...})` + `Canvas.updateAll()`**。逐属性赋值不触发 mesh 重建。
+- **AddonPreferences 属性必须类内注解声明**（`port: bpy.props.IntProperty(...)`）。运行时赋值不生效，读回 `_PropertyDeferred`。低频设置（端口/缩放/防抖）在 Preferences > Add-ons 操作，面板只留高频控件。
 - **坐标映射 `[-x, z, y]`**（位置/方向向量）。纯 swap 会镜像。size 不翻号（长度）。见 `coord.py`。
 - **Blockbench 端格式必须是 Bedrock**（`Format.id === 'bedrock'`）。否则跳过应用。
 - **`requireNativeModule('net')` 仅 desktop 版可用**。加载时检测，web 版提示。
