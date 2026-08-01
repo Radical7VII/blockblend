@@ -89,6 +89,7 @@ test('animations removed', () => {
   const diff = computeDiff(prev, next);
   assert.equal(diff.animations.removed.length, 1);
   assert.equal(diff.animations.added.length, 0);
+  assert.equal(diff.animations.updated.length, 0);
 });
 
 test('animation keyframe change detected as updated', () => {
@@ -113,6 +114,45 @@ test('identical animations not updated', () => {
   next.animations = [animation('Walk')];
   const diff = computeDiff(prev, next);
   assert.equal(diff.animations.updated.length, 0);
+});
+
+test('non-keyframe field change (loop) detected as updated', () => {
+  const prev = payload([rootBone], [], 's1');
+  prev.animations = [animation('Walk', { loop: 'once' })];
+  const next = payload([rootBone], [], 's1');
+  next.animations = [animation('Walk', { loop: 'loop' })];
+  const diff = computeDiff(prev, next);
+  assert.deepEqual(diff.animations.updated.map(a => a.id), ['Walk']);
+});
+
+test('missing animations field tolerated (legacy payload)', () => {
+  // v1 风格 payload 无 animations 键:?? [] 兜底,不抛错
+  const prev = payload([rootBone], [], 's1') as any;
+  delete prev.animations;
+  const next = payload([rootBone], [], 's1');
+  next.animations = [animation('Walk')];
+  const diff = computeDiff(prev, next);
+  assert.equal(diff.animations.added.length, 1);
+  assert.equal(diff.animations.removed.length, 0);
+  assert.equal(diff.animations.updated.length, 0);
+});
+
+test('mixed animations added+removed+updated in one diff', () => {
+  const ch: BoneChannel = {
+    rotation: [{ time: 0, value: [0, 0, 0], interpolation: 'linear' }],
+    position: [], scale: [],
+  };
+  const prev = payload([rootBone], [], 's1');
+  prev.animations = [animation('Old'), animation('Keep', { bones: { bb_root: ch } })];
+  const next = payload([rootBone], [], 's1');
+  next.animations = [
+    animation('Keep', { bones: { bb_root: { ...ch, rotation: [{ time: 1, value: [0, 1, 0], interpolation: 'linear' }] } } }),
+    animation('New'),
+  ];
+  const diff = computeDiff(prev, next);
+  assert.deepEqual(diff.animations.added.map(a => a.id), ['New']);
+  assert.deepEqual(diff.animations.removed, ['Old']);
+  assert.deepEqual(diff.animations.updated.map(a => a.id), ['Keep']);
 });
 
 test('scene change marks animations all added', () => {
