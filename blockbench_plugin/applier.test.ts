@@ -44,6 +44,49 @@ globalThis.Undo = {
 };
 globalThis.Canvas = { updateAll() {}, updateView() {} };
 globalThis.Blockbench = { showQuickMessage() {} };
+
+// 动画 mock:Animation/BoneAnimator/Keyframe
+const animations = new Map();
+let animSeq = 0;
+
+class MockBoneAnimator {
+  constructor(animation, name) {
+    this.animation = animation;
+    this.name = name;
+    this.keyframes = [];
+  }
+  addKeyframe(data) {
+    this.keyframes.push(data);
+    return this;
+  }
+}
+
+class MockAnimation {
+  constructor(opts) {
+    this.uuid = `anim_${++animSeq}`;
+    this.name = opts.name;
+    this.length = opts.length;
+    this.loop = opts.loop;
+    this.animators = {};
+    animations.set(this.uuid, this);
+  }
+  add() { return this; }
+  extend(data) { Object.assign(this, data); return this; }
+  getBoneAnimator(node) {
+    if (!node) return null;
+    if (!this.animators[node.uuid]) {
+      this.animators[node.uuid] = new MockBoneAnimator(this, node.name);
+    }
+    return this.animators[node.uuid];
+  }
+  removeAnimator(uuid) { delete this.animators[uuid]; }
+  remove() { animations.delete(this.uuid); }
+}
+
+globalThis.Animation = MockAnimation;
+
+// 清理:每次测试前重置
+function resetAnimMocks() { animations.clear(); animSeq = 0; }
 // Cube.all 是 getter
 Object.defineProperty(MockCube, 'all', { get: () => [...cubes.values()] });
 
@@ -70,4 +113,91 @@ test('连续两次同 id 不同位置 → 第二次应为 updated，不新建', 
   const cubeCountAfter2 = cubes.size;
   assert.equal(cubeCountAfter2, 1, '第二次不应新建 cube（应更新已有的）');
   assert.equal(r2.applied.cubes, 1, 'updated 计入 applied.cubes（added+updated）');
+});
+
+test('动画 added 创建 Animation 与 keyframes', () => {
+  resetAnimMocks();
+  const p = cubeAt(0);
+  p.version = 2;
+  p.animations = [{
+    id: 'Walk', name: 'Walk', length: 1, loop: 'once', fps: 24,
+    bones: {
+      bb_root: {
+        rotation: [{ time: 0, value: [0, 0, 0], interpolation: 'linear' }],
+        position: [{ time: 0.5, value: [1, 0, 0], interpolation: 'step' }],
+        scale: [],
+      },
+    },
+  }];
+  applier.apply(p);
+  assert.equal(animations.size, 1);
+  const anim = [...animations.values()][0];
+  assert.equal(anim.name, 'Walk');
+  // bb_root 无 Group 节点 → getBoneAnimator(undefined) → null → 跳过(不报错)
+});
+
+test('动画引用已存在 bone 时创建 animator 与 keyframe', () => {
+  resetAnimMocks();
+  // 先建一个 bone 为 bb_root 之外的 Empty(需要 Group 存在)
+  const p = cubeAt(0);
+  p.version = 2;
+  p.bones = [
+    { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0,0,0], rotation: [0,0,0] },
+    { id: 'uE', name: 'Arm', parent: 'bb_root', pivot: [0,8,0], rotation: [0,0,0] },
+  ];
+  // id 用 SwingArm:避免与下面 updated 用例的 Swing(y=45)签名相同,
+  // 否则 applier.lastPayload 跨测试残留会让 updated 用例首次 apply 被误判为无变化
+  p.animations = [{
+    id: 'SwingArm', name: 'Swing', length: 1, loop: 'loop', fps: 24,
+    bones: {
+      uE: {
+        rotation: [{ time: 0, value: [0, 45, 0], interpolation: 'linear' }],
+        position: [], scale: [],
+      },
+    },
+  }];
+  applier.apply(p);
+  const anim = [...animations.values()][0];
+  const animator = Object.values(anim.animators)[0];
+  assert.ok(animator, 'bone uE 应创建 animator');
+  assert.equal(animator.keyframes.length, 1);
+  assert.equal(animator.keyframes[0].channel, 'rotation');
+  assert.equal(animator.keyframes[0].data_points[0].y, 45);
+});
+
+test('动画 updated 重建 keyframes 不新建 Animation', () => {
+  resetAnimMocks();
+  const mk = (val) => ({
+    protocol: 'blockblend', version: 2, source: 'blender', scene_id: 's1', scale: 1,
+    bones: [
+      { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0,0,0], rotation: [0,0,0] },
+      { id: 'uE', name: 'Arm', parent: 'bb_root', pivot: [0,8,0], rotation: [0,0,0] },
+    ],
+    cubes: [],
+    animations: [{
+      id: 'Swing', name: 'Swing', length: 1, loop: 'loop', fps: 24,
+      bones: { uE: { rotation: [{ time: 0, value: [0, val, 0], interpolation: 'linear' }], position: [], scale: [] } },
+    }],
+  });
+  applier.apply(mk(45));
+  applier.apply(mk(90));
+  assert.equal(animations.size, 1, 'updated 不应新建 Animation');
+  const anim = [...animations.values()][0];
+  const animator = Object.values(anim.animators)[0];
+  assert.equal(animator.keyframes[0].data_points[0].y, 90, 'keyframe 值应更新');
+});
+
+test('动画 removed 删除 Animation', () => {
+  resetAnimMocks();
+  const p1 = cubeAt(0);
+  p1.version = 2;
+  p1.animations = [{ id: 'Walk', name: 'Walk', length: 1, loop: 'once', fps: 24,
+    bones: { bb_root: { rotation: [], position: [], scale: [] } } }];
+  applier.apply(p1);
+  assert.equal(animations.size, 1);
+  const p2 = cubeAt(0);
+  p2.version = 2;
+  p2.animations = [];
+  applier.apply(p2);
+  assert.equal(animations.size, 0, 'removed 应删除 Animation');
 });

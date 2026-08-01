@@ -1,6 +1,6 @@
 /// <reference types="three" />
 /// <reference types="blockbench-types" />
-import type { SyncPayload, BonePayload, CubePayload, Diff } from './types.ts';
+import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, KeyframePayload, Diff } from './types.ts';
 import { computeDiff, snapshotIndex, type SnapshotIndex } from './diff.ts';
 
 const ROOT_ID = 'bb_root';
@@ -9,6 +9,8 @@ class Applier {
   private lastPayload: SyncPayload | null = null;
   private boneNodes: Record<string, Group> = {};
   private cubeNodes: Record<string, Cube> = {};
+  private animNodes: Record<string, Animation> = {};
+  private animWarnings: string[] = [];
 
   private ensureBedrock(): boolean {
     if (typeof Format === 'undefined') return false;
@@ -24,7 +26,9 @@ class Applier {
     for (const id in this.boneNodes) {
       if (id !== ROOT_ID) this.boneNodes[id]?.remove();
     }
-    this.boneNodes = {}; this.cubeNodes = {};
+    for (const id in this.animNodes) { this.animNodes[id]?.remove(false, false); }
+    this.boneNodes = {}; this.cubeNodes = {}; this.animNodes = {};
+    this.animWarnings = [];
   }
 
   apply(payload: SyncPayload): { ok: boolean; error?: string; applied: { bones: number; cubes: number } } {
@@ -41,6 +45,7 @@ class Applier {
       if (diff.sceneChanged) this.clearAll();
       this.applyBones(payload, diff);
       this.applyCubes(diff);
+      this.applyAnimations(diff);
       this.lastPayload = payload;
       Undo.finishEdit('BlockBlend sync');
       Canvas.updateAll();
@@ -106,6 +111,61 @@ class Applier {
     for (const id of diff.cubes.removed) { this.cubeNodes[id]?.remove(); delete this.cubeNodes[id]; }
     for (const c of diff.cubes.added) this.addCube(c);
     for (const c of diff.cubes.updated) this.updateCube(c);
+  }
+
+  private applyAnimations(diff: Diff) {
+    for (const id of diff.animations.removed) {
+      this.animNodes[id]?.remove(false, false);
+      delete this.animNodes[id];
+    }
+    for (const a of diff.animations.added) this.addAnimation(a);
+    for (const a of diff.animations.updated) this.updateAnimation(a);
+  }
+
+  private addAnimation(a: AnimationPayload) {
+    const anim = new Animation({ name: a.name, length: a.length, loop: a.loop });
+    anim.add(false);
+    this.animNodes[a.id] = anim;
+    this.fillAnimation(anim, a);
+  }
+
+  private updateAnimation(a: AnimationPayload) {
+    const anim = this.animNodes[a.id];
+    if (!anim) { this.addAnimation(a); return; }
+    // 重建:清空 animators 后按新数据填充(保持同一 Animation 对象)
+    for (const uuid of Object.keys(anim.animators)) anim.removeAnimator(uuid);
+    anim.extend({ name: a.name, length: a.length, loop: a.loop });
+    this.fillAnimation(anim, a);
+  }
+
+  private fillAnimation(anim: Animation, a: AnimationPayload) {
+    for (const boneId of Object.keys(a.bones)) {
+      const group = this.boneNodes[boneId];
+      // 动画只作用于已同步的 bone(Group);bb_root 从不建 Group(一期决策),
+      // 且引用不存在 bone 时显式跳过——不能依赖 getBoneAnimator(undefined)
+      // 的返回值,真实 API 对 undefined 参数行为未定义,可能抛异常变 500。
+      if (!group) {
+        this.animWarnings.push(`动画 ${a.name}: bone ${boneId} 不存在,跳过通道`);
+        continue;
+      }
+      const animator = anim.getBoneAnimator(group);
+      if (!animator) continue;
+      const ch = a.bones[boneId];
+      this.addChannel(animator, 'rotation', ch.rotation);
+      this.addChannel(animator, 'position', ch.position);
+      this.addChannel(animator, 'scale', ch.scale);
+    }
+  }
+
+  private addChannel(animator: BoneAnimator, channel: string, kfs: KeyframePayload[]) {
+    for (const k of kfs) {
+      animator.addKeyframe({
+        channel,
+        time: k.time,
+        data_points: [{ x: k.value[0], y: k.value[1], z: k.value[2] }],
+        interpolation: k.interpolation,
+      });
+    }
   }
 
   private addCube(c: CubePayload) {
