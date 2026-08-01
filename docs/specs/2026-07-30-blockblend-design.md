@@ -340,3 +340,4 @@ blockblend/
    - **局部位置** = `R_parent⁻¹ · (t_child − t_parent)` —— **不能**用上面那个矩阵的 `to_translation()`！它等于 `R_child·(−t_parent)+t_child`，在父有旋转时会把子的世界旋转卷进位置，导致 pivot 随父旋转漂移（用户报告「pivot point 跟着动」）。Bedrock 语义要求 cube 的 pivot/from/to 数值在 bone 未旋转的局部坐标系里固定，cube 视觉上跟着 bone 转。
    - 见 `_local_matrix_parts` 与 `_apply_rot_inv`。无 Empty 祖先时（挂 `bb_root`）回退世界变换。
 9. **`urllib.request.urlopen` 对 4xx/5xx 抛 `HTTPError`，不会返回响应对象**。早期实现只捕获 `URLError`/`OSError`，server 返回 400（协议不匹配）时错误详情被吞成「连接失败」。必须单独 `except urllib.error.HTTPError` 并读 `e.read()` 提取 server 的 error body。见 `client.py:_extract_error`。
+10. **Blender `UILayout.label()` 没有 `tooltip` 参数**（签名只有 text/text_ctxt/translate/icon/icon_value）。想给 label 加悬停提示会直接 `TypeError`，且只在真实 UI 渲染时触发、headless 验证发现不了。tooltip 机制属于 operator 的 `description` 与 prop 的 `description`，label 只能换 icon 或截断文本。见 `ui.py` 状态框。

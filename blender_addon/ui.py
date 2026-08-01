@@ -36,8 +36,8 @@ class BlockBlendPanel(bpy.types.Panel):
         row.label(text=f"状态: {scene.blockblend_status}", icon=icon)
         row.operator("blockblend.sync_now", text="立即同步", icon='FILE_REFRESH')
         if scene.blockblend_last_error:
-            box.label(text=scene.blockblend_last_error[:120], icon='ERROR',
-                      tooltip=scene.blockblend_last_error)
+            # Blender label 无 tooltip 参数（报错重灾区）；错误串来自 client.py 均较短，完整显示
+            box.label(text=scene.blockblend_last_error, icon='ERROR')
         if scene.blockblend_last_sync:
             box.label(text=f"上次同步: {scene.blockblend_last_sync}")
 
