@@ -21,6 +21,15 @@ def register():
         name="缩放(Blender→Block)", default=16.0, min=0.001,
         description="Blender 米 → Blockbench 像素换算系数，1m=16px（一格）",
     )
+    bpy.types.Scene.blockblend_time_mode = bpy.props.EnumProperty(
+        name="时间模式",
+        items=(
+            ('frame', "帧号", "Blender 帧 N 对应 Blockbench 帧 N（time=frame/fps，不归一化）"),
+            ('normalized', "时间换算", "动画首帧归一化到 0（time=(frame−首帧)/fps）"),
+        ),
+        default='frame',
+        description="keyframe 时间映射方式",
+    )
     bpy.types.Scene.blockblend_status = bpy.props.StringProperty(default="未连接")
     bpy.types.Scene.blockblend_last_sync = bpy.props.StringProperty(default="")
     bpy.types.Scene.blockblend_last_error = bpy.props.StringProperty(
@@ -39,7 +48,7 @@ def register():
 def unregister():
     for prop in (
         "blockblend_enabled", "blockblend_paused", "blockblend_port",
-        "blockblend_debounce_ms", "blockblend_scale",
+        "blockblend_debounce_ms", "blockblend_scale", "blockblend_time_mode",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
         "blockblend_anim_warning",
     ):

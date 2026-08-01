@@ -248,15 +248,16 @@ def _frame_interpolation(action: Any, channel: str, frame: float, obj: Any = Non
 
 
 def _anim_fingerprint(scene: Any, scale: float, fps: float,
-                      by_action: Dict[str, List], ignored_mesh: int) -> tuple:
+                      by_action: Dict[str, List], ignored_mesh: int,
+                      time_mode: str) -> tuple:
     """动画输出的只读指纹(不 frame_set,无副作用)。
 
     覆盖所有影响 animations 输出的因素:scale/fps/帧范围/action 结构
-    (frame_range/use_cyclic/fcurves 的 keyframe 帧-值-插值)/绑定对象 bone_id。
-    任一变化(编辑 keyframe、加删 action、改循环、改 ID)指纹即变。
-    纯几何变更(旋转/移动未插帧的物体)不影响指纹。
+    (frame_range/use_cyclic/fcurves 的 keyframe 帧-值-插值)/绑定对象 bone_id
+    /时间模式。任一变化(编辑 keyframe、加删 action、改循环、改 ID、
+    切时间模式)指纹即变。纯几何变更(旋转/移动未插帧的物体)不影响指纹。
     """
-    parts: List = [float(scale), float(fps), ignored_mesh]
+    parts: List = [float(scale), float(fps), time_mode, ignored_mesh]
     parts.append(float(getattr(scene, "frame_start", 1) or 1))
     parts.append(float(getattr(scene, "frame_end", 250) or 250))
     for action_name in sorted(by_action):
@@ -288,7 +289,8 @@ def _anim_fingerprint(scene: Any, scale: float, fps: float,
 _anim_cache: Dict[tuple, tuple] = {}
 
 
-def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
+def serialize_animations(scene: Any, scale: float = 16.0,
+                         time_mode: str = 'frame') -> tuple:
     """序列化场景中 Empty 的动画为 animations 数组。
 
     采样式导出(mcblend 同款):
@@ -296,6 +298,10 @@ def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
     2. rest pose:frame_set(首帧−1)采样每个 Empty 的局部变换(动画开始前静止)。
     3. 逐 keyframe 帧 frame_set 重采样,相对 rest 算 delta,套 [-x,z,y] 映射。
     4. 通道独立帧集:每个通道只输出该通道有 keyframe 的帧(spec §4.3)。
+
+    time_mode:
+    - 'frame'(默认):帧号直映,time=frame/fps(Blender 帧 N ↔ Blockbench 帧 N)
+    - 'normalized':时间归一化,time=(frame−first)/fps(动画首帧映射到 0)
 
     返回 (animations_list, ignored_mesh_count)。
     """
@@ -322,7 +328,8 @@ def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
         return [], ignored_mesh
 
     # 指纹缓存:动画结构未变时复用上次采样结果,避免 frame_set 打断交互
-    fp = _anim_fingerprint(scene, scale, fps, by_action, ignored_mesh)
+    fp = _anim_fingerprint(scene, scale, fps, by_action, ignored_mesh,
+                            time_mode)
     cached = _anim_cache.get(fp)
     if cached is not None:
         return cached
@@ -394,21 +401,25 @@ def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
                     for f in _channel_frames(action, channel, scene, entries[0][0]):
                         interp = _frame_interpolation(action, channel, f, entries[0][0])
                         val = per_bone[bid][channel][f]
+                        if time_mode == 'normalized':
+                            t = (f - first) / fps
+                        else:
+                            # 帧号直映:Blender 帧 N 对应 Blockbench 帧 N
+                            t = f / fps
                         chans[channel].append({
-                            # time = 帧号/fps:Blender 帧 N 对应 Blockbench 帧 N
-                            # (不减去首帧偏移,帧 0→0、帧 1→1/fps)
-                            "time": round(f / fps, 4),
+                            "time": round(t, 4),
                             "value": [round(v, 4) for v in val],
                             "interpolation": interp,
                         })
                 bones_out[bid] = chans
 
             use_cyclic = bool(getattr(action, "use_cyclic", False))
-            # length 覆盖到 action 末帧(帧号/fps),与 time 同映射
-            if frame_range:
-                length = float(frame_range[1]) / fps
+            # length 覆盖到 action 末帧;帧号直映用末帧/fps,归一化用 (末帧−首帧)/fps
+            if time_mode == 'normalized':
+                length = (float(frame_range[1]) - first) / fps if frame_range \
+                    else (frames[-1] - first) / fps
             else:
-                length = frames[-1] / fps
+                length = float(frame_range[1]) / fps if frame_range else frames[-1] / fps
             animations.append({
                 "id": action_name,
                 "name": action_name,
@@ -427,11 +438,14 @@ def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
     return result
 
 
-def serialize_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
+def serialize_scene(scene: Any, scale: float = 16.0,
+                    time_mode: str = 'frame') -> Dict[str, Any]:
     """序列化一个 Blender 场景为 BlockBlend payload。
 
     scale 为 Blender 米 → Blockbench 像素的换算系数，默认 16（1m=16px=1 格）。
     所有坐标（pivot、size、origin）在序列化时统一乘入 scale，接收端无需再乘。
+
+    time_mode 见 serialize_animations：'frame'(帧号直映,默认) / 'normalized'(归一化)。
 
     scene 预期有 .objects（可迭代）与 .name；兼容 dict 形式 {"objects":[...], "name":...}。
     """
@@ -479,7 +493,7 @@ def serialize_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
             "rotation": rot, "inflate": 0.0,
         })
 
-    animations, _ = serialize_animations(scene, scale)
+    animations, _ = serialize_animations(scene, scale, time_mode)
     return {
         "protocol": "blockblend",
         "version": 2,

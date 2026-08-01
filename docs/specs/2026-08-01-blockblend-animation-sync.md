@@ -35,7 +35,7 @@
 | 导出方式 | **采样式**（mcblend 同款）：收集 keyframe 帧 → 逐帧 `frame_set` → 重采样局部矩阵 |
 | 变换语义 | **相对 rest pose 的 delta**（mcblend 同款）：`pose − rest`，非绝对值 |
 | 插值映射 | `LINEAR→linear`、`CONSTANT→step`、`BEZIER→catmullrom`（不做 bezier handle 转换） |
-| 时间 | Blender 帧 → 秒，在 Blender 端换算：`time=frame/fps`（**帧号直映**，不减去首帧偏移），`length=末帧/fps` |
+| 时间 | Blender 帧 → 秒，在 Blender 端换算：`time=frame/fps`（**帧号直映**，默认）/ `time=(frame−首帧)/fps`（归一化）；两种模式由面板「时间模式」开关选择 |
 | 循环 | `action.use_cyclic → loop:'loop'`，否则 `'once'` |
 | 同步开关 | 无独立开关，随主「启用同步」；序列化始终携带 animations（无动画时为空数组） |
 | 协议版本 | 1 → 2，双端同步升级 |
@@ -154,12 +154,17 @@ Bedrock 动画的 bone 通道值是**相对模型静止姿态的偏移**，不�
 
 > 不做 BEZIER→bezier handle 转换：Blender 的 handle 是 3D 向量（相对 keyframe 的空间偏移），Blockbench 的 bezier 是 time/value 二维 handle，语义不对应；mcblend 实战选择 catmullrom 近似。二期不做重采样加密（若用户后续要求保真，可加「BEZIER 重采样为密集 linear」开关）。
 
-### 5.4 时间换算（帧号直映）
+### 5.4 时间换算（可配置）
 
-- `time = frame / fps`：**Blender 帧号直接映射 Blockbench 帧号，不减去首帧偏移**（帧 0→0、帧 1→1/fps）。Blockbench 时间轴按 fps 显示帧号时，Blender 帧 N 即 Blockbench 帧 N。
-- `length = frame_range 末帧 / fps`（覆盖到 action 末帧；frame_range 缺失时用最后采样帧）。
+面板「时间模式」开关控制两种映射：
+
+- `'frame'`（默认，帧号直映）：`time = frame / fps`，**Blender 帧号直接映射 Blockbench 帧号，不减去首帧偏移**（帧 0→0、帧 1→1/fps）。Blockbench 时间轴按 fps 显示帧号时，Blender 帧 N 即 Blockbench 帧 N。
+- `'normalized'`（时间归一化）：`time = (frame − 首帧) / fps`，动画首帧映射到 0。
+
+- `length`：`frame` 模式 = 末帧/fps；`normalized` 模式 = (末帧−首帧)/fps。
 - 小数精度：固定 4 位小数（round），避免 JSON 浮点抖动导致 diff 误判。
-- rest pose 采样帧不受影响：`rest_frame = max(first − 1, 0)`，first = min(frame_range 首帧, 首 keyframe 帧)。
+- rest pose 采样帧不受模式影响：`rest_frame = max(first − 1, 0)`，first = min(frame_range 首帧, 首 keyframe 帧)。
+- 模式属于动画指纹的一部分：切换模式触发重新采样（不依赖缓存）。
 
 ## 6. Blender add-on 变更
 

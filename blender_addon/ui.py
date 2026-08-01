@@ -28,6 +28,8 @@ class BlockBlendPanel(bpy.types.Panel):
         layout.prop(scene, "blockblend_port")
         layout.prop(scene, "blockblend_scale")
         layout.prop(scene, "blockblend_debounce_ms")
+        # 动画时间映射：帧号直映（默认）/ 时间归一化
+        layout.prop(scene, "blockblend_time_mode")
 
         # 状态框：状态 + 立即同步同行，错误 tooltip 全量
         box = layout.box()

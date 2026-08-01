@@ -53,6 +53,7 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 - **启用同步 / 暂停**：同行开关。未勾选启用时「暂停」置灰；暂停时不序列化、不发送，编辑不影响 Blockbench。
 - **端口**：HTTP 端口，需与 Blockbench 插件一致。
 - **缩放**：Blender unit → block 比例，默认 16.0（1 Blender unit = 16px = 1 格）。
+- **时间模式**：动画 keyframe 时间映射——「帧号」= Blender 帧 N 对应 Blockbench 帧 N（默认）；「时间换算」= 动画首帧归一化到 0。
 - **防抖(ms)**：操作后等待多久再推送，默认 80。
 - **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因，悬停 tooltip 看全量）；框内「立即同步」手动触发一次全量推送（断连恢复已由自动重试接管）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **选中对象（仅选中时显示）**：BlockBlend ID 编辑 + 「生成随机 ID」。留空 = 会话内指针 id（重开文件会变）；设置/修改 id 后会自动推送，Blockbench 端按新 id 重建该对象。
