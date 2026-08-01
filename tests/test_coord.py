@@ -2,41 +2,42 @@ import math
 from blender_addon.coord import (
     to_bb_vec, pivot_from_translation, rotation_from_blender_euler,
     cube_origin_from_pivot_size, cube_size_from_dims, rotation_delta_near,
+    to_bl_vec, rotation_to_blender_euler, dims_from_bb_size,
 )
 
 
-def test_to_bb_vec_maps_xyz_to_neg_x_z_y():
-    # (1,2,3) → [-1, 3, 2]
-    assert to_bb_vec((1.0, 2.0, 3.0)) == [-1.0, 3.0, 2.0]
+def test_to_bb_vec_maps_xyz_to_x_z_y():
+    # (1,2,3) → [1, 3, 2]（mcblend 纯 swap，不翻号）
+    assert to_bb_vec((1.0, 2.0, 3.0)) == [1.0, 3.0, 2.0]
 
 
 def test_pivot_from_translation():
     # scale 默认 1.0：位置向量同 to_bb_vec
-    assert pivot_from_translation((1.0, 2.0, 3.0)) == [-1.0, 3.0, 2.0]
+    assert pivot_from_translation((1.0, 2.0, 3.0)) == [1.0, 3.0, 2.0]
 
 
 def test_pivot_from_translation_applies_scale():
-    # 1m=16px：先轴映射 [-1,3,2] 再乘 16
-    assert pivot_from_translation((1.0, 2.0, 3.0), scale=16.0) == [-16.0, 48.0, 32.0]
+    # 1m=16px：先轴映射 [1,3,2] 再乘 16
+    assert pivot_from_translation((1.0, 2.0, 3.0), scale=16.0) == [16.0, 48.0, 32.0]
 
 
 def test_rotation_identity_is_zero():
     assert rotation_from_blender_euler((0.0, 0.0, 0.0)) == [0.0, 0.0, 0.0]
 
 
-def test_rotation_x_90_maps_to_neg_rx():
-    # 绕 Blender X 转 +90° → BB rx = -90（X 轴翻号）
+def test_rotation_x_90_maps_to_positive_rx():
+    # 绕 Blender X 转 +90° → BB rx = +90（mcblend 语义：swap 无翻号）
     r = rotation_from_blender_euler((math.pi / 2, 0.0, 0.0))
-    assert abs(r[0] - (-90.0)) < 1e-6
+    assert abs(r[0] - 90.0) < 1e-6
     assert abs(r[1]) < 1e-6
     assert abs(r[2]) < 1e-6
 
 
-def test_rotation_blender_z_maps_to_bb_y():
-    # 绕 Blender Z（上方）转 +90° → BB 绕 Y（上方）= +90
+def test_rotation_blender_z_maps_to_neg_bb_y():
+    # 绕 Blender Z（上方）转 +90° → BB ry = -90（mcblend：-deg(Z)）
     r = rotation_from_blender_euler((0.0, 0.0, math.pi / 2))
     assert abs(r[0]) < 1e-6
-    assert abs(r[1] - 90.0) < 1e-6
+    assert abs(r[1] + 90.0) < 1e-6
     assert abs(r[2]) < 1e-6
 
 
@@ -98,6 +99,58 @@ def test_rotation_delta_near_identity():
     """pose == rest → 全 0。"""
     d = rotation_delta_near((30.0, -45.0, 90.0), (30.0, -45.0, 90.0))
     assert all(abs(v) < 1e-9 for v in d)
+
+
+def test_to_bl_vec_is_inverse_of_to_bb_vec():
+    v = (1.0, 2.0, 3.0)
+    assert to_bl_vec(to_bb_vec(v)) == [1.0, 2.0, 3.0]
+
+
+def test_to_bl_vec_applies_scale_division():
+    # BB 像素 (16, 32, 8) @ 16px/m → [1, 0.5, 2] 米
+    assert to_bl_vec((16.0, 32.0, 8.0), scale=16.0) == [1.0, 0.5, 2.0]
+
+
+def test_to_bl_vec_roundtrips_pivot_from_translation():
+    t = (1.0, -2.0, 3.0)
+    p = pivot_from_translation(t, scale=16.0)
+    r = to_bl_vec(p, scale=16.0)
+    assert all(abs(a - b) < 1e-9 for a, b in zip(r, t))
+
+
+def test_to_bl_vec_default_scale_is_one():
+    assert to_bl_vec((-3.0, 4.0, 5.0)) == [-3.0, 5.0, 4.0]
+
+
+def test_rotation_to_blender_euler_is_inverse_of_forward():
+    e = (math.pi / 2, 0.0, math.pi / 4)
+    bb = rotation_from_blender_euler(e)
+    bl = rotation_to_blender_euler(bb)
+    assert all(abs(a - b) < 1e-9 for a, b in zip(bl, e))
+
+
+def test_rotation_to_blender_euler_maps_axes():
+    # BB (rx, ry, rz) = (30, 0, 45) → Blender (rad(30), rad(45), 0)
+    r = rotation_to_blender_euler((30.0, 0.0, 45.0))
+    assert abs(r[0] - math.radians(30)) < 1e-9
+    assert abs(r[1] - math.radians(45)) < 1e-9
+    assert abs(r[2]) < 1e-9
+
+
+def test_rotation_to_blender_euler_identity():
+    assert rotation_to_blender_euler((0.0, 0.0, 0.0)) == [0.0, 0.0, 0.0]
+
+
+def test_dims_from_bb_size_swaps_without_sign_flip():
+    # size 是长度，不翻号：[s0, s2, s1] 各除 scale
+    assert dims_from_bb_size((16.0, 8.0, 32.0), scale=16.0) == [1.0, 2.0, 0.5]
+
+
+def test_dims_from_bb_size_roundtrips_cube_size_from_dims():
+    d = (2.0, 3.0, 4.0)
+    s = cube_size_from_dims(d, scale=16.0)
+    r = dims_from_bb_size(s, scale=16.0)
+    assert all(abs(a - b) < 1e-9 for a, b in zip(r, d))
 
 
 def test_rotation_delta_near_full_turn():

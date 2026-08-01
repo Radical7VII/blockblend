@@ -6,6 +6,12 @@
 import bpy
 
 
+def _prefs():
+    """当前 addon 的偏好设置；未注册/不可用时返回 None。"""
+    addon = bpy.context.preferences.addons.get(__package__)
+    return addon.preferences if addon is not None else None
+
+
 class BlockBlendPanel(bpy.types.Panel):
     bl_label = "BlockBlend"
     bl_idname = "VIEW3D_PT_blockblend"
@@ -28,6 +34,13 @@ class BlockBlendPanel(bpy.types.Panel):
                      text="继续" if paused else "暂停",
                      icon='PLAY' if paused else 'PAUSE')
 
+        # 反向同步：从 Blockbench 拉取全量快照合并进当前场景（BB 为权威）
+        row = layout.row(align=True)
+        row.operator("blockblend.pull", text="同步到 Blender", icon='IMPORT')
+        # 本地导入：直接选 .bbmodel / Bedrock geometry json 文件
+        row.operator("blockblend.import_model", text="导入 JSON…", icon='FILE_FOLDER')
+        layout.label(text="导入 JSON 用于排查模型结构，与拉取同语义（BB 权威）", icon='INFO')
+
         # 连接：端口在偏好设置
         # 动画时间映射：帧号直映（默认）/ 时间归一化
         layout.prop(scene, "blockblend_time_mode")
@@ -42,18 +55,6 @@ class BlockBlendPanel(bpy.types.Panel):
             box.label(text=scene.blockblend_anim_warning, icon='INFO')
         if scene.blockblend_last_sync:
             box.label(text=f"上次同步: {scene.blockblend_last_sync}")
-
-        # 选中对象的稳定 id 管理：仅在有选中对象时显示
-        obj = context.active_object
-        if obj is not None:
-            layout.separator()
-            box = layout.box()
-            box.label(text="选中对象", icon='OBJECT_DATA')
-            row = box.row(align=True)
-            row.prop(obj, "blockblend_id", text="")
-            row.operator("blockblend.gen_id", text="生成", icon='FILE_NEW')
-            if not obj.blockblend_id:
-                box.label(text="留空 = 会话内 id（重开文件会变）", icon='INFO')
 
 
 class BlockBlendStartOperator(bpy.types.Operator):
@@ -96,6 +97,38 @@ class BlockBlendPauseOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class BlockBlendPullOperator(bpy.types.Operator):
+    bl_idname = "blockblend.pull"
+    bl_label = "同步到 Blender"
+    bl_description = "从 Blockbench 拉取全量快照并合并进当前场景（Blockbench 为权威源）"
+
+    def execute(self, context):
+        scene = context.scene
+        from datetime import datetime
+        from .client import SyncClient
+        from .importer import apply_snapshot
+        prefs = _prefs()
+        port = prefs.blockblend_port if prefs is not None else 32456
+        scale = prefs.blockblend_scale if prefs is not None else 16.0
+
+        client = SyncClient(port=port)
+        payload, error = client.get_snapshot()
+        if payload is None:
+            scene.blockblend_status = "未连接"
+            scene.blockblend_last_error = f"拉取失败: {error}"
+            self.report({'ERROR'}, f"拉取失败: {error}")
+            return {'CANCELLED'}
+
+        stats, warnings = apply_snapshot(scene, payload, scale)
+        scene.blockblend_status = "已连接"
+        scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
+        scene.blockblend_last_error = "; ".join(warnings) if warnings else ""
+        summary = (f"已同步: bones {stats['bones']}, cubes {stats['cubes']}, "
+                   f"动画 {stats['animations']}, 删除 {stats['deleted']}")
+        self.report({'INFO'}, summary)
+        return {'FINISHED'}
+
+
 class BlockBlendGenIdOperator(bpy.types.Operator):
     bl_idname = "blockblend.gen_id"
     bl_label = "生成随机 ID"
@@ -108,8 +141,46 @@ class BlockBlendGenIdOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class BlockBlendImportOperator(bpy.types.Operator):
+    bl_idname = "blockblend.import_model"
+    bl_label = "导入模型 JSON"
+    bl_description = "选择 .bbmodel 或 Bedrock geometry json 导入为 BlockBlend 模型（与拉取同语义，BB 权威）"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filter_glob: bpy.props.StringProperty(
+        default='*.json;*.bbmodel', options={'HIDDEN'})
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        scene = context.scene
+        from datetime import datetime
+        from .loader import load_model_payload
+        from .importer import apply_snapshot
+        prefs = _prefs()
+        scale = prefs.blockblend_scale if prefs is not None else 16.0
+
+        payload, error = load_model_payload(self.filepath)
+        if payload is None:
+            scene.blockblend_last_error = f"导入失败: {error}"
+            self.report({'ERROR'}, f"导入失败: {error}")
+            return {'CANCELLED'}
+
+        stats, warnings = apply_snapshot(scene, payload, scale)
+        scene.blockblend_status = "已连接"
+        scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
+        scene.blockblend_last_error = "; ".join(warnings) if warnings else ""
+        summary = (f"已导入: bones {stats['bones']}, cubes {stats['cubes']}, "
+                   f"动画 {stats['animations']}, 删除 {stats['deleted']}")
+        self.report({'INFO'}, summary)
+        return {'FINISHED'}
+
+
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
-            BlockBlendPauseOperator, BlockBlendGenIdOperator, BlockBlendPanel)
+            BlockBlendPullOperator, BlockBlendImportOperator, BlockBlendPanel)
 
 
 def register():

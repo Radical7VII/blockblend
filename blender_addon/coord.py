@@ -1,17 +1,18 @@
-"""坐标转换纯函数：Blender 坐标 → Blockbench/Bedrock 坐标。
+"""坐标转换纯函数：Blender 坐标 ↔ Blockbench/Bedrock 坐标。
 
-坐标系约定：
-- Blender：右手系，Z 轴朝上。轴 (Xb, Yb, Zb)。
-- Blockbench/Bedrock：右手系，Y 轴朝上。轴 (Xq, Yq, Zq)。
+坐标映射与 mcblend 完全同步（用户决策 2026-08-01：json 导入算法跟 mcblend
+同步，但不用 armature 根、bone 组用 Empty 表示）：
+- 位置/向量：`[x, z, y]` 纯 swap，**不翻号**（mcblend `np.array(v)[[0, 2, 1]]`）
+- 旋转：Blender 分量 = `(rad(rx), rad(rz), -rad(ry))`，rotation_mode='XZY'
+  （mcblend `_mc_rotate`：swap + 翻 Y）
+- 尺寸：`[x, z, y]` swap 不翻号
 
-为保持视觉一致（Blender 顶视图朝向与 Blockbench 预览一致），采用映射：
-    Xb → -Xq   （X 翻号，补偿 swap 后的旋向反转）
-    Zb →  Yq   （Blender 上方 → BB 上方）
-    Yb →  Zq   （Blender 前方 → BB 前方）
+Blender 单位换算：BB 像素 → Blender 米 = 除 scale（Blender 偏好换算系数，
+默认 16，1m = 16px）。正向（Blender → BB）为反向的精确对合，round-trip 恒等。
 
-即任意方向向量 v=[bx, by, bz] → [-bx, bz, by]。
-
-尺寸 size 是沿各轴的长度（非负），不翻号，只 swap：[sx, sz, sy]。
+注：swap 无翻号 + 旋转翻 Y 的组合在 Blender 预览中是引擎镜像（mcblend 同款）；
+mcblend 写文件给引擎解析（引擎补偿）。旧版 blockblend 曾用 [-x,z,y] 翻 X
+追求预览一致，用户明确要求改为 mcblend 算法后废弃。
 """
 import math
 from typing import Sequence, List
@@ -19,16 +20,22 @@ from typing import Sequence, List
 Vec3 = Sequence[float]
 
 
+# ── 正向映射（Blender → Blockbench）────────────────────────────────
+
+
 def to_bb_vec(v: Vec3) -> List[float]:
-    """方向/位置向量 Blender → Blockbench：[-x, z, y]（纯轴映射，不含单位换算）。"""
-    return [-float(v[0]), float(v[2]), float(v[1])]
+    """方向/位置向量 Blender → Blockbench：[x, z, y] 纯 swap（不含单位换算）。
+
+    mcblend 语义：`np.array(v)[[0, 2, 1]]`，不翻号。
+    """
+    return [float(v[0]), float(v[2]), float(v[1])]
 
 
 def pivot_from_translation(t: Vec3, scale: float = 1.0) -> List[float]:
     """对象世界位置 → Blockbench pivot。
 
-    先做轴映射 [-x, z, y]，再乘 scale（Blender 米 → BB 像素，1m=16px）。
-    scale=1.0 时等价于纯 to_bb_vec，保持向后兼容。
+    先做轴映射 [x, z, y]，再乘 scale（Blender 米 → BB 像素，1m=16px）。
+    scale=1.0 时等价于纯 to_bb_vec。
     """
     s = float(scale)
     v = to_bb_vec(t)
@@ -38,16 +45,14 @@ def pivot_from_translation(t: Vec3, scale: float = 1.0) -> List[float]:
 def rotation_from_blender_euler(euler_xyz: Vec3) -> List[float]:
     """Blender 世界旋转（XYZ 轴欧拉弧度）→ Blockbench 旋转角度 [rx, ry, rz]。
 
-    mathutils Euler 对象索引固定为 [X轴, Y轴, Z轴]，与构造时传入的旋转 mode 无关。
-    结合轴映射 Xb→-Xq, Zb→Yq, Yb→Zq，旋转分量映射为：
-        BB rx = -Blender X 分量   （X 轴翻号 → 绕该轴旋转反向）
-        BB ry =  Blender Z 分量   （Blender 上方轴 → BB Y）
-        BB rz =  Blender Y 分量   （Blender Y → BB Z）
+    mcblend 语义（_mc_rotate 的逆）：Blender 分量 [X, Y, Z]（rotation_mode
+    'XZY'）→ BB = [deg(X), -deg(Z), deg(Y)]。mathutils Euler 对象索引固定为
+    [X轴, Y轴, Z轴]，与旋转 mode 无关。
     """
     bx, by, bz = float(euler_xyz[0]), float(euler_xyz[1]), float(euler_xyz[2])
     deg = math.degrees
     # + 0.0 规整 -0.0 → 0.0
-    return [-deg(bx) + 0.0, deg(bz) + 0.0, deg(by) + 0.0]
+    return [deg(bx) + 0.0, -deg(bz) + 0.0, deg(by) + 0.0]
 
 
 def cube_size_from_dims(dims: Vec3, scale: float) -> List[float]:
@@ -67,11 +72,8 @@ def cube_origin_from_pivot_size(pivot: Vec3, size: Vec3) -> List[float]:
 def rotation_delta_near(pose_deg: Vec3, rest_deg: Vec3) -> List[float]:
     """动画 keyframe 旋转相对 rest pose 的差值(度),就近消除 ±360° 缠绕。
 
-    mcblend pick_closest_rotation 的简化版:对每个轴,d = pose − rest,
-    把 d 规范到 [−180, 180)(加减 360 取绝对值最小表示;±180 等价,
-    取 −180)。不做 mcblend 的 180° 翻转候选(欧拉奇异性缓解,二期不做)。
-
-    输入为已套 [-x,z,y] 映射、已转度数的 BB 空间旋转。
+    对每个轴 d = pose − rest，把 d 规范到 [−180, 180)（±180 等价取 −180）。
+    输入为已套 [x,z,y] 映射、已转度数的 BB 空间旋转。
     """
     out: List[float] = []
     for i in range(3):
@@ -82,6 +84,45 @@ def rotation_delta_near(pose_deg: Vec3, rest_deg: Vec3) -> List[float]:
             d = 0.0
         out.append(d)
     return out
+
+
+# ── 反向映射（Blockbench → Blender）────────────────────────────────
+# 以下函数与上方 forward 互为对合（单位换算除外）：同轴映射 + 乘/除 scale，
+# round-trip 恒等。反向坐标契约（BB 像素 → Blender 米，scale = Blender 偏好
+# 换算系数，默认 16）：
+#   位置/向量: bl = [x, z, y] / scale          （to_bb_vec 的对合 + 除 scale）
+#   旋转: bl = (rad(rx), rad(rz), -rad(ry))，对象 rotation_mode 设 'XZY'
+#   尺寸: bl = (x, z, y) / scale（不翻号）
+
+
+def to_bl_vec(v: Vec3, scale: float = 1.0) -> List[float]:
+    """Blockbench 位置/向量 → Blender：[x, z, y] 纯 swap，各分量再除 scale。
+
+    mcblend 语义（_mc_pivot/_mc_translate）：`np.array(v)[[0, 2, 1]] / S`，
+    不翻号。与 forward 互为对合。
+    """
+    s = float(scale)
+    return [float(v[0]) / s, float(v[2]) / s, float(v[1]) / s]
+
+
+def rotation_to_blender_euler(deg_xyz: Vec3) -> List[float]:
+    """Blockbench 旋转（度）→ Blender 欧拉（弧度，rotation_mode='XZY'）。
+
+    mcblend 语义（_mc_rotate）：Blender 分量 [X, Y, Z] = (rad(rx), rad(rz),
+    -rad(ry))。与 forward 互为对合。
+    """
+    rad = math.radians
+    return [
+        rad(float(deg_xyz[0])) + 0.0,
+        rad(float(deg_xyz[2])) + 0.0,
+        -rad(float(deg_xyz[1])) + 0.0,
+    ]
+
+
+def dims_from_bb_size(size_bb: Vec3, scale: float) -> List[float]:
+    """BB cube size（像素）→ Blender 尺寸（米）：swap 不翻号，各除 scale。"""
+    s = float(scale)
+    return [float(size_bb[0]) / s, float(size_bb[2]) / s, float(size_bb[1]) / s]
 
 
 # 向后兼容旧名（测试与外部调用可能仍用）

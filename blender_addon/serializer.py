@@ -3,6 +3,7 @@
 依赖 mathutils（仅用于 Matrix 操作），但所有坐标转换委托给 coord.py。
 测试通过 fake 对象注入，无需真实 bpy。
 """
+import uuid
 from typing import Any, Dict, List
 from . import coord
 
@@ -71,15 +72,25 @@ def _fcurve_channel(fcurve: Any) -> str:
 
 
 def _obj_id(obj: Any) -> str:
-    """对象的稳定标识。优先自定义 blockblend_id property，回退 as_pointer()。
+    """对象的稳定标识（跨会话持久，无需人工干预）。
 
-    Blender 的 bpy.types.Object 没有 uuid 属性。as_pointer() 在同一 Blender
-    进程会话内对同一对象稳定；对象被删除重建后会变（符合预期：那就是新对象）。
+    优先自定义 blockblend_id property；为空时自动生成 uuid 并写回（随 .blend
+    保存）。Blender 的 bpy.types.Object 没有 uuid 属性。
+
+    写回只在值变化时执行：自定义属性赋值不触发 depsgraph（实测），但
+    RNA 属性写同值也可能产生更新事件，值不变时跳过可避免多余的同步。
     """
     bid = getattr(obj, "blockblend_id", None)
     if bid:
         return str(bid)
-    return f"p{obj.as_pointer()}"
+    new_id = uuid.uuid4().hex[:16]
+    try:
+        if getattr(obj, "blockblend_id", None) != new_id:
+            obj.blockblend_id = new_id
+    except Exception:
+        # 只读/异常对象：回退会话内指针 id（不持久，下次仍尝试自动生成）
+        return f"p{getattr(obj, 'as_pointer', lambda: 0)()}"
+    return new_id
 
 
 def _find_empty_ancestor(obj: Any) -> Any:
@@ -459,8 +470,11 @@ def serialize_scene(scene: Any, scale: float = 16.0,
         if not _is_empty(obj):
             continue
         parent_empty = _find_empty_ancestor(obj)
-        t, e, _ = _local_matrix_parts(obj, parent_empty)
-        pivot = coord.pivot_from_translation(t, scale)
+        # pivot 绝对（相对模型根，BB/Bedrock 语义：group.origin 就是绝对坐标）；
+        # rotation 相对父（局部）
+        wt, _, _ = _matrix_parts(obj)
+        pivot = coord.pivot_from_translation(wt, scale)
+        _, e, _ = _local_matrix_parts(obj, parent_empty)
         rot = coord.rotation_from_xzy_euler(e)
         parent_id = _obj_id(parent_empty) if parent_empty is not None else BB_ROOT
         bones.append({
@@ -473,8 +487,10 @@ def serialize_scene(scene: Any, scale: float = 16.0,
         if not _is_mesh(obj):
             continue
         bone_empty = _find_empty_ancestor(obj)
-        t, e, d = _local_matrix_parts(obj, bone_empty)
-        pivot = coord.pivot_from_translation(t, scale)
+        # pivot/origin 绝对（相对模型根）；rotation 相对父（局部）
+        wt, _, d = _matrix_parts(obj)
+        pivot = coord.pivot_from_translation(wt, scale)
+        _, e, _ = _local_matrix_parts(obj, bone_empty)
         rot = coord.rotation_from_xzy_euler(e)
         size = coord.cube_size_from_dims(d, scale)
         origin = coord.cube_origin_from_pivot_size(pivot, size)

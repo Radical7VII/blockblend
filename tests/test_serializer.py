@@ -350,18 +350,20 @@ def test_child_cube_rotation_is_local_not_world():
     bones = {b["id"]: b for b in payload["bones"]}
     cube_payload = payload["cubes"][0]
 
-    # 父 bone 携带 45°（绕 BB Y，因 Blender Z→BB Y）
-    assert abs(bones["uE"]["rotation"][1] - 45.0) < 1e-6
+    # 父 bone 携带 -45°（绕 BB Y；mcblend 映射：Blender Z → BB ry = -deg(Z)）
+    assert abs(bones["uE"]["rotation"][1] - (-45.0)) < 1e-6
     # 子 cube 旋转必须为 0（局部），而非 45°（世界）—— 这是回归保护
     for i in range(3):
         assert abs(cube_payload["rotation"][i]) < 1e-6, \
             f"子 cube rotation[{i}] 应为局部 0°，实际 {cube_payload['rotation'][i]}"
 
 
-def test_child_cube_position_is_local_not_world():
+def test_child_cube_pivot_is_world_absolute():
     """父 Empty 平移到 (0, 8, 0)，子 cube 相对父位于 (0, 0, 0)（同世界位置）。
 
-    子世界位置 = (0, 8, 0)，但相对父的局部位置 = (0, 0, 0)。payload 应送局部。
+    BB/Bedrock 语义：cube pivot 是绝对坐标（相对模型根，bedrock.js 导入时
+    origin: b.pivot 直接赋值、addTo 不换算）。payload pivot 应送世界位置
+    (0, 8, 0) 而非局部 (0, 0, 0)。
     """
     empty = FakeObj("Body", "uE", 'EMPTY', FakeMatrix((0.0, 8.0, 0.0)))
     cube = FakeObj("Head", "uC", 'MESH', FakeMatrix((0.0, 8.0, 0.0)), parent=empty)
@@ -369,28 +371,32 @@ def test_child_cube_position_is_local_not_world():
     payload = serialize_scene(scene, scale=1.0)
 
     cube_payload = payload["cubes"][0]
-    # 局部位置 0 → pivot 0（轴映射后仍 0）
-    for i in range(3):
-        assert abs(cube_payload["pivot"][i]) < 1e-9
+    # 世界 (0,8,0) → 轴映射 [-x,z,y] → [0, 0, 8]
+    assert abs(cube_payload["pivot"][0]) < 1e-9
+    assert abs(cube_payload["pivot"][1]) < 1e-9
+    assert abs(cube_payload["pivot"][2] - 8.0) < 1e-9
 
 
-def test_empty_blockblend_id_falls_back_to_pointer():
-    """blockblend_id 为空串（未设置）时回退 as_pointer()，而不是用空串当 id。"""
+def test_empty_blockblend_id_auto_generates_and_persists():
+    """blockblend_id 为空串时自动生成 uuid 并写回（无需人工干预），不是回退指针。"""
     cube = FakeObj("Cube", "", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
     payload = serialize_scene({"objects": [cube], "name": "x"}, scale=1.0)
-    assert payload["cubes"][0]["id"] == "p42"
+    cid = payload["cubes"][0]["id"]
+    assert len(cid) == 16  # uuid4().hex[:16]
+    assert cube.blockblend_id == cid  # 已写回持久化
+    # 幂等：再次序列化 id 不变
+    payload2 = serialize_scene({"objects": [cube], "name": "x"}, scale=1.0)
+    assert payload2["cubes"][0]["id"] == cid
 
 
-def test_child_pivot_stable_under_parent_rotation():
+def test_child_pivot_follows_parent_rotation():
     """父 Empty 绕 Blender Z（上方）转 45°，子 cube 相对父局部位置 (1, 0, 0)。
 
-    旧实现用 (matrix_world @ ancestor.inverted()).to_translation() 取位置，
-    该值会被父旋转的逆错误地卷进子的世界旋转，导致 pivot 随父旋转漂移
-    （用户报告「pivot point 跟着动」）。正确：局部位置 = R_parent⁻¹·(t_child−t_parent)，
-    父转 45°、子局部 (1,0,0) 不变 → pivot 经轴映射 [-x,z,y] 恒为 [-1, 0, 0]。
+    BB/Bedrock 语义：pivot 绝对（世界）——父旋转带动子，子世界位置 =
+    R_parent·(1,0,0) = (cos45, sin45, 0)，payload pivot 应反映世界位置。
+    这是「pivot 绝对」与旧「局部 pivot」假设（父旋转时 pivot 不变）的本质区别。
 
-    子世界位置 = 父旋转作用于 (1,0,0) = (cos45, sin45, 0)；
-    子世界旋转 = 45°（继承父）。
+    子世界位置 = (cos45, sin45, 0) → 轴映射 [-x,z,y] → [-cos45, 0, sin45]。
     """
     pa = math.radians(45.0)
     parent = FakeObj("Body", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0), eul_xyz=(0.0, 0.0, pa)))
@@ -399,10 +405,10 @@ def test_child_pivot_stable_under_parent_rotation():
     payload = serialize_scene({"objects": [parent, cube], "name": "x"}, scale=1.0)
 
     cp = payload["cubes"][0]
-    # 局部 (1,0,0) → 轴映射 [-x,z,y] → [-1, 0, 0]，与父是否旋转无关
-    assert abs(cp["pivot"][0] - (-1.0)) < 1e-6, f"pivot[0] 应 -1，实际 {cp['pivot'][0]}"
+    assert abs(cp["pivot"][0] - math.cos(pa)) < 1e-6, \
+        f"pivot[0] 应 {math.cos(pa)}，实际 {cp['pivot'][0]}"
     assert abs(cp["pivot"][1]) < 1e-6
-    assert abs(cp["pivot"][2]) < 1e-6
+    assert abs(cp["pivot"][2] - math.sin(pa)) < 1e-6
 
 
 def _fcurve(data_path, kfs, axis=0):
@@ -462,8 +468,8 @@ def test_position_animation_delta_and_axis_mapping():
     assert len(ch) == 2
     # time 相对播放范围起点(默认 frame_start=1):帧 10 → (10−1)/24
     assert abs(ch[1]["time"] - 9.0 / 24.0) < 1e-3
-    # 帧 10 位置 (2,0,0) → [-x, z, y] → [-2, 0, 0];rest 为 0
-    assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
+    # 帧 10 位置 (2,0,0) → [x, z, y] → [2, 0, 0];rest 为 0（mcblend swap 不翻号）
+    assert abs(ch[1]["value"][0] - 2.0) < 1e-6
     assert abs(ch[1]["value"][1]) < 1e-6
     assert abs(ch[1]["value"][2]) < 1e-6
     # 帧 1(keyframe 帧)也输出,值为 rest delta = 0
@@ -488,8 +494,8 @@ def test_rotation_animation_bezier_maps_to_catmullrom():
     assert len(ch) == 2
     assert ch[0]["interpolation"] == "catmullrom"
     assert ch[1]["interpolation"] == "catmullrom"
-    # 帧 20 旋转 90°(绕 Blender Z)→ BB [-0, +90, 0](Z→Y 映射,翻 X 无影响)
-    assert abs(ch[1]["value"][1] - 90.0) < 1e-6
+    # 帧 20 旋转 90°(绕 Blender Z)→ BB [0, -90, 0](Z→Y 映射取负)
+    assert abs(ch[1]["value"][1] - (-90.0)) < 1e-6
 
 
 def test_constant_interpolation_maps_to_step():
@@ -599,9 +605,9 @@ def test_nonzero_rest_position_delta():
     scene = FakeScene([e])
     payload = serialize_scene(scene, scale=1.0)
     ch = payload["animations"][0]["bones"]["uE"]["position"]
-    # 采样帧 = {1, 10};rest=帧 0(值为 3);帧 10 的 delta = 5−3 = 2 → 轴映射 [-2, 0, 0]
+    # 采样帧 = {1, 10};rest=帧 0(值为 3);帧 10 的 delta = 5−3 = 2 → 轴映射 [2, 0, 0]
     assert len(ch) == 2
-    assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
+    assert abs(ch[1]["value"][0] - 2.0) < 1e-6
     assert abs(ch[1]["value"][1]) < 1e-6
     assert abs(ch[1]["value"][2]) < 1e-6
 
@@ -622,7 +628,7 @@ def test_nonzero_rest_rotation_delta():
     ch = payload["animations"][0]["bones"]["uE"]["rotation"]
     assert len(ch) == 2
     # 帧 20:100°−30°=70°,绕 Blender Z → BB Y 轴 +70°
-    assert abs(ch[1]["value"][1] - 70.0) < 1e-6
+    assert abs(ch[1]["value"][1] - (-70.0)) < 1e-6
 
 
 def test_scale_animation_delta():
@@ -721,7 +727,7 @@ def test_rest_frame_before_first_keyframe():
     # rest=帧 4(值 5)→ 帧 5 delta 0,帧 30 delta = 7−5 = 2 → [-2,0,0]
     assert len(ch) == 2
     assert abs(ch[0]["value"][0]) < 1e-9
-    assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
+    assert abs(ch[1]["value"][0] - 2.0) < 1e-6
 
 
 def test_animation_cache_hit_avoids_resampling():
@@ -770,7 +776,7 @@ def test_animation_cache_invalidated_on_keyframe_change():
     p2 = serialize_scene(scene, scale=1.0)
     anim2 = p2["animations"][0]["bones"]["uE"]["position"]
     assert anim2 != anim1, "keyframe 变更应重新采样"
-    assert abs(anim2[1]["value"][0] - (-3.0)) < 1e-6, "新采样值应为 -3(翻 X)"
+    assert abs(anim2[1]["value"][0] - 3.0) < 1e-6, "新采样值应为 3（mcblend swap 不翻号）"
 
 
 def test_animation_cache_invalidated_on_frame_range_change():

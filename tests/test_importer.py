@@ -1,0 +1,836 @@
+"""importer（反向同步）离线测试：fake bpy.data/scene/objects，无需真实 Blender。
+
+沿用 tests/test_serializer.py 的 fake 对象模式：importer 顶层不 import bpy，
+通过 apply_snapshot(scene, payload, scale, data=fake_data) 注入。
+"""
+import math
+from blender_addon.importer import apply_snapshot, _topo_order
+
+
+class FakeFCurves:
+    """模拟 4.3 风格 action.fcurves 容器（含 remove）。"""
+    def __init__(self):
+        self.items = []
+    def __iter__(self):
+        return iter(self.items)
+    def __len__(self):
+        return len(self.items)
+    def append(self, fc):
+        self.items.append(fc)
+    def remove(self, fc):
+        self.items.remove(fc)
+
+
+class FakeKeyframePoint:
+    def __init__(self, frame, value, interpolation='BEZIER'):
+        self.co = (frame, value)
+        self.interpolation = interpolation
+
+
+class FakeFCurve:
+    def __init__(self, data_path, array_index=0):
+        self.data_path = data_path
+        self.array_index = array_index
+        self.keyframe_points = []
+
+
+class FakeAction:
+    def __init__(self, name, blockblend_id=None):
+        self.name = name
+        self.blockblend_id = blockblend_id
+        self.fcurves = FakeFCurves()
+        self.use_cyclic = False
+
+
+class FakeAnimationData:
+    def __init__(self):
+        self.action = None
+        self.action_slot = None
+
+
+class FakeMatrix:
+    """极简 4x4 矩阵：仅平移（keep-transform 测试用 inverted/to_translation）。"""
+    def __init__(self, translation=(0.0, 0.0, 0.0)):
+        self._t = tuple(float(x) for x in translation)
+
+    def inverted(self):
+        return FakeMatrix((-self._t[0], -self._t[1], -self._t[2]))
+
+    def to_translation(self):
+        return self._t
+
+
+class FakeObj:
+    def __init__(self, name, otype='EMPTY', blockblend_id='', mesh=None):
+        self.name = name
+        self.type = otype
+        self.blockblend_id = blockblend_id
+        self.parent = None
+        self.location = (0.0, 0.0, 0.0)
+        self.rotation_mode = 'XYZ'
+        self.rotation_euler = (0.0, 0.0, 0.0)
+        self.scale = (1.0, 1.0, 1.0)
+        self.empty_display_type = 'ARROWS'
+        self.empty_display_size = 1.0
+        self.animation_data = None
+        self.data = mesh
+        self.matrix_parent_inverse = FakeMatrix()
+
+    @property
+    def matrix_world(self):
+        """世界位置：Blender 公式 parent.matrix_world @ parent_inverse @ local
+        （简化：仅平移部分，keep-transform 下 = 绝对 pivot）。"""
+        if self.parent is None:
+            return FakeMatrix(self.location)
+        p = self.parent.matrix_world.to_translation()
+        pi = self.matrix_parent_inverse.to_translation()
+        loc = self.location
+        return FakeMatrix((p[0] + pi[0] + loc[0],
+                           p[1] + pi[1] + loc[1],
+                           p[2] + pi[2] + loc[2]))
+
+    def animation_data_create(self):
+        if self.animation_data is None:
+            self.animation_data = FakeAnimationData()
+        return self.animation_data
+
+    def _component(self, data_path, idx):
+        if data_path == 'location':
+            return self.location[idx]
+        if data_path == 'rotation_euler':
+            return self.rotation_euler[idx]
+        if data_path == 'scale':
+            return self.scale[idx]
+        return 0.0
+
+    def keyframe_insert(self, data_path, frame=1.0):
+        ad = self.animation_data_create()
+        if ad.action is None:
+            ad.action = FakeAction("ObjectAction")
+        fcs = ad.action.fcurves
+        for idx in range(3):
+            fc = next((f for f in fcs
+                       if f.data_path == data_path and f.array_index == idx), None)
+            if fc is None:
+                fc = FakeFCurve(data_path, idx)
+                fcs.append(fc)
+            fc.keyframe_points.append(
+                FakeKeyframePoint(frame, self._component(data_path, idx)))
+
+
+class FakeUVCell:
+    def __init__(self):
+        self.uv = (0.0, 0.0)
+
+
+class FakeUVLayer:
+    def __init__(self):
+        self.data = []
+
+
+class FakeUVLayers:
+    def __init__(self, mesh=None):
+        self.active = None
+        self._items = []
+        self._mesh = mesh
+
+    def new(self):
+        layer = FakeUVLayer()
+        # 模拟真实 Blender：新建 UV 层时 data 同步到当前 loops 数
+        n = 4 * len(self._mesh.faces) if self._mesh is not None else 0
+        while len(layer.data) < n:
+            layer.data.append(FakeUVCell())
+        self._items.append(layer)
+        self.active = layer
+        return layer
+
+    def remove(self, layer):
+        if layer in self._items:
+            self._items.remove(layer)
+        if self.active is layer:
+            self.active = None
+
+
+class FakeMesh:
+    def __init__(self, name):
+        self.name = name
+        self.users = 1
+        self.vertices = []
+        self.faces = []
+        self.uv_layers = FakeUVLayers(mesh=self)
+        self.materials = []
+
+    def clear_geometry(self):
+        self.vertices = []
+        self.faces = []
+
+    def from_pydata(self, verts, edges, faces):
+        self.vertices = [tuple(v) for v in verts]
+        self.faces = [tuple(f) for f in faces]
+        # 模拟真实 Blender：几何重建后 UV 层数据同步到 loops 数
+        n = 4 * len(self.faces)
+        for layer in self.uv_layers._items:
+            while len(layer.data) < n:
+                layer.data.append(FakeUVCell())
+            while len(layer.data) > n:
+                layer.data.pop()
+
+
+class FakeMaterial:
+    def __init__(self, name):
+        self.name = name
+
+
+class FakeObjects:
+    def __init__(self):
+        self.items = []
+        self.removed = []  # 记录删除顺序，验证「子先于父」
+
+    def new(self, name, object_data=None):
+        otype = 'EMPTY' if object_data is None else 'MESH'
+        obj = FakeObj(name, otype, mesh=object_data)
+        self.items.append(obj)
+        return obj
+
+    def remove(self, obj, do_unlink=True):
+        if obj in self.items:
+            self.items.remove(obj)
+        self.removed.append(obj)
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __len__(self):
+        return len(self.items)
+
+
+class FakeData:
+    """模拟 bpy.data：objects / meshes / actions / materials。"""
+    def __init__(self):
+        self.objects = FakeObjects()
+        self.meshes = self._NamedCollection(lambda n: FakeMesh(n))
+        self.actions = self._NamedCollection(lambda n: FakeAction(n))
+        self.materials = self._NamedCollection(lambda n: FakeMaterial(n))
+
+    class _NamedCollection:
+        def __init__(self, factory):
+            self._factory = factory
+            self._holder = []
+        def new(self, name):
+            item = self._factory(name)
+            self._holder.append(item)
+            return item
+        def get(self, name):
+            return next((i for i in self._holder
+                         if getattr(i, "name", None) == name), None)
+        def remove(self, item):
+            if item in self._holder:
+                self._holder.remove(item)
+        def __iter__(self):
+            return iter(self._holder)
+        def __len__(self):
+            return len(self._holder)
+        def __eq__(self, other):
+            if isinstance(other, list):
+                return self._holder == other
+            return NotImplemented
+
+
+class FakeScene:
+    def __init__(self, objects=None, name='x', fps=24, frame_start=1,
+                 frame_end=250):
+        self.objects = objects if objects is not None else []
+        self.name = name
+        self.render = type('R', (), {'fps': fps})()
+        self.frame_start = frame_start
+        self.frame_end = frame_end
+        self.blockblend_time_mode = 'frame'
+
+
+def _payload(bones=None, cubes=None, animations=None):
+    return {
+        "protocol": "blockblend", "version": 2, "source": "blockbench",
+        "scene_id": "model", "scale": 1.0,
+        "bones": bones if bones is not None else [
+            {"id": "bb_root", "name": "bb_root", "parent": None,
+             "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0]}],
+        "cubes": cubes if cubes is not None else [],
+        "animations": animations if animations is not None else [],
+    }
+
+
+def _bone(bid, name=None, parent='bb_root', pivot=(0.0, 0.0, 0.0),
+          rotation=(0.0, 0.0, 0.0)):
+    return {"id": bid, "name": name or bid, "parent": parent,
+            "pivot": list(pivot), "rotation": list(rotation)}
+
+
+def _cube(cid, name=None, bone='bb_root', origin=(0.0, 0.0, 0.0),
+          size=(16.0, 16.0, 16.0), pivot=(8.0, 8.0, 8.0),
+          rotation=(0.0, 0.0, 0.0)):
+    return {"id": cid, "name": name or cid, "bone": bone,
+            "origin": list(origin), "size": list(size), "pivot": list(pivot),
+            "rotation": list(rotation), "inflate": 0.0}
+
+
+def _animation(aid, name=None, bones=None, loop="once"):
+    return {"id": aid, "name": name or aid, "length": 2.0, "loop": loop,
+            "fps": 24, "bones": bones if bones is not None else {}}
+
+
+# ── bones → Empty ────────────────────────────────────────────────
+
+
+def test_empty_payload_creates_nothing():
+    scene = FakeScene()
+    data = FakeData()
+    stats, warnings = apply_snapshot(scene, _payload(), 16.0, data=data)
+    assert len(scene.objects) == 0
+    assert stats == {"bones": 0, "cubes": 0, "animations": 0, "deleted": 0}
+    assert warnings == []
+
+
+def test_bb_root_never_creates_object():
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(bones=[_bone("bb_root", pivot=(0.0, 0.0, 0.0))])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    assert len(scene.objects) == 0
+
+
+def test_bone_creates_empty_with_mapped_transform():
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(bones=[
+        _bone("bb_root"),
+        _bone("b1", pivot=(0.0, 16.0, 0.0), rotation=(0.0, 0.0, 90.0)),
+    ])
+    stats, _ = apply_snapshot(scene, payload, 16.0, data=data)
+    assert stats["bones"] == 1
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    empty = by_id["b1"]
+    assert empty.type == 'EMPTY'
+    assert empty.blockblend_id == "b1"
+    assert empty.name == "b1"
+    # pivot [0,16,0] → [-0, 0, 1] 米；rotation BB rz=90 → Blender Y = +90°
+    assert [abs(empty.location[i] - e) < 1e-9
+            for i, e in enumerate((0.0, 0.0, 1.0))] == [True] * 3
+    assert empty.rotation_mode == 'XZY'
+    assert abs(empty.rotation_euler[1] - math.radians(90)) < 1e-9
+    assert empty.empty_display_type == 'SPHERE', "mcblend 风格 bone 显示"
+    assert abs(empty.empty_display_size - 0.2) < 1e-9
+    assert empty.parent is None, "顶层 bone 不挂任何对象（bb_root 不建对象）"
+
+
+def test_bone_parenting_topological_even_if_child_first():
+    scene = FakeScene()
+    data = FakeData()
+    # 子在前、父在后：拓扑序保证父先创建
+    payload = _payload(bones=[
+        _bone("bb_root"),
+        _bone("child", parent="parent"),
+        _bone("parent"),
+    ])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    assert by_id["child"].parent is by_id["parent"]
+    assert by_id["parent"].parent is None
+
+
+def test_bone_update_reuses_existing_object():
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(bones=[_bone("bb_root"), _bone("b1", pivot=(0.0, 16.0, 0.0))])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    first = next(o for o in scene.objects if o.blockblend_id == "b1")
+    payload2 = _payload(bones=[_bone("bb_root"), _bone("b1", pivot=(0.0, 32.0, 0.0))])
+    stats, _ = apply_snapshot(scene, payload2, 16.0, data=data)
+    assert len(scene.objects) == 1
+    assert next(o for o in scene.objects if o.blockblend_id == "b1") is first
+    assert abs(first.location[2] - 2.0) < 1e-9  # [0,32,0] → [0,0,2]
+
+
+# ── cubes → Mesh ─────────────────────────────────────────────────
+
+
+def test_cube_creates_mesh_with_mapped_vertices():
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(cubes=[_cube("c1")])
+    stats, _ = apply_snapshot(scene, payload, 16.0, data=data)
+    assert stats["cubes"] == 1
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    obj = by_id["c1"]
+    assert obj.type == 'MESH'
+    assert obj.blockblend_id == "c1"
+    # pivot [8,8,8] → 对象原点 [0.5, 0.5, 0.5]（mcblend swap [x,z,y]/16）
+    assert [abs(obj.location[i] - e) < 1e-9
+            for i, e in enumerate((0.5, 0.5, 0.5))] == [True] * 3
+    mesh = obj.data
+    assert len(mesh.vertices) == 8
+    assert len(mesh.faces) == 6
+    # 角点 (0,0,0) 的顶点 = (-8,-8,-8) 映射 = [-0.5, -0.5, -0.5]（swap）
+    assert [abs(mesh.vertices[0][i] - e) < 1e-9
+            for i, e in enumerate((-0.5, -0.5, -0.5))] == [True] * 3
+
+
+def test_cube_world_corners_match_bb_corners():
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(cubes=[_cube("c1", size=(8.0, 16.0, 32.0))])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    obj = by_id["c1"]
+    origin, size, pivot = (0.0, 0.0, 0.0), (8.0, 16.0, 32.0), (8.0, 8.0, 8.0)
+    for i in range(8):
+        corner = [origin[j] + (size[j] if i & (1 << j) else 0.0) for j in range(3)]
+        expected = [corner[0] / 16.0, corner[2] / 16.0, corner[1] / 16.0]
+        world = [obj.location[k] + obj.data.vertices[i][k] for k in range(3)]
+        assert all(abs(world[k] - expected[k]) < 1e-9 for k in range(3)), i
+
+
+def test_cube_parented_to_bone_empty():
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(
+        bones=[_bone("bb_root"), _bone("b1", pivot=(0.0, 8.0, 0.0))],
+        cubes=[_cube("c1", bone="b1")])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    assert by_id["c1"].parent is by_id["b1"]
+
+
+def test_cube_bb_root_parent_means_no_parent():
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(cubes=[_cube("c1", bone="bb_root")])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    assert by_id["c1"].parent is None
+
+
+def test_cube_update_rebuilds_mesh():
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(cubes=[_cube("c1", size=(16.0, 16.0, 16.0))])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    obj = by_id["c1"]
+    mesh = obj.data
+    payload2 = _payload(cubes=[_cube("c1", size=(32.0, 16.0, 16.0))])
+    apply_snapshot(scene, payload2, 16.0, data=data)
+    assert len(scene.objects) == 1
+    assert next(o for o in scene.objects if o.blockblend_id == "c1") is obj
+    assert obj.data is mesh  # 复用同一 mesh，原地重建
+    assert len(mesh.vertices) == 8
+    # 角点 (32,0,0)：d=(24,-8,-8) → swap → [1.5, -0.5, -0.5]
+    assert [abs(mesh.vertices[1][i] - e) < 1e-9
+            for i, e in enumerate((1.5, -0.5, -0.5))] == [True] * 3
+
+
+def _uv_cube(cid, **kw):
+    """带纹理/六面 UV 的 cube payload。"""
+    base = _cube(cid)
+    base.update({
+        "uv": {
+            "north": {"uv": [0, 0, 8, 8], "rotation": 0},
+            "south": {"uv": [8, 0, 16, 8], "rotation": 0},
+            "east": {"uv": [16, 0, 24, 8], "rotation": 0},
+            "west": {"uv": [24, 0, 32, 8], "rotation": 0},
+            "up": {"uv": [32, 0, 40, 8], "rotation": 0},
+            "down": {"uv": [40, 0, 48, 8], "rotation": 0},
+        },
+        "texture": "skin",
+        "texture_size": [64, 32],
+    })
+    base.update(kw)
+    return base
+
+
+def _uvs(mesh):
+    return [c.uv for c in mesh.uv_layers.active.data]
+
+
+def test_cube_with_texture_writes_uv_layer_and_material():
+    scene = FakeScene()
+    data = FakeData()
+    apply_snapshot(scene, _payload(cubes=[_uv_cube("c1")]), 16.0, data=data)
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    mesh = by_id["c1"].data
+    assert mesh.uv_layers.active is not None
+    uv = _uvs(mesh)
+    assert len(uv) == 24  # 6 面 × 4 loop
+    # north 面 (0,1,3,2)、矩形 [0,0,8,8]/[64,32]：
+    # loop0(v0) → 角(1,1) = (u1,v1) = (8,8) → (0.125, 0.75)
+    # loop3(v2) → 角(1,0) = (u1,v0) = (8,0) → (0.125, 1.0)
+    assert uv[0] == (8 / 64, 1 - 8 / 32)
+    assert uv[3] == (8 / 64, 1 - 0 / 32)
+    # 材质：名保留，可重复获取
+    assert [m.name for m in mesh.materials] == ['skin']
+    assert data.materials.get('skin') is mesh.materials[0]
+
+
+def test_uv_skips_disabled_faces():
+    scene = FakeScene()
+    data = FakeData()
+    cube = _uv_cube("c1")
+    del cube["uv"]["north"]  # BB 端只发 enabled 面
+    apply_snapshot(scene, _payload(cubes=[cube]), 16.0, data=data)
+    mesh = next(o for o in scene.objects if o.blockblend_id == "c1").data
+    assert len(mesh.faces) == 5
+    assert len(_uvs(mesh)) == 20
+
+
+def test_uv_face_rotation_swaps_corners():
+    scene = FakeScene()
+    data = FakeData()
+    cube = _uv_cube("c1")
+    cube["uv"]["north"] = {"uv": [0, 0, 8, 8], "rotation": 90}
+    apply_snapshot(scene, _payload(cubes=[cube]), 16.0, data=data)
+    uv = _uvs(next(o for o in scene.objects if o.blockblend_id == "c1").data)
+    # rotation=90：角 (a,b) → (1−b, a)；north 原 (1,1),(0,1),(0,0),(1,0)
+    # loop0 → (0,1) = (u0,v1) = (0,8) → (0.0, 0.75)
+    assert uv[0] == (0.0, 1 - 8 / 32)
+
+
+def test_cube_without_texture_has_no_uv_layer_or_material():
+    scene = FakeScene()
+    data = FakeData()
+    apply_snapshot(scene, _payload(cubes=[_cube("c1")]), 16.0, data=data)
+    mesh = next(o for o in scene.objects if o.blockblend_id == "c1").data
+    assert mesh.uv_layers.active is None
+    assert mesh.materials == []
+
+
+# ── 嵌套层级：mcblend keep-transform（location 存绝对 pivot，父变换抵消）────
+
+
+def test_nested_bones_absolute_pivot_and_keep_transform():
+    """多层 Empty 嵌套：location = 绝对 pivot（mcblend 语义），
+    matrix_parent_inverse 抵消父变换 → 世界位置 = 绝对 pivot。"""
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(bones=[
+        _bone("bb_root"),
+        _bone("b1", pivot=(0.0, 16.0, 0.0)),
+        _bone("b2", parent="b1", pivot=(0.0, 32.0, 0.0)),
+        _bone("b3", parent="b2", pivot=(0.0, 48.0, 0.0)),
+    ], cubes=[_cube("c1", bone="b3", pivot=(0.0, 56.0, 0.0),
+                    origin=(0.0, 48.0, 0.0))])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    # location 存绝对 pivot（swap [x,z,y]/16）
+    assert abs(by_id["b1"].location[2] - 1.0) < 1e-9
+    assert abs(by_id["b2"].location[2] - 2.0) < 1e-9
+    assert abs(by_id["b3"].location[2] - 3.0) < 1e-9
+    assert abs(by_id["c1"].location[2] - 3.5) < 1e-9
+    # keep-transform：世界位置 = 绝对 pivot（父链 + parent_inverse 抵消）
+    for bid in ("b1", "b2", "b3", "c1"):
+        t = by_id[bid].matrix_world.to_translation()
+        assert abs(t[2] - by_id[bid].location[2]) < 1e-9, bid
+    assert abs(by_id["c1"].matrix_world.to_translation()[2] - 3.5) < 1e-9
+
+
+def test_nested_bone_under_rotated_parent_keep_transform():
+    """父 bone 有旋转：keep-transform 下子 location 仍是绝对 pivot（mcblend 语义），
+    parent_inverse 抵消父初始变换，世界位置还原。"""
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(bones=[
+        _bone("bb_root"),
+        _bone("b1", pivot=(0.0, 16.0, 0.0), rotation=(0.0, 0.0, 90.0)),
+        _bone("b2", parent="b1", pivot=(16.0, 16.0, 0.0)),
+    ])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    b1, b2 = by_id["b1"], by_id["b2"]
+    # BB rz=90 → Blender Y = +90°（mcblend 映射：rad(rx), rad(rz), -rad(ry)）
+    assert abs(b1.rotation_euler[1] - math.pi / 2) < 1e-9
+    # location = 绝对 pivot（不随父旋转逆映射）
+    assert [abs(b2.location[i] - e) < 1e-9
+            for i, e in enumerate((1.0, 0.0, 1.0))] == [True] * 3, str(b2.location)
+    # 世界位置 = 绝对 pivot（parent_inverse 抵消父初始变换）
+    t = b2.matrix_world.to_translation()
+    assert [abs(t[i] - e) < 1e-9 for i, e in enumerate((1.0, 0.0, 1.0))] == [True] * 3, str(t)
+
+
+def test_negative_size_flips_faces():
+    scene = FakeScene()
+    data = FakeData()
+    apply_snapshot(scene, _payload(cubes=[_cube("c1", size=(-8.0, 16.0, 16.0))]),
+                   16.0, data=data)
+    mesh = next(o for o in scene.objects if o.blockblend_id == "c1").data
+    assert len(mesh.faces) == 6
+    # 面翻转：north (0,1,3,2) → (0,2,3,1)（法线反向）
+    assert mesh.faces[0] == (0, 2, 3, 1)
+
+
+def test_uv_idempotent_replay_single_layer():
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(cubes=[_uv_cube("c1")])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    mesh = next(o for o in scene.objects if o.blockblend_id == "c1").data
+    assert len(mesh.uv_layers._items) == 1
+    apply_snapshot(scene, payload, 16.0, data=data)
+    assert len(mesh.uv_layers._items) == 1, "重放不重复建 UV 层"
+    assert len(_uvs(mesh)) == 24
+
+
+def test_type_mismatch_deletes_and_rebuilds():
+    scene = FakeScene()
+    data = FakeData()
+    old = FakeObj("old", otype='MESH', blockblend_id="b1", mesh=FakeMesh("m"))
+    scene.objects.append(old)
+    payload = _payload(bones=[_bone("bb_root"), _bone("b1")])
+    stats, _ = apply_snapshot(scene, payload, 16.0, data=data)
+    assert len(scene.objects) == 1
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    obj = by_id["b1"]
+    assert obj is not old
+    assert obj.type == 'EMPTY'
+    assert obj.blockblend_id == "b1"
+    assert old in data.objects.removed
+
+
+# ── 删除 ─────────────────────────────────────────────────────────
+
+
+def test_stale_objects_deleted_child_first():
+    scene = FakeScene()
+    data = FakeData()
+    parent = FakeObj("p", otype='EMPTY', blockblend_id="x1")
+    child = FakeObj("c", otype='EMPTY', blockblend_id="x2")
+    child.parent = parent
+    user = FakeObj("user", otype='EMPTY', blockblend_id="")  # 无 id 不动
+    scene.objects += [parent, child, user]
+    stats, _ = apply_snapshot(scene, _payload(), 16.0, data=data)
+    assert stats["deleted"] == 2
+    assert scene.objects == [user]
+    assert data.objects.removed == [child, parent], "必须子先于父删除"
+
+
+def test_objects_without_blockblend_id_untouched():
+    scene = FakeScene()
+    data = FakeData()
+    user = FakeObj("user", otype='MESH', blockblend_id="", mesh=FakeMesh("m"))
+    scene.objects.append(user)
+    stats, _ = apply_snapshot(scene, _payload(), 16.0, data=data)
+    assert stats["deleted"] == 0
+    assert scene.objects == [user]
+
+
+def test_stale_parent_unparents_new_children_before_removal():
+    scene = FakeScene()
+    data = FakeData()
+    stale = FakeObj("s", otype='EMPTY', blockblend_id="x1")
+    fresh = FakeObj("n", otype='EMPTY', blockblend_id="b1")
+    fresh.parent = stale
+    scene.objects += [stale, fresh]
+    payload = _payload(bones=[_bone("bb_root"), _bone("b1")])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    assert "x1" not in by_id
+    assert by_id["b1"].parent is None  # 顶层挂 bb_root（不建对象），未被级联删除
+
+
+# ── animations → actions ─────────────────────────────────────────
+
+
+def _anim_payload():
+    return _payload(
+        bones=[_bone("bb_root"), _bone("b1")],
+        animations=[_animation("A1", bones={
+            "b1": {
+                "rotation": [{"time": 0.0, "value": [90.0, 0.0, 0.0],
+                              "interpolation": "linear"}],
+                "position": [{"time": 1.0, "value": [16.0, 0.0, 0.0],
+                              "interpolation": "step"}],
+                "scale": [{"time": 0.5, "value": [2.0, 1.0, 1.0],
+                           "interpolation": "catmullrom"}],
+            },
+        })])
+
+
+def _fcurve(action, data_path, idx):
+    return next((fc for fc in action.fcurves
+                 if fc.data_path == data_path and fc.array_index == idx), None)
+
+
+def test_animation_creates_action_with_mapped_keyframes():
+    scene = FakeScene(fps=24, frame_start=1)
+    data = FakeData()
+    stats, warnings = apply_snapshot(scene, _anim_payload(), 16.0, data=data)
+    assert stats["animations"] == 1
+    assert warnings == []
+    (action,) = data.actions
+    assert action.blockblend_id == "A1"
+    assert action.name == "A1"
+    assert action.use_cyclic is False
+    empty = next(o for o in scene.objects if o.blockblend_id == "b1")
+    assert empty.animation_data.action is action
+    # rotation: frame 1+0*24=1，值 = rest(0) + (rad(90), 0, 0)（mcblend 映射）
+    rot = _fcurve(action, "rotation_euler", 0)
+    assert rot.keyframe_points[0].co == (1.0, math.pi / 2)
+    assert rot.keyframe_points[0].interpolation == "LINEAR"
+    # position: frame 1+24=25，值 = rest(0) + to_bl_vec([16,0,0],16) = (1,0,0)
+    loc = _fcurve(action, "location", 0)
+    assert loc.keyframe_points[0].co == (25.0, 1.0)
+    assert loc.keyframe_points[0].interpolation == "CONSTANT"
+    # scale: frame 1+12=13，值 = rest(1,1,1)×(2,1,1)
+    scl = _fcurve(action, "scale", 0)
+    assert scl.keyframe_points[0].co == (13.0, 2.0)
+    assert scl.keyframe_points[0].interpolation == "BEZIER"
+
+
+def test_animation_position_offsets_from_bone_rest():
+    scene = FakeScene(fps=24, frame_start=1)
+    data = FakeData()
+    payload = _payload(
+        bones=[_bone("bb_root"), _bone("b1", pivot=(0.0, 16.0, 0.0))],
+        animations=[_animation("A1", bones={
+            "b1": {"position": [{"time": 0.0, "value": [16.0, 0.0, 0.0],
+                                 "interpolation": "linear"}],
+                   "rotation": [], "scale": []}})])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    empty = next(o for o in scene.objects if o.blockblend_id == "b1")
+    action = empty.animation_data.action
+    # rest loc = [0,0,1]；delta = [1,0,0]（swap 不翻号）→ 值 (1, 0, 1)，按轴分 fcurve
+    for idx, expected in enumerate((1.0, 0.0, 1.0)):
+        loc = _fcurve(action, "location", idx)
+        assert loc.keyframe_points[0].co == (1.0, expected)
+
+
+def test_animation_loop_sets_use_cyclic():
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(
+        bones=[_bone("bb_root"), _bone("b1")],
+        animations=[_animation("A1", loop="loop", bones={
+            "b1": {"rotation": [{"time": 0.0, "value": [0.0, 0.0, 0.0],
+                                 "interpolation": "linear"}],
+                   "position": [], "scale": []}})])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    (action,) = data.actions
+    assert action.use_cyclic is True
+
+
+def test_normalized_time_mode_frames():
+    scene = FakeScene(fps=24, frame_start=1)
+    scene.blockblend_time_mode = 'normalized'
+    data = FakeData()
+    payload = _payload(
+        bones=[_bone("bb_root"), _bone("b1")],
+        animations=[_animation("A1", bones={
+            "b1": {"position": [{"time": 1.0, "value": [16.0, 0.0, 0.0],
+                                 "interpolation": "linear"}],
+                   "rotation": [], "scale": []}})])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    empty = next(o for o in scene.objects if o.blockblend_id == "b1")
+    action = empty.animation_data.action
+    loc = _fcurve(action, "location", 0)
+    assert loc.keyframe_points[0].co[0] == 24.0  # time*fps，无 frame_start 偏移
+
+
+def test_stale_action_removed():
+    scene = FakeScene()
+    data = FakeData()
+    apply_snapshot(scene, _anim_payload(), 16.0, data=data)
+    assert [a.blockblend_id for a in data.actions] == ["A1"]
+    payload2 = _payload(
+        bones=[_bone("bb_root"), _bone("b1")],
+        animations=[_animation("A2", bones={
+            "b1": {"rotation": [], "position": [], "scale": []}})])
+    apply_snapshot(scene, payload2, 16.0, data=data)
+    assert [a.blockblend_id for a in data.actions] == ["A2"]
+    empty = next(o for o in scene.objects if o.blockblend_id == "b1")
+    assert empty.animation_data.action.blockblend_id == "A2"
+
+
+def test_animation_missing_bone_warns_and_skips():
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(
+        bones=[_bone("bb_root"), _bone("b1")],
+        animations=[_animation("A1", bones={
+            "ghost": {"rotation": [], "position": [], "scale": []}})])
+    stats, warnings = apply_snapshot(scene, payload, 16.0, data=data)
+    assert stats["animations"] == 0
+    assert data.actions == []
+    assert any("ghost" in w for w in warnings)
+
+
+def test_action_assignment_conflict_warns_and_skips():
+    scene = FakeScene()
+    data = FakeData()
+    empty = FakeObj("b1", otype='EMPTY', blockblend_id="b1")
+    user_action = FakeAction("UserAction", blockblend_id=None)
+    empty.animation_data_create().action = user_action
+    scene.objects.append(empty)
+    payload = _anim_payload()
+    stats, warnings = apply_snapshot(scene, payload, 16.0, data=data)
+    assert stats["animations"] == 0
+    assert data.actions == []  # 冲突 → 不创建孤儿 action
+    assert empty.animation_data.action is user_action
+    assert any("已有用户 action" in w for w in warnings)
+
+
+def test_stats_counts_full_payload():
+    scene = FakeScene()
+    data = FakeData()
+    stale = FakeObj("s", otype='EMPTY', blockblend_id="x1")
+    scene.objects.append(stale)
+    payload = _payload(
+        bones=[_bone("bb_root"), _bone("b1"), _bone("b2", parent="b1")],
+        cubes=[_cube("c1", bone="b1")],
+        animations=[_animation("A1", bones={
+            "b1": {"rotation": [], "position": [], "scale": []}})])
+    stats, warnings = apply_snapshot(scene, payload, 16.0, data=data)
+    assert stats == {"bones": 2, "cubes": 1, "animations": 1, "deleted": 1}
+    assert warnings == []
+
+
+# ── 拓扑排序纯函数 ───────────────────────────────────────────────
+
+
+def test_topo_order_parents_before_children():
+    bones = [_bone("bb_root"),
+             _bone("c", parent="a"),
+             _bone("a"),
+             _bone("d", parent="c")]
+    order = [b["id"] for b in _topo_order(bones)]
+    assert order.index("a") < order.index("c") < order.index("d")
+
+
+def test_topo_order_cycle_falls_back_without_crashing():
+    bones = [_bone("bb_root"), _bone("a", parent="b"), _bone("b", parent="a")]
+    order = [b["id"] for b in _topo_order(bones)]
+    assert set(order) == {"a", "b"}
+
+
+def test_animation_extends_frame_end_not_shrinks():
+    # 契约：拉取后 frame_end 只扩不缩，保证动画可完整播放
+    scene = FakeScene(fps=24, frame_start=1, frame_end=30)
+    data = FakeData()
+    payload = _payload(
+        bones=[_bone("bb_root"), _bone("b1")],
+        animations=[_animation("A1", bones={
+            "b1": {"rotation": [{"time": 0.0, "value": [0.0, 0.0, 0.0], "interpolation": "linear"}],
+                    "position": [], "scale": []},
+        })],
+    )
+    apply_snapshot(scene, payload, 16.0, data=data)
+    # 需要 1 + 2*24 = 49 > 30 → 扩到 49
+    assert scene.frame_end == 49
+
+    # 已有更大的 frame_end 不缩
+    scene2 = FakeScene(fps=24, frame_start=1, frame_end=100)
+    data2 = FakeData()
+    apply_snapshot(scene2, payload, 16.0, data=data2)
+    assert scene2.frame_end == 100
+
+    # 无动画不动
+    scene3 = FakeScene(fps=24, frame_start=1, frame_end=30)
+    data3 = FakeData()
+    apply_snapshot(scene3, _payload(bones=[_bone("bb_root")]), 16.0, data=data3)
+    assert scene3.frame_end == 30
