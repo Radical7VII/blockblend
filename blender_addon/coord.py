@@ -64,6 +64,29 @@ def cube_origin_from_pivot_size(pivot: Vec3, size: Vec3) -> List[float]:
     return [pivot[i] - size[i] / 2.0 for i in range(3)]
 
 
+def rotation_delta_near(pose_deg: Vec3, rest_deg: Vec3) -> List[float]:
+    """动画 keyframe 旋转相对 rest pose 的差值(度),就近消除 ±360° 缠绕。
+
+    mcblend pick_closest_rotation 的简化版:对每个轴,d = pose − rest,
+    把 d 规范到 (−180, 180] 区间(加减 360 取绝对值最小表示)。
+    不做 mcblend 的 180° 翻转候选(欧拉奇异性缓解,二期不做)。
+
+    输入为已套 [-x,z,y] 映射、已转度数的 BB 空间旋转。
+    """
+    out: List[float] = []
+    for i in range(3):
+        d = float(pose_deg[i]) - float(rest_deg[i])
+        # 规范到 (-180, 180]
+        d = (d + 180.0) % 360.0
+        if d < 0:
+            d += 360.0
+        d -= 180.0
+        if abs(d) < 1e-9:
+            d = 0.0
+        out.append(d)
+    return out
+
+
 # 向后兼容旧名（测试与外部调用可能仍用）
 swizzle_xzy = to_bb_vec
 rotation_from_xzy_euler = rotation_from_blender_euler
