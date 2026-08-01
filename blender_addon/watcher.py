@@ -1,15 +1,19 @@
 """监听 depsgraph 变更，防抖后触发序列化+发送。
 
 序列化在主线程（bpy 数据线程不安全），发送在子线程（避免阻塞 UI）。
+发送失败后按指数退避（1s→2s→4s→8s→10s 封顶）自动重试，成功后清零；
+错误详情写入 scene.blockblend_last_error，供面板展示。
 """
 import bpy
 import threading
 from datetime import datetime
 from .serializer import serialize_scene
-from .client import SyncClient
+from .client import SyncClient, next_retry_delay
 
 _timer = None
 _dirty = False
+_retry_attempt = 0
+_retry_timer = None
 
 
 def _has_relevant_change(depsgraph):
@@ -53,9 +57,12 @@ def _timer_callback():
         return None
     _dirty = False
     try:
-        payload = serialize_scene(scene, scale=scene.blockblend_scale)
+        payload = serialize_scene(
+            scene, scale=scene.blockblend_scale,
+            round_pixels=scene.blockblend_round_pixels,
+        )
     except Exception as e:
-        scene.blockblend_status = f"序列化失败: {e}"
+        scene.blockblend_last_error = f"序列化失败: {e}"
         _timer = None
         return None
     port = scene.blockblend_port
@@ -66,18 +73,60 @@ def _timer_callback():
 
 def _send(payload, port):
     client = SyncClient(port=port)
-    ok = client.post_sync(payload)
+    ok, error = client.post_sync(payload)
+
     def _update_ui():
+        global _retry_attempt, _retry_timer
         s = bpy.context.scene
         if s is None:
             return None
         if ok:
             s.blockblend_status = "已连接"
             s.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
+            s.blockblend_last_error = ""
+            _retry_attempt = 0
+            _retry_timer = None
         else:
             s.blockblend_status = "未连接"
+            s.blockblend_last_error = error
+            _schedule_retry()
         return None
+
     bpy.app.timers.register(_update_ui, first_interval=0)
+
+
+def _schedule_retry():
+    """按指数退避调度一次重试；已有排队的重试则不重复排。"""
+    global _retry_attempt, _retry_timer
+    if _retry_timer is not None:
+        return
+    delay = next_retry_delay(_retry_attempt)
+    _retry_attempt += 1
+    _retry_timer = bpy.app.timers.register(_retry_callback, first_interval=delay)
+
+
+def _retry_callback():
+    """重试 timer 回调（主线程）。重新序列化+发送；全量快照幂等，与防抖并发无害。"""
+    global _retry_timer
+    _retry_timer = None
+    scene = bpy.context.scene
+    if scene is None:
+        return None
+    if not scene.blockblend_enabled or scene.blockblend_paused:
+        global _retry_attempt
+        _retry_attempt = 0
+        return None
+    try:
+        payload = serialize_scene(
+            scene, scale=scene.blockblend_scale,
+            round_pixels=scene.blockblend_round_pixels,
+        )
+    except Exception as e:
+        scene.blockblend_last_error = f"序列化失败: {e}"
+        return None
+    port = scene.blockblend_port
+    threading.Thread(target=_send, args=(payload, port), daemon=True).start()
+    return None
 
 
 def sync_now():
@@ -85,7 +134,10 @@ def sync_now():
     scene = bpy.context.scene
     if scene is None:
         return
-    payload = serialize_scene(scene, scale=scene.blockblend_scale)
+    payload = serialize_scene(
+        scene, scale=scene.blockblend_scale,
+        round_pixels=scene.blockblend_round_pixels,
+    )
     port = scene.blockblend_port
     threading.Thread(target=_send, args=(payload, port), daemon=True).start()
 
@@ -113,10 +165,12 @@ def unregister():
             bpy.app.handlers.depsgraph_update_post.remove(h)
         except ValueError:
             pass
-    global _timer
-    if _timer is not None:
-        try:
-            bpy.app.timers.unregister(_timer)
-        except ValueError:
-            pass
-        _timer = None
+    global _timer, _retry_timer
+    for t in (_timer, _retry_timer):
+        if t is not None:
+            try:
+                bpy.app.timers.unregister(t)
+            except ValueError:
+                pass
+    _timer = None
+    _retry_timer = None

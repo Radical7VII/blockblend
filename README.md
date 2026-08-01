@@ -54,10 +54,12 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 - **启用同步**：总开关。
 - **暂停**：临时暂停自动同步（不序列化、不发送），编辑不影响 Blockbench。
 - **端口**：HTTP 端口，需与 Blockbench 插件一致。
-- **缩放**：Blender unit → block 比例，默认 1.0。
+- **缩放**：Blender unit → block 比例，默认 16.0（1 Blender unit = 16px = 1 格）。
+- **像素取整**：开启后 cube 的 pivot/size 取整到整数像素，便于像素对齐（rotation 不取整）。
 - **防抖(ms)**：操作后等待多久再推送，默认 80。
-- **立即同步**：手动触发一次全量推送（断连恢复后对齐用）。
-- **状态**：显示「已连接 / 未连接」与上次同步时间。
+- **立即同步**：手动触发一次全量推送（对齐用；断连恢复已由自动重试接管）。
+- **状态**：显示「已连接 / 未连接」、上次同步时间，以及最近一次失败的详细错误（HTTP 错误码 / 连接失败原因）。
+- **选中对象**：显示当前选中对象的 BlockBlend ID（跨会话稳定标识）。留空 = 会话内指针 id（重开文件会变）；「生成随机 ID」为所有选中对象分配随机 id。设置/修改 id 后会自动推送，Blockbench 端按新 id 重建该对象。
 
 ## 验证状态（第一期）
 
@@ -76,9 +78,10 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 
 - 仅同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）。贴图、UV、材质不同步。
 - Blockbench 端整次 diff 合并为单条 Undo（设计决策，避免拖动产生几百条 undo）。
-- cube 的 `size` 保留小数，不强制取整。
+- cube 的 `size` 默认保留小数；勾选「像素取整」后取整到整数像素（半格偏移仍可能出现，属 Bedrock 正常情况）。
 - Blockbench 格式必须是 Bedrock；切到其他格式会提示并跳过应用。
 - 单窗口同步（连一个 Blockbench 实例）。
+- 断连后自动重试：发送失败按 1s→2s→4s→8s→10s 指数退避（封顶 10s），成功后清零；无需手动干预。
 
 ## 开发
 

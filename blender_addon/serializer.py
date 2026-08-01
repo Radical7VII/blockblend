@@ -3,7 +3,7 @@
 依赖 mathutils（仅用于 Matrix 操作），但所有坐标转换委托给 coord.py。
 测试通过 fake 对象注入，无需真实 bpy。
 """
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence
 from . import coord
 
 BB_ROOT = "bb_root"
@@ -115,11 +115,20 @@ def _apply_rot_inv(vec: Any, matrix: Any):
     return (nx, ny, nz)
 
 
-def serialize_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
+def _round3(v: Sequence[float]) -> List[float]:
+    """逐分量取整到整数像素（四舍五入）。"""
+    return [round(x) for x in v]
+
+
+def serialize_scene(scene: Any, scale: float = 16.0, round_pixels: bool = False) -> Dict[str, Any]:
     """序列化一个 Blender 场景为 BlockBlend payload。
 
     scale 为 Blender 米 → Blockbench 像素的换算系数，默认 16（1m=16px=1 格）。
     所有坐标（pivot、size、origin）在序列化时统一乘入 scale，接收端无需再乘。
+
+    round_pixels=True 时 pivot/size 取整到整数像素（便于像素对齐）；origin 由
+    取整后的 pivot/size 推导，可能保留半格偏移（Bedrock 正常情况）。rotation
+    不取整——角度取整会引入累计漂移，像素对齐只针对位置/尺寸。
 
     scene 预期有 .objects（可迭代）与 .name；兼容 dict 形式 {"objects":[...], "name":...}。
     """
@@ -145,6 +154,8 @@ def serialize_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
         pivot = coord.pivot_from_translation(t, scale)
         rot = coord.rotation_from_xzy_euler(e)
         parent_id = _obj_id(parent_empty) if parent_empty is not None else BB_ROOT
+        if round_pixels:
+            pivot = _round3(pivot)
         bones.append({
             "id": _obj_id(obj), "name": obj.name,
             "parent": parent_id, "pivot": pivot, "rotation": rot,
@@ -159,6 +170,9 @@ def serialize_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
         pivot = coord.pivot_from_translation(t, scale)
         rot = coord.rotation_from_xzy_euler(e)
         size = coord.cube_size_from_dims(d, scale)
+        if round_pixels:
+            pivot = _round3(pivot)
+            size = _round3(size)
         origin = coord.cube_origin_from_pivot_size(pivot, size)
         bone_id = _obj_id(bone_empty) if bone_empty is not None else BB_ROOT
         cubes.append({

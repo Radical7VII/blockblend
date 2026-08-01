@@ -1,6 +1,7 @@
 # BlockBlend 设计文档：Blender → Blockbench 实时几何同步
 
 - 状态：**第一期已交付并端到端验证通过**（2026-07-31）。6 项手动测试全过：bone 层级跟随、删除、重命名、旋转、暂停、多 cube。坐标映射在实际验证后修正为 `[-x, z, y]`（见 §5 修正）。
+- 一期缺口已补齐（2026-08-01）：`blockblend_id` 稳定 id 真实注册 + 面板入口、断连自动指数退避重试、错误详情展示、像素取整开关。见 §4.2、§6.3、§8、§13。
 - 日期：2026-07-30
 - 阶段：第一期（Blender 单向输出到 Blockbench）
 - 参考项目：
@@ -109,7 +110,7 @@
 
 ### 4.2 字段语义
 
-- `id`：稳定标识，使用 Blender 对象的 `obj.as_pointer()`（会话内稳定；自定义 `blockblend_id` property 优先）。跨重命名保持映射。`bb_root` 为保留的虚拟根骨骼 id。
+- `id`：稳定标识，使用 Blender 对象的 `obj.as_pointer()`（会话内稳定；已注册的 `Object.blockblend_id` property 优先，随 .blend 保存、跨会话稳定，可在 N 面板「选中对象」节查看/编辑/随机生成）。跨重命名保持映射。`bb_root` 为保留的虚拟根骨骼 id。
 - `scene_id`：用于 Blockbench 判断是否同一场景切换（切换场景时触发全量重建）。
 - `scale`：Blender 米 → Blockbench 像素的换算系数，默认 16（1m=16px=1 格）。序列化时统一乘入 **pivot / size / origin**，接收端无需再乘。
 - `bone.parent`：父 bone 的 id，`null` 表示挂到 `bb_root`。
@@ -189,8 +190,9 @@ blender_addon/
 1. **监听**：注册 `bpy.app.handlers.depsgraph_update_post`，回调中检查变更对象是否为 MESH/EMPTY，是则标记 dirty 并（重新）启动防抖 timer。
 2. **防抖**：用 `bpy.app.timers.register`，间隔 `debounce_ms`（默认 80ms）。timer 触发时若仍 dirty，执行序列化；否则取消。
 3. **序列化**（主线程，必须）：遍历 `bpy.context.scene.objects`，分类为 Empty（→bone）和 MESH（→cube），计算坐标，输出协议 JSON。
-4. **发送**（子线程）：`urllib.request.urlopen` POST，超时 1s。失败静默，更新 `last_sync` 状态为失败。
-5. **状态回写**：成功/失败写入 Scene 属性，UI 面板显示。
+4. **发送**（子线程）：`urllib.request.urlopen` POST，超时 1s。失败不静默：可读错误（HTTP 错误码 + server error body，或连接失败原因）写入 `blockblend_last_error`。
+5. **自动重试**：失败后按 `1s→2s→4s→8s→10s` 指数退避（封顶 10s）在主线程调度重试 timer，重试时重新序列化+发送（全量快照幂等）；成功清零。暂停/关闭同步时取消重试。
+6. **状态回写**：成功/失败写入 Scene 属性，UI 面板显示（状态、上次同步时间、最近错误）。
 
 ### 6.4 注意事项
 - 访问 bpy 数据**必须**在主线程；序列化在主线程完成后，把纯 dict 丢给子线程发送。
@@ -249,15 +251,15 @@ blockbench_plugin/
 
 | 情况 | 处理 |
 |---|---|
-| Blockbench 未启动 / server 未开 | Blender POST 失败静默，面板显示「未连接」，不弹窗 |
+| Blockbench 未启动 / server 未开 | Blender POST 失败，面板显示「未连接」+ 错误详情，不弹窗；按指数退避自动重试（1s→…→10s 封顶），成功后清零 |
 | Blender 未推送 | Blockbench 正常待命 |
 | 非 mesh/empty 对象 | 序列化跳过 |
 | cube bbox 非整数 | 保留小数 |
 | 嵌套 Empty + mesh 混合 | Empty 链为 bone 层级；mesh 归属最近 Empty 祖先 |
 | parent 循环 | 序列化时检测并跳过环 |
 | 当前 Blockbench 格式非 Bedrock | 提示并跳过应用，不报错 |
-| 协议 version 不匹配 | 返回 400，Blender 端日志记录 |
-| 发送超时 | 1s 超时，丢弃本次，等待下次防抖触发 |
+| 协议 version 不匹配 | 返回 400，Blender 端面板显示「HTTP 400: <error>」并退避重试 |
+| 发送超时 | 1s 超时，丢弃本次并调度退避重试 |
 
 ## 9. 项目结构
 
@@ -336,3 +338,4 @@ blockblend/
    - **局部旋转** = `(obj.matrix_world @ ancestor.matrix_world.inverted()).to_euler('XZY')` —— 消掉父旋转，得到子自身旋转。这部分用矩阵乘的 euler 分解是对的。
    - **局部位置** = `R_parent⁻¹ · (t_child − t_parent)` —— **不能**用上面那个矩阵的 `to_translation()`！它等于 `R_child·(−t_parent)+t_child`，在父有旋转时会把子的世界旋转卷进位置，导致 pivot 随父旋转漂移（用户报告「pivot point 跟着动」）。Bedrock 语义要求 cube 的 pivot/from/to 数值在 bone 未旋转的局部坐标系里固定，cube 视觉上跟着 bone 转。
    - 见 `_local_matrix_parts` 与 `_apply_rot_inv`。无 Empty 祖先时（挂 `bb_root`）回退世界变换。
+9. **`urllib.request.urlopen` 对 4xx/5xx 抛 `HTTPError`，不会返回响应对象**。早期实现只捕获 `URLError`/`OSError`，server 返回 400（协议不匹配）时错误详情被吞成「连接失败」。必须单独 `except urllib.error.HTTPError` 并读 `e.read()` 提取 server 的 error body。见 `client.py:_extract_error`。
