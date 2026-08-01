@@ -1435,24 +1435,20 @@ class ImportGeometry:
             import_bone = ImportBone(bone)
             self.bones[import_bone.name] = import_bone
 
-    def build_with_empties(self, context: Any) -> Any:
+    def build_with_empties(self, context: Any) -> None:
         """真实 Blender：用 Empty 表示 bone 构建场景（mcblend 原版流程）。
 
-        根为 mcblend 原版的空 armature 容器；bone = SPHERE Empty（半径 0.2）；
-        cube = primitive cube 顶点式重建；poly_mesh / locator 支持。
-        顺序：创建 → keep-transform parenting → 最后统一旋转。
+        bone = SPHERE Empty（半径 0.2）；cube = primitive cube 顶点式重建；
+        poly_mesh / locator 支持。顺序：创建 → keep-transform parenting →
+        最后统一旋转。
+
+        无 armature 容器（偏离 mcblend 原版：其 armature 无骨骼且 bones 不挂
+        它，仅存自定义属性——用户决策去掉，bone 全用场景级 Empty，
+        与同步按钮结构一致）。
         """
         import bpy
 
-        # 1. 空 armature 容器根（mcblend 原版：armature_add + 删默认骨骼）
-        bpy.ops.object.armature_add(
-            enter_editmode=True, align='WORLD', location=[0, 0, 0])
-        bpy.ops.armature.select_all(action='SELECT')
-        bpy.ops.armature.delete()
-        bpy.ops.object.mode_set(mode='OBJECT')
-        armature: Any = context.object
-
-        # 2. 创建对象并设置枢轴
+        # 1. 创建对象并设置枢轴
         for bone in self.bones.values():
             bpy.ops.object.empty_add(
                 type='SPHERE', location=[0, 0, 0], radius=0.2)
@@ -1566,26 +1562,26 @@ class ImportGeometry:
             _mc_rotate(bone_obj, bone.rotation)
             for cube in bone.cubes:
                 _mc_rotate(cube.blend_cube, cube.rotation)
-        return armature
 
-
-# ── 入口（mcblend operator_func/__init__.py import_model 对应） ─────────────
+    # ── 入口（mcblend operator_func/__init__.py import_model 对应） ─────────────
 
 
 def import_model(data: Dict[str, Any], geometry_name: str = "",
-                 context: Any = None) -> Tuple[List[str], Any]:
+                 context: Any = None) -> Tuple[List[str], Dict[str, int]]:
     """Bedrock geometry json dict → Blender 场景（build_with_empties）。
 
     :param data: 模型 JSON dict。
     :param geometry_name: geometry 名（空串取第一个）。
     :param context: 真实 Blender 的 bpy Context（operator 的 context）。
-    :returns: (warnings, 根对象——空 armature 容器)。
+    :returns: (warnings, 统计 dict：bones/cubes/poly_mesh/locators 数)。
     """
     model_loader = ModelLoader(data, geometry_name)
     geometry = ImportGeometry(model_loader)
-    armature = geometry.build_with_empties(context)
-    if geometry.identifier.startswith('geometry.'):
-        armature.name = geometry.identifier[9:]
-    else:
-        armature.name = geometry.identifier
-    return model_loader.warnings, armature
+    geometry.build_with_empties(context)
+    return model_loader.warnings, {
+        "bones": len(geometry.bones),
+        "cubes": sum(len(b.cubes) for b in geometry.bones.values()),
+        "poly_mesh": sum(1 for b in geometry.bones.values()
+                          if b.poly_mesh is not None),
+        "locators": sum(len(b.locators) for b in geometry.bones.values()),
+    }

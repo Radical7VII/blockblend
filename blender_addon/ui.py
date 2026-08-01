@@ -168,7 +168,7 @@ class BlockBlendImportOperator(bpy.types.Operator):
             return {'CANCELLED'}
 
         try:
-            warnings, root = import_model(geometry, "", context)
+            warnings, stats = import_model(geometry, "", context)
         except Exception as e:
             scene.blockblend_last_error = f"导入失败: {e}"
             self.report({'ERROR'}, f"导入失败: {e}")
@@ -176,7 +176,9 @@ class BlockBlendImportOperator(bpy.types.Operator):
         scene.blockblend_status = "已连接"
         scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
         scene.blockblend_last_error = "; ".join(warnings) if warnings else ""
-        summary = f"已导入: {root.name}（{len(root.children)} 个顶层对象，警告 {len(warnings)}）"
+        summary = (f"已导入: bones {stats['bones']}, cubes {stats['cubes']}, "
+                   f"poly_mesh {stats['poly_mesh']}, locators {stats['locators']}, "
+                   f"警告 {len(warnings)}")
         self.report({'INFO'}, summary)
         return {'FINISHED'}
 
