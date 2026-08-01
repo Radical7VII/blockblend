@@ -20,7 +20,7 @@ const server = new BlockBlendServer(mockNet, {
   onSync: (p) => {
     lastPayload = p;
     applyCount++;
-    console.log(`[server] 收到 sync #${applyCount}: scene=${p.scene_id} bones=${p.bones.length} cubes=${p.cubes.length}`);
+    console.log(`[server] 收到 sync #${applyCount}: scene=${p.scene_id} bones=${p.bones.length} cubes=${p.cubes.length} animations=${(p.animations ?? []).length}`);
     return { ok: true, applied: { bones: p.bones.length, cubes: p.cubes.length } };
   },
   onHealth: () => true,

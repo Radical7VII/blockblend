@@ -308,6 +308,8 @@ blockblend/
 
 ## 11. 后续路线（非本期）
 
+> 2026-08-01 更新：动画同步已作为二期交付（见 `2026-08-01-blockblend-animation-sync.md`），从路线图移除。
+
 1. **反向同步**（Blockbench → Blender）：Blockbench 端监听模型变更，POST 回 Blender；Blender 起 HTTP server。
 2. **贴图/UV 同步**：导出贴图 PNG，同步 UV。
 3. **增量推送**：若全量快照在大场景下有性能问题，升级为增量 + 定期全量校准。

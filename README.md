@@ -1,8 +1,8 @@
 # BlockBlend
 
-Blender → Blockbench 的实时几何同步。在 Blender 中建模（mesh/empty 的增删改、变换、重命名），近实时（防抖 80ms）同步到 Blockbench 的 Bedrock 模型。
+Blender → Blockbench 的实时几何同步。在 Blender 中建模（mesh/empty 的增删改、变换、重命名），近实时（防抖 80ms）同步到 Blockbench 的 Bedrock 模型。二期加入 Empty 动画同步（action/fcurve → Blockbench Animation + Keyframe）。
 
-第一期：Blender 单向输出到 Blockbench。双向同步与贴图同步在后续路线。
+Blender 单向输出到 Blockbench。双向同步与贴图同步在后续路线。
 
 ## 架构
 
@@ -10,13 +10,15 @@ Blender → Blockbench 的实时几何同步。在 Blender 中建模（mesh/empt
 Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
   depsgraph 监听                    net server :32456
   防抖 80ms                         按 id diff
-  全量快照序列化                    增删改 Group/Cube
-  urllib POST (子线程)              单次 Undo 记录
+  全量快照序列化                    增删改 Group/Cube/Animation
+  (几何 + 动画)                     单次 Undo 记录
+  urllib POST (子线程)
 ```
 
 - Blockbench 起 HTTP server，Blender 主动推送。
 - 全量快照 + Blockbench 端 id diff：无状态、无漂移、易调试。
 - 坐标映射 `[-x, z, y]`（Blender 右手系 Z-up → Blockbench 右手系 Y-up，翻 X 补偿手性）。
+- 动画同步（二期）：Blender 的 Empty 动画（`action` + `fcurves`）采样式导出为 Blockbench Animation；keyframe 值相对 rest pose 的 delta，坐标映射与几何一致；插值 LINEAR→linear / CONSTANT→step / BEZIER→catmullrom。
 
 ## 安装
 
@@ -44,6 +46,7 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 2. Blender N 面板 BlockBlend：设置端口（默认 32456，需与 Blockbench 一致），勾选「启用同步」。
 3. 在 Blender 中建模：Add > Mesh > Cube（同步为 Blockbench cube），Add > Empty（同步为 bone/Group）。把 Cube parent 到 Empty 可建立 bone 层级。
 4. 拖动、旋转、缩放、增删、重命名——Blockbench 实时跟随。
+5. **动画同步**：给 Empty 添加关键帧动画（选中 Empty → 按 I 插入 location/rotation/scale keyframe），开启同步后 Blockbench 出现同名 Animation，可在 Blockbench 动画模式播放/编辑。
 
 ### 面板控件
 
@@ -51,7 +54,7 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 - **端口**：HTTP 端口，需与 Blockbench 插件一致。
 - **缩放**：Blender unit → block 比例，默认 16.0（1 Blender unit = 16px = 1 格）。
 - **防抖(ms)**：操作后等待多久再推送，默认 80。
-- **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因，悬停 tooltip 看全量）；框内「立即同步」手动触发一次全量推送（断连恢复已由自动重试接管）。
+- **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因，悬停 tooltip 看全量）；框内「立即同步」手动触发一次全量推送（断连恢复已由自动重试接管）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **选中对象（仅选中时显示）**：BlockBlend ID 编辑 + 「生成随机 ID」。留空 = 会话内指针 id（重开文件会变）；设置/修改 id 后会自动推送，Blockbench 端按新 id 重建该对象。
 
 ## 验证状态（第一期）
@@ -69,7 +72,11 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 
 ## 已知限制
 
-- 仅同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）。贴图、UV、材质不同步。
+- 仅同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）与 Empty 动画。贴图、UV、材质不同步。
+- **动画仅 Empty（bone）可同步**：Bedrock 格式只有 bone 能动画，mesh 的动画被忽略并在面板提示（Blockbench 官方约束）。
+- 动画只读活动 action（NLA 多轨道不展开）；共享 action 的多个 Empty 合并为一个 Blockbench Animation。
+- Blender BEZIER 插值降级为 Blockbench catmullrom（视觉近似，非精确贝塞尔）。
+- 动画级 diff 整条重建：在 Blockbench 手动编辑的动画会被下次同步覆盖（Blender 是权威，与几何一致）。
 - Blockbench 端整次 diff 合并为单条 Undo（设计决策，避免拖动产生几百条 undo）。
 - cube 的 `size` 保留小数，不强制取整。
 - Blockbench 格式必须是 Bedrock；切到其他格式会提示并跳过应用。
