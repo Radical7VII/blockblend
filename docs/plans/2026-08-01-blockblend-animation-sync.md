@@ -12,6 +12,28 @@
 
 **项目状态:** HEAD = `0d07b96` + spec 提交 `a5ea8b1`。测试基线:Python 27 + TS 7 全绿。
 
+## ⚠️ 执行状态快照(2026-08-01,会话重启前固话)
+
+> superpowers 技能已全部禁用(omp skills.ignoredSkills),本计划由主会话手动继续执行,无 subagent 框架。
+
+**已完成:**
+
+- Task 1(协议 v2):`82a8c3f`(types/schema/server)+ `dc1a308`(schema 数值约束 + spec 通道必填定稿)。双审查 PASS。
+- Task 2(coord):`2ebf38f` + 修复 `6c50510`(注释区间修正/死代码清理/边界测试)。17 用例。双审查 PASS。
+- Task 3(serializer):实现已提交 `bf2f573`,pytest 42 passed。**质量审查 = Needs fixes,3 个 Important 未修,spec 审查未收齐(会话中断)**。
+
+**Task 3 待修清单(按质量审查报告,必须修完才能继续):**
+
+1. **[Important] `_collect_action_frames` 的 `or` 兜底吞帧 0 keyframe**:`lo = getattr(scene, "frame_start", None) or 1` 把 `frame_start=0` 当 falsy 换成 1,帧 0 的 keyframe 被静默丢弃(已复现)。改 None 判断:`lo = getattr(scene, "frame_start", None); lo = 1 if lo is None else lo`;`hi ... or 250` 同理。补帧范围钳制测试。
+2. **[Important] 非零 rest 的 delta 语义从未被断言**:现有用例 rest 都是 0。加:rest 在 (3,0,0) 动画到 (5,0,0) → delta=[-2,0,0];rotation rest 30°→pose 100° → delta 70°。
+3. **[Important] FakeScene 保真度不足**:`_update_obj_matrix` 每帧整体覆写 matrix_world,scale 动画测不了(delta 恒 0),父子动画组合错误。至少让 scale 通道可测(scale→dimensions 联动)。
+
+**Minor(择要):** docstring 声称「通道独立帧集」但实现是帧并集(修注释);`ignored_mesh` 计数被 `_` 丢弃是死值(去掉返回值或进 payload);采样热循环每帧重算 `_find_empty_ancestor`(帧循环外缓存);`serialize_animations` 补返回类型标注 `-> Tuple[List[Dict[str, Any]], int]`。
+
+**后续任务:** Task 4 diff.ts 动画级 diff → Task 5 applier.ts 动画应用 → Task 6 props/watcher/ui mesh 提示 → Task 7 e2e + 文档 + 真实 Blender 冒烟。每任务仍按 TDD + 双审查(可手动或派 subagent 照做)。
+
+**验证基线:** `.venv/bin/python -m pytest tests/` = 42 passed;`cd blockbench_plugin && node --test --experimental-strip-types *.test.ts` = 7 passed;HEAD = `bf2f573`。
+
 ---
 
 ## 文件结构
