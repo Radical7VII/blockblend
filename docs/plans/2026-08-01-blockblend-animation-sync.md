@@ -21,6 +21,13 @@
 - Task 1(协议 v2):`82a8c3f`(types/schema/server)+ `dc1a308`(schema 数值约束 + spec 通道必填定稿)。双审查 PASS。
 - Task 2(coord):`2ebf38f` + 修复 `6c50510`(注释区间修正/死代码清理/边界测试)。17 用例。双审查 PASS。
 - Task 3(serializer):实现 `bf2f573`,**修复 `38edd37`(50 passed)**——7 项审查问题全部处理:帧 0 不丢(None 判断)、scale 改从矩阵取(_local_matrix_scale,Empty.dimensions 恒 0 的坑)、通道独立帧集(_channel_frames,无 keyframe 通道输出 [])、length 用 frame_range、rest 帧不落动画区间(first=min(frame_range[0],首 keyframe),scene.frame_start 不参与——实测修正了 spec 原公式)、非零 rest delta 测试、FakeMatrix/FakeScene 支持 scale。spec §5.2 同步修正。
+- Task 4(diff):`fca9092` + 补测 `8753fd2`(防御性用例)。双审查 PASS。
+- Task 5(applier):`27d280d`(added/updated/removed,动画级整条重建)。双审查 PASS。
+- Task 6(props/watcher/ui):`217d370`(mesh 动画忽略提示)。双审查 PASS。
+- Task 7(e2e + 文档 + 冒烟):`87f510c`(e2e 日志/README/spec 路线图)+ `357b811`(真实 Blender 5.1 冒烟:Action slots 适配 + frame_set int)。双审查 PASS。
+- 时间模式:`37dec2a`(帧号直映)+ `8b31506`(面板开关)——动画时间默认帧号直映,可切归一化。
+- 动画指纹缓存:`5e72138`(几何变更不再 frame_set 采样,修复旋转被拽回原位)。
+- **播放范围跟随:`d3d0bf1`**——动画 length = (frame_end−frame_start)/fps,keyframe time 相对播放范围起点偏移(负帧 clamp 0);指纹加回 frame_start/end;watcher 识别播放范围变化(scene id 非 MESH/EMPTY 会被过滤,实测确认)。
 
 **Task 3 修复清单(已全部完成,提交 38edd37):**
 
@@ -29,10 +36,10 @@
 ~~3. [Important] FakeScene 保真度不足~~ → FakeMatrix/FakeScene 支持 scale
 ~~4. [中] 无 keyframe 的通道被塞入恒等帧~~ → `_channel_frames` 通道独立帧集
 ~~5. [中] scale 数据源错误~~ → `_local_matrix_scale` 从矩阵取
-~~6. [低] length 公式~~ → 用 action.frame_range
-~~7. [低] rest_frame~~ → 实测修正:scene.frame_start 不参与,first=min(frame_range[0],首 keyframe);spec §5.2 同步改
+~~6. [低] length 公式~~ → 用 action.frame_range(后于 `d3d0bf1` 改为跟随 scene 播放范围,见上方已完成列表)
+~~7. [低] rest_frame~~ → 实测修正:scene.frame_start 不参与 rest 采样,first=min(frame_range[0],首 keyframe);spec §5.2 同步改
 
-**后续任务:** Task 4 diff.ts 动画级 diff → Task 5 applier.ts 动画应用 → Task 6 props/watcher/ui mesh 提示 → Task 7 e2e + 文档 + 真实 Blender 冒烟。每任务仍按 TDD + 双审查(可手动或派 subagent 照做)。
+**后续任务:** Task 4-7 已全部完成(见上方已完成列表,提交至 `8b31506`);后续动画相关增强(时间模式、指纹缓存、播放范围跟随)也已落地,HEAD = `d3d0bf1`。
 
 **验证基线:** `.venv/bin/python -m pytest tests/` = 42 passed;`cd blockbench_plugin && node --test --experimental-strip-types *.test.ts` = 7 passed;HEAD = `bf2f573`。
 

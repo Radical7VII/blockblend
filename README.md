@@ -1,6 +1,6 @@
 # BlockBlend
 
-Blender → Blockbench 的实时几何同步。在 Blender 中建模（mesh/empty 的增删改、变换、重命名），近实时（防抖 80ms）同步到 Blockbench 的 Bedrock 模型。二期加入 Empty 动画同步（action/fcurve → Blockbench Animation + Keyframe）。
+Blender → Blockbench 的实时几何同步。在 Blender 中建模（mesh/empty 的增删改、变换、重命名），近实时（防抖 80ms）同步到 Blockbench 的 Bedrock 模型。二期已加入 Empty 动画同步（action/fcurve → Blockbench Animation + Keyframe）。
 
 Blender 单向输出到 Blockbench。双向同步与贴图同步在后续路线。
 
@@ -53,14 +53,14 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 - **启用同步 / 暂停**：同行开关。未勾选启用时「暂停」置灰；暂停时不序列化、不发送，编辑不影响 Blockbench。
 - **端口**：HTTP 端口，需与 Blockbench 插件一致。
 - **缩放**：Blender unit → block 比例，默认 16.0（1 Blender unit = 16px = 1 格）。
-- **时间模式**：动画 keyframe 时间映射——「帧号」= Blender 帧 N 对应 Blockbench 帧 N（默认）；「时间换算」= 动画首帧归一化到 0。
+- **时间模式**：动画 keyframe 时间映射——「帧号」= 相对 Blender 播放范围起点偏移（frame_start 映射到 Blockbench 帧 0，默认）；「时间换算」= 动画首帧归一化到 0。
 - **防抖(ms)**：操作后等待多久再推送，默认 80。
 - **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因，悬停 tooltip 看全量）；框内「立即同步」手动触发一次全量推送（断连恢复已由自动重试接管）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **选中对象（仅选中时显示）**：BlockBlend ID 编辑 + 「生成随机 ID」。留空 = 会话内指针 id（重开文件会变）；设置/修改 id 后会自动推送，Blockbench 端按新 id 重建该对象。
 
-## 验证状态（第一期）
+## 验证状态
 
-端到端手动测试全过（2026-07-31）：
+端到端手动测试全过（2026-07-31，一期几何）：
 
 1. Empty 作为 bone，cube parent 到它——Group 创建并跟随移动
 2. 删除 cube——Blockbench 对应 cube 消失
@@ -69,13 +69,16 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 5. 暂停开关——勾选后操作不影响 Blockbench
 6. 多 cube——不同位置/尺寸都正确
 
-自动化测试：Python 30 + TypeScript 7，全部通过。
+动画同步已在真实 Blender 5.1 冒烟验证（2026-08-01）：Empty 关键帧动画 → Blockbench Animation 创建/更新/删除、时间模式切换、播放范围变更触发重新同步（length 跟随）。
+
+自动化测试：Python 57 + TypeScript 19，全部通过。
 
 ## 已知限制
 
 - 仅同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）与 Empty 动画。贴图、UV、材质不同步。
 - **动画仅 Empty（bone）可同步**：Bedrock 格式只有 bone 能动画，mesh 的动画被忽略并在面板提示（Blockbench 官方约束）。
 - 动画只读活动 action（NLA 多轨道不展开）；共享 action 的多个 Empty 合并为一个 Blockbench Animation。
+- **动画 length 跟随 Blender 播放范围**（`(frame_end−frame_start)/fps`），不是 keyframe 覆盖范围；改 Blender 时间轴起止帧会触发重新同步。keyframe 时间相对播放范围起点偏移（帧 0 < frame_start 时 clamp 到 0）。
 - Blender BEZIER 插值降级为 Blockbench catmullrom（视觉近似，非精确贝塞尔）。
 - 动画级 diff 整条重建：在 Blockbench 手动编辑的动画会被下次同步覆盖（Blender 是权威，与几何一致）。
 - Blockbench 端整次 diff 合并为单条 Undo（设计决策，避免拖动产生几百条 undo）。
@@ -133,7 +136,9 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 ## 设计文档
 
 - [设计 spec](docs/specs/2026-07-30-blockblend-design.md)
+- [动画同步 spec（二期）](docs/specs/2026-08-01-blockblend-animation-sync.md)
 - [实现计划](docs/plans/2026-07-30-blockblend.md)
+- [二期动画实现计划](docs/plans/2026-08-01-blockblend-animation-sync.md)
 
 ## 后续路线
 

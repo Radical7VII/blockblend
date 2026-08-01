@@ -140,7 +140,7 @@ Bedrock 动画的 bone 通道值是**相对模型静止姿态的偏移**，不�
 不解析 fcurve 的贝塞尔曲线数学：
 
 1. 收集 action 下所有 fcurve 的 keyframe 帧号并集，去重排序（**不做 scene.frame range 裁剪**：keyframe 是 action 固有数据，Blender 默认 frame_start=1 会吞掉帧 0 的 keyframe；action.frame_range 才是权威范围）。
-2. 采样 rest pose：`frame_set(rest_frame)`，`rest_frame = max(first − 1, 0)`，`first = min(frame_range[0], 首 keyframe 帧)`——动画开始前的静止帧。**scene.frame_start 不参与 rest 采样**：frame_set 任意帧 Blender 均允许，fcurve 在首 keyframe 前取首 keyframe 值（静止）；若用 `frame_start − 1` 会把 rest 帧推进动画区间，取到插值而非静止姿态（实现时已实测修正，见实现计划快照 #7）。
+2. 采样 rest pose：`frame_set(rest_frame)`，`rest_frame = max(first − 1, 0)`，`first = min(frame_range[0], 首 keyframe 帧)`——动画开始前的静止帧。**rest 采样帧不取 scene.frame_start**（它只参与 §5.4 的 length 与 keyframe time 偏移，不参与 rest 帧）：frame_set 任意帧 Blender 均允许，fcurve 在首 keyframe 前取首 keyframe 值（静止）；若用 `frame_start − 1` 会把 rest 帧推进动画区间，取到插值而非静止姿态（实现时已实测修正，见实现计划快照 #7）。
 3. 对每个 keyframe 帧 `frame_set(frame, subframe)`，重采样每个绑定 Empty 的局部矩阵，套 §5 映射，再套 §5.1 delta。
 4. 帧间过渡由 Blockbench 的 interpolation 字段决定，Blender 引擎的插值在采样点已被正确计算。
 
@@ -189,6 +189,7 @@ Bedrock 动画的 bone 通道值是**相对模型静止姿态的偏移**，不�
 ### 6.3 watcher.py
 
 - fcurve 编辑会 tag depsgraph → 现有 `depsgraph_update_post` 自动捕获，无需新监听。
+- **播放范围触发（实测 2026-08-01）**：改 `scene.frame_start/end` 会触发 depsgraph 更新，但更新里 id 是 scene 自身（type None），会被 `_has_relevant_change` 的 MESH/EMPTY 过滤吞掉 → 需跟踪上次播放范围（`_last_frame_range`），变化即视为相关变更。否则动画 length（跟随播放范围）改不动。
 - **风险点（实测验证）**：若动画编辑（Graph Editor 拖动 keyframe）不触发 depsgraph 更新，则补一个低频率轮询（如每 2s 比较 action 指纹：`(action 名, fcurve 数, 各 keyframe 帧/值 hash)`），变化即标记 dirty。
 
 ### 6.4 ui.py
@@ -231,7 +232,7 @@ Bedrock 动画的 bone 通道值是**相对模型静止姿态的偏移**，不�
 | armature / 其他类型有 action | 忽略（不在同步范围） |
 | action 引用的 bone 不存在于快照 | Blockbench 端跳过该通道，记录 warning，不报 500 |
 | NLA 多轨道 | 只读活动 action，不展开 strips（二期明确不做） |
-| 采样帧超出 scene.frame range | 裁剪到 `frame_start..frame_end` |
+| keyframe 帧 < scene.frame_start（如帧 0，默认 frame_start=1） | **不裁剪**：keyframe 是 action 固有数据，scene 播放范围只决定 length 与 time 偏移；帧 0 的 keyframe 保留，time clamp 到 0 |
 | 无动画 | `animations: []`，diff 无变更 |
 | 动画在 Blockbench 被手动编辑 | 下次同步指纹变化 → 整条重建覆盖（Blender 是权威，与几何一致） |
 | 协议 version 不匹配 | 400，Blender 端面板显示并退避重试 |
