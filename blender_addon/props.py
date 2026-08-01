@@ -21,10 +21,6 @@ def register():
         name="缩放(Blender→Block)", default=16.0, min=0.001,
         description="Blender 米 → Blockbench 像素换算系数，1m=16px（一格）",
     )
-    bpy.types.Scene.blockblend_round_pixels = bpy.props.BoolProperty(
-        name="像素取整", default=False,
-        description="开启后 pivot/size 取整到整数像素，便于像素对齐（rotation 不取整）",
-    )
     bpy.types.Scene.blockblend_status = bpy.props.StringProperty(default="未连接")
     bpy.types.Scene.blockblend_last_sync = bpy.props.StringProperty(default="")
     bpy.types.Scene.blockblend_last_error = bpy.props.StringProperty(
@@ -40,7 +36,7 @@ def register():
 def unregister():
     for prop in (
         "blockblend_enabled", "blockblend_paused", "blockblend_port",
-        "blockblend_debounce_ms", "blockblend_scale", "blockblend_round_pixels",
+        "blockblend_debounce_ms", "blockblend_scale",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
     ):
         if hasattr(bpy.types.Scene, prop):

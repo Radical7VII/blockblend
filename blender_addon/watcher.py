@@ -57,10 +57,7 @@ def _timer_callback():
         return None
     _dirty = False
     try:
-        payload = serialize_scene(
-            scene, scale=scene.blockblend_scale,
-            round_pixels=scene.blockblend_round_pixels,
-        )
+        payload = serialize_scene(scene, scale=scene.blockblend_scale)
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
         _timer = None
@@ -117,10 +114,7 @@ def _retry_callback():
         _retry_attempt = 0
         return None
     try:
-        payload = serialize_scene(
-            scene, scale=scene.blockblend_scale,
-            round_pixels=scene.blockblend_round_pixels,
-        )
+        payload = serialize_scene(scene, scale=scene.blockblend_scale)
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
         return None
@@ -134,10 +128,7 @@ def sync_now():
     scene = bpy.context.scene
     if scene is None:
         return
-    payload = serialize_scene(
-        scene, scale=scene.blockblend_scale,
-        round_pixels=scene.blockblend_round_pixels,
-    )
+    payload = serialize_scene(scene, scale=scene.blockblend_scale)
     port = scene.blockblend_port
     threading.Thread(target=_send, args=(payload, port), daemon=True).start()
 

@@ -17,7 +17,6 @@ class BlockBlendPanel(bpy.types.Panel):
         col.prop(scene, "blockblend_paused")
         col.prop(scene, "blockblend_port")
         col.prop(scene, "blockblend_scale")
-        col.prop(scene, "blockblend_round_pixels")
         col.prop(scene, "blockblend_debounce_ms")
         layout.separator()
         box = layout.box()

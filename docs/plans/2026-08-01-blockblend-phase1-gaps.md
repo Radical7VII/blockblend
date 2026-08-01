@@ -2,6 +2,8 @@
 
 **Goal:** 补齐一期缺口 #1 #4 #5 #6（`blockblend_id` 稳定 id、自动重连、错误诊断、像素取整），全部为 Blender add-on 端改动。
 
+> **实施更正（2026-08-01）**：#6 像素取整在实现后被判定为不合适并已移除——它是 spec §5 的预留增强项而非真实缺口，且取整属破坏性精度操作，与「保留几何精度」的默认设计冲突。仅交付 #1 #4 #5。本计划中 Task 2/3/5 的取整部分作废。
+
 **Architecture:** 四块改动互不耦合，均遵循现有「纯函数可离线单测 / bpy 相关仅 register」分层：
 - client.py 的 `post_sync` 改为返回 `(ok, error)`，新增纯函数 `next_retry_delay`（指数退避）。
 - serializer.py 的 `serialize_scene` 增加 `round_pixels` 参数。

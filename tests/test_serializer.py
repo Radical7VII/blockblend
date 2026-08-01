@@ -270,35 +270,6 @@ def test_child_cube_position_is_local_not_world():
         assert abs(cube_payload["pivot"][i]) < 1e-9
 
 
-def test_round_pixels_makes_pivot_and_size_integers():
-    """round_pixels=True 时 pivot/size 取整到整数像素；origin = pivot - size/2 随之精确。"""
-    cube = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.12, 0.0, 0.0)), dims=(1.3, 1.7, 2.5))
-    payload = serialize_scene({"objects": [cube], "name": "x"}, scale=16.0, round_pixels=True)
-    c = payload["cubes"][0]
-    # dims [1.3,1.7,2.5] → size [1.3*16, 2.5*16, 1.7*16] = [20.8, 40.0, 27.2]
-    assert c["size"] == [21, 40, 27]
-    # 位置 (0.12,0,0) → 轴映射 [-0.12,0,0] * 16 = [-1.92, 0, 0]
-    assert c["pivot"] == [-2, 0, 0]
-    # origin 由取整后的 pivot/size 推导：-2 - 21/2 = -12.5（半格偏移属 Bedrock 正常情况）
-    assert c["origin"] == [-12.5, -20.0, -13.5]
-
-
-def test_round_pixels_default_keeps_fractions():
-    cube = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.12, 0.0, 0.0)), dims=(1.3, 1.7, 2.5))
-    payload = serialize_scene({"objects": [cube], "name": "x"}, scale=16.0)
-    c = payload["cubes"][0]
-    assert c["size"] == [20.8, 40.0, 27.2]
-    assert abs(c["pivot"][0] - (-1.92)) < 1e-9
-
-
-def test_round_pixels_applies_to_bone_pivot():
-    empty = FakeObj("Body", "uE", 'EMPTY', FakeMatrix((0.07, 0.0, 0.0)))
-    payload = serialize_scene({"objects": [empty], "name": "x"}, scale=16.0, round_pixels=True)
-    bones = {b["id"]: b for b in payload["bones"]}
-    # 位置 (0.07,0,0) → [-1.12, 0, 0] → round → [-1, 0, 0]
-    assert bones["uE"]["pivot"] == [-1, 0, 0]
-
-
 def test_empty_blockblend_id_falls_back_to_pointer():
     """blockblend_id 为空串（未设置）时回退 as_pointer()，而不是用空串当 id。"""
     cube = FakeObj("Cube", "", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
