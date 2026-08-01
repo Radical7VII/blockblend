@@ -439,7 +439,7 @@ def test_empty_action_single_keyframe_rest_delta_zero():
     assert anim["fps"] == 24
     ch = anim["bones"]["uE"]["position"]
     assert len(ch) == 1
-    assert abs(ch[0]["time"] - 1.0 / 24.0) < 1e-3  # 帧 1 → 1/fps(帧号直映,不归一化)
+    assert abs(ch[0]["time"] - 0.0) < 1e-3  # 帧 1 = frame_start 起点 → time 0(相对播放范围)
     assert ch[0]["value"] == [0.0, 0.0, 0.0]
     assert ch[0]["interpolation"] == "linear"
 
@@ -460,8 +460,8 @@ def test_position_animation_delta_and_axis_mapping():
     anim = payload["animations"][0]
     ch = anim["bones"]["uE"]["position"]
     assert len(ch) == 2
-    # time = 帧号/fps:帧 10 → 10/24(帧号直映,不归一化)
-    assert abs(ch[1]["time"] - 10.0 / 24.0) < 1e-3
+    # time 相对播放范围起点(默认 frame_start=1):帧 10 → (10−1)/24
+    assert abs(ch[1]["time"] - 9.0 / 24.0) < 1e-3
     # 帧 10 位置 (2,0,0) → [-x, z, y] → [-2, 0, 0];rest 为 0
     assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
     assert abs(ch[1]["value"][1]) < 1e-6
@@ -558,10 +558,31 @@ def test_frame_zero_keyframe_not_dropped():
     scene = FakeScene([e], frame_start=0)
     payload = serialize_scene(scene, scale=1.0)
     ch = payload["animations"][0]["bones"]["uE"]["position"]
-    # 帧 0 与帧 10 都在(未被裁剪);time=(0-首帧)/fps 且首帧应为 0
+    # 帧 0 与帧 10 都在(未被裁剪);frame_start=0 时帧 0 → time 0
     assert len(ch) == 2
     assert abs(ch[0]["time"]) < 1e-9  # 帧 0 → time 0
-    assert abs(ch[1]["time"] - 10.0 / 24.0) < 1e-3  # round(…, 4) 精度
+    assert abs(ch[1]["time"] - 10.0 / 24.0) < 1e-3  # (10−0)/24,round(…, 4) 精度
+
+
+def test_frame_zero_keyframe_survives_default_frame_start():
+    """默认 frame_start=1(Blender 默认)时,帧 0 的 keyframe 不被裁剪。
+
+    回归:旧实现用 scene.frame range 过滤 keyframe 帧号,frame_start 默认 1
+    把帧 0 的 keyframe 静默丢弃——只有单个 keyframe 在帧 0 时整个动画
+    被跳过,keyframe 在帧 0/10 时只剩帧 10。用户在 Blender 从 0 帧起
+    打动画就同步不过去。
+    """
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(0, 0.0), (10, 1.0)], axis=0),
+                 _fcurve('location', [(0, 0.0)], axis=1),
+                 _fcurve('location', [(0, 0.0)], axis=2)]))
+    scene = FakeScene([e])  # frame_start 默认 1,即 Blender 默认
+    payload = serialize_scene(scene, scale=1.0)
+    ch = payload["animations"][0]["bones"]["uE"]["position"]
+    assert len(ch) == 2, "帧 0 与帧 10 都应保留"
+    assert abs(ch[0]["time"]) < 1e-9  # 帧 0 < frame_start → clamp 到 0
+    assert abs(ch[1]["time"] - 9.0 / 24.0) < 1e-3  # (10−1)/24
 
 
 def test_nonzero_rest_position_delta():
@@ -644,11 +665,12 @@ def test_channel_without_keyframes_is_empty():
     assert bones["scale"] == []
 
 
-def test_length_uses_frame_range_not_last_keyframe():
-    """length 用 action.frame_range 而非最后一个采样帧。
+def test_length_follows_scene_frame_range():
+    """length 跟随 Blender 播放范围(scene.frame_start..frame_end),非 keyframe 范围。
 
-    回归:旧实现 length=(frames[-1]−first)/fps,keyframe 到帧 10 但
-    frame_range=(1,40) 时 length 应为 39/24=1.625 而非 9/24=0.375。
+    回归:旧实现 length 用 action.frame_range/keyframe 末帧,Blender 播放范围
+    的起始/结束帧不同步。现在 length = (frame_end−frame_start)/fps,
+    与 Blender 时间轴播放长度一致。
     """
     e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
     e.animation_data = FakeAnimationData(FakeAction(
@@ -656,10 +678,10 @@ def test_length_uses_frame_range_not_last_keyframe():
                  _fcurve('location', [(1, 0.0)], axis=1),
                  _fcurve('location', [(1, 0.0)], axis=2)],
         frame_range=(1, 40)))
-    scene = FakeScene([e])
+    scene = FakeScene([e])  # frame_start=1, frame_end=40
     payload = serialize_scene(scene, scale=1.0)
     length = payload["animations"][0]["length"]
-    assert abs(length - 40.0 / 24.0) < 1e-4  # 末帧 40 / fps(帧号直映)
+    assert abs(length - 39.0 / 24.0) < 1e-4  # (40−1)/24,播放范围
 
 
 def test_rest_frame_uses_scene_frame_start():
@@ -695,9 +717,11 @@ def test_rest_frame_before_first_keyframe():
     scene = FakeScene([e], frame_start=20)
     payload = serialize_scene(scene, scale=1.0)
     ch = payload["animations"][0]["bones"]["uE"]["position"]
-    # 采样帧裁剪到 [20, 40] → 只留帧 30;rest=帧 4(值 5)→ delta = 7−5 = 2 → [-2,0,0]
-    assert len(ch) == 1
-    assert abs(ch[0]["value"][0] - (-2.0)) < 1e-6
+    # keyframe 5 和 30 都保留(不再按 scene.frame range 裁剪);
+    # rest=帧 4(值 5)→ 帧 5 delta 0,帧 30 delta = 7−5 = 2 → [-2,0,0]
+    assert len(ch) == 2
+    assert abs(ch[0]["value"][0]) < 1e-9
+    assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
 
 
 def test_animation_cache_hit_avoids_resampling():
@@ -749,6 +773,32 @@ def test_animation_cache_invalidated_on_keyframe_change():
     assert abs(anim2[1]["value"][0] - (-3.0)) < 1e-6, "新采样值应为 -3(翻 X)"
 
 
+def test_animation_cache_invalidated_on_frame_range_change():
+    """改 Blender 播放范围(frame_start/end)时指纹失效,length 重新采样。
+
+    回归:length 跟随播放范围后,指纹若不含 frame_start/end,改播放长度
+    会命中旧缓存,Blockbench 动画长度不更新。
+    """
+    from blender_addon.serializer import _anim_cache
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 1.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)]))
+    scene = FakeScene([e])
+
+    p1 = serialize_scene(scene, scale=1.0)
+    len1 = p1["animations"][0]["length"]
+    assert abs(len1 - 39.0 / 24.0) < 1e-4  # (40−1)/24,默认播放范围
+
+    # 改播放范围:1..100 → length 应变为 99/24
+    scene.frame_end = 100
+    p2 = serialize_scene(scene, scale=1.0)
+    len2 = p2["animations"][0]["length"]
+    assert abs(len2 - 99.0 / 24.0) < 1e-4, "改播放范围后 length 应更新"
+    assert len(_anim_cache) == 2, "播放范围变化应新增缓存条目"
+
+
 def test_time_mode_normalized_maps_first_frame_to_zero():
     """归一化模式:动画首帧映射到 time 0。"""
     e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
@@ -765,11 +815,11 @@ def test_time_mode_normalized_maps_first_frame_to_zero():
     assert abs(ch[0]["time"]) < 1e-6
     assert abs(ch[1]["time"] - 10.0 / 24.0) < 1e-3
     length = payload["animations"][0]["length"]
-    assert abs(length - 10.0 / 24.0) < 1e-3  # (末帧−首帧)/fps
+    assert abs(length - 39.0 / 24.0) < 1e-3  # 播放范围 (40−1)/fps,与 action 范围无关
 
 
 def test_time_mode_frame_direct_keeps_frame_number():
-    """帧号直映模式(默认):帧 10 → time 10/24,不归一化。"""
+    """帧号直映模式(默认):帧 N 相对播放范围起点 → time (N−frame_start)/24。"""
     e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
     e.animation_data = FakeAnimationData(FakeAction(
         "Move", [_fcurve('location', [(10, 0.0), (20, 1.0)], axis=0),
@@ -779,10 +829,10 @@ def test_time_mode_frame_direct_keeps_frame_number():
     scene = FakeScene([e])
     payload = serialize_scene(scene, scale=1.0, time_mode='frame')
     ch = payload["animations"][0]["bones"]["uE"]["position"]
-    assert abs(ch[0]["time"] - 10.0 / 24.0) < 1e-3
-    assert abs(ch[1]["time"] - 20.0 / 24.0) < 1e-3
+    assert abs(ch[0]["time"] - 9.0 / 24.0) < 1e-3  # (10−1)/24
+    assert abs(ch[1]["time"] - 19.0 / 24.0) < 1e-3  # (20−1)/24
     length = payload["animations"][0]["length"]
-    assert abs(length - 20.0 / 24.0) < 1e-3  # 末帧/fps
+    assert abs(length - 39.0 / 24.0) < 1e-3  # 播放范围 (40−1)/fps
 
 
 def test_time_mode_change_invalidates_cache():
@@ -800,6 +850,6 @@ def test_time_mode_change_invalidates_cache():
     t1 = p1["animations"][0]["bones"]["uE"]["position"][0]["time"]
     p2 = serialize_scene(scene, scale=1.0, time_mode='normalized')
     t2 = p2["animations"][0]["bones"]["uE"]["position"][0]["time"]
-    assert abs(t1 - 10.0 / 24.0) < 1e-3
+    assert abs(t1 - 9.0 / 24.0) < 1e-3  # frame 模式:(10−1)/24
     assert abs(t2) < 1e-6
     assert len(_anim_cache) == 2, "两种模式各占一个缓存条目"

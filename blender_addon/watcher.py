@@ -14,6 +14,9 @@ _timer = None
 _dirty = False
 _retry_attempt = 0
 _retry_timer = None
+# 上次同步时的播放范围;变化时强制触发(改 frame_start/end 的 depsgraph 事件
+# 里 id 是 scene 本身,不是 MESH/EMPTY,会被 _has_relevant_change 过滤)
+_last_frame_range: tuple = None
 
 
 def _has_relevant_change(depsgraph):
@@ -28,10 +31,22 @@ def _has_relevant_change(depsgraph):
     return False
 
 
+def _frame_range_changed(scene) -> bool:
+    """播放范围(frame_start/end)是否与上次同步时不同。"""
+    global _last_frame_range
+    cur = (getattr(scene, "frame_start", None),
+           getattr(scene, "frame_end", None))
+    if cur != _last_frame_range:
+        _last_frame_range = cur
+        return True
+    return False
+
+
 def _on_depsgraph_update(scene, depsgraph):
     if not scene.blockblend_enabled or scene.blockblend_paused:
         return
-    if not _has_relevant_change(depsgraph):
+    # 播放范围变化(动画 length 跟随)或几何/动画变更 → 触发
+    if not _frame_range_changed(scene) and not _has_relevant_change(depsgraph):
         return
     global _dirty
     _dirty = True

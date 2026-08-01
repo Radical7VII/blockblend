@@ -186,36 +186,27 @@ def _local_matrix_scale(obj: Any, ancestor: Any):
         return tuple(s)
 
 
-def _frame_range_lo(scene: Any) -> float:
-    """scene.frame_start,缺失时默认 1。用 None 判断而非 or:frame_start=0 是合法值。"""
-    v = getattr(scene, "frame_start", None)
-    return 1.0 if v is None else float(v)
+def _collect_action_frames(action: Any, obj: Any = None) -> List[float]:
+    """action 全部 keyframe 帧号并集,去重排序。
 
-
-def _frame_range_hi(scene: Any) -> float:
-    """scene.frame_end,缺失时默认 250。"""
-    v = getattr(scene, "frame_end", None)
-    return 250.0 if v is None else float(v)
-
-
-def _collect_action_frames(action: Any, scene: Any, obj: Any = None) -> List[float]:
-    """action 全部 keyframe 帧号并集(限制在 scene.frame range 内),去重排序。"""
+    不做 scene.frame range 裁剪:keyframe 是 action 的固有数据,
+    Blender 默认 frame_start=1,若按它裁剪,帧 0 的 keyframe 会被静默
+    丢弃(动画起点错/整段动画丢失)。action.frame_range 才是权威范围。
+    """
     frames: set = set()
     for fc in _action_fcurves(action, obj):
         if not _fcurve_channel(fc):
             continue
         for kp in getattr(fc, "keyframe_points", []):
-            f = float(kp.co[0])
-            frames.add(f)
-    lo = _frame_range_lo(scene)
-    hi = _frame_range_hi(scene)
-    return sorted(f for f in frames if lo <= f <= hi)
+            frames.add(float(kp.co[0]))
+    return sorted(frames)
 
 
-def _channel_frames(action: Any, channel: str, scene: Any, obj: Any = None) -> List[float]:
-    """指定通道(keyframe 帧号并集(限制在 scene.frame range 内),去重排序。
+def _channel_frames(action: Any, channel: str, obj: Any = None) -> List[float]:
+    """指定通道 keyframe 帧号并集,去重排序。
 
     用于通道独立帧集输出:每个通道只输出该通道有 keyframe 的帧。
+    同样不做 scene.frame range 裁剪(见 _collect_action_frames)。
     """
     frames: set = set()
     for fc in _action_fcurves(action, obj):
@@ -223,9 +214,7 @@ def _channel_frames(action: Any, channel: str, scene: Any, obj: Any = None) -> L
             continue
         for kp in getattr(fc, "keyframe_points", []):
             frames.add(float(kp.co[0]))
-    lo = _frame_range_lo(scene)
-    hi = _frame_range_hi(scene)
-    return sorted(f for f in frames if lo <= f <= hi)
+    return sorted(frames)
 
 
 def _frame_interpolation(action: Any, channel: str, frame: float, obj: Any = None) -> str:
@@ -252,12 +241,15 @@ def _anim_fingerprint(scene: Any, scale: float, fps: float,
                       time_mode: str) -> tuple:
     """动画输出的只读指纹(不 frame_set,无副作用)。
 
-    覆盖所有影响 animations 输出的因素:scale/fps/帧范围/action 结构
+    覆盖所有影响 animations 输出的因素:scale/fps/时间模式/播放范围
+    (scene.frame_start/end 决定 length 与 keyframe time 偏移)/action 结构
     (frame_range/use_cyclic/fcurves 的 keyframe 帧-值-插值)/绑定对象 bone_id
-    /时间模式。任一变化(编辑 keyframe、加删 action、改循环、改 ID、
-    切时间模式)指纹即变。纯几何变更(旋转/移动未插帧的物体)不影响指纹。
+    /被忽略 mesh 数。任一变化(编辑 keyframe、加删 action、改循环、改 ID、
+    切时间模式、改播放范围)指纹即变。纯几何变更(旋转/移动未插帧的物体)
+    不影响指纹。
     """
     parts: List = [float(scale), float(fps), time_mode, ignored_mesh]
+    # 播放范围参与 length(跟随起始/结束帧)与 frame 模式 keyframe time 偏移
     parts.append(float(getattr(scene, "frame_start", 1) or 1))
     parts.append(float(getattr(scene, "frame_end", 250) or 250))
     for action_name in sorted(by_action):
@@ -341,7 +333,7 @@ def serialize_animations(scene: Any, scale: float = 16.0,
             action = _action_of(entries[0][0])
             if action is None:
                 continue
-            frames = _collect_action_frames(action, scene, entries[0][0])
+            frames = _collect_action_frames(action, entries[0][0])
             if not frames:
                 continue
             frame_range = getattr(action, "frame_range", None)
@@ -398,14 +390,15 @@ def serialize_animations(scene: Any, scale: float = 16.0,
             for obj, bid in entries:
                 chans: Dict[str, list] = {"rotation": [], "position": [], "scale": []}
                 for channel in ("rotation", "position", "scale"):
-                    for f in _channel_frames(action, channel, scene, entries[0][0]):
+                    for f in _channel_frames(action, channel, entries[0][0]):
                         interp = _frame_interpolation(action, channel, f, entries[0][0])
                         val = per_bone[bid][channel][f]
                         if time_mode == 'normalized':
                             t = (f - first) / fps
                         else:
-                            # 帧号直映:Blender 帧 N 对应 Blockbench 帧 N
-                            t = f / fps
+                            # 帧号直映:Blender 帧 N 对应 Blockbench 帧 N,
+                            # 相对播放范围起点偏移,负帧(帧 0 < frame_start)clamp 到 0
+                            t = max(f - scene.frame_start, 0.0) / fps
                         chans[channel].append({
                             "time": round(t, 4),
                             "value": [round(v, 4) for v in val],
@@ -414,12 +407,11 @@ def serialize_animations(scene: Any, scale: float = 16.0,
                 bones_out[bid] = chans
 
             use_cyclic = bool(getattr(action, "use_cyclic", False))
-            # length 覆盖到 action 末帧;帧号直映用末帧/fps,归一化用 (末帧−首帧)/fps
-            if time_mode == 'normalized':
-                length = (float(frame_range[1]) - first) / fps if frame_range \
-                    else (frames[-1] - first) / fps
-            else:
-                length = float(frame_range[1]) / fps if frame_range else frames[-1] / fps
+            # 播放长度跟随 Blender 时间轴起始/结束帧(scene.frame_start..frame_end),
+            # 两种模式统一;keyframe time 已相对播放范围起点偏移,首帧映射到 0
+            lo = float(getattr(scene, "frame_start", 1) or 1)
+            hi = float(getattr(scene, "frame_end", 250) or 250)
+            length = max(hi - lo, 0.0) / fps
             animations.append({
                 "id": action_name,
                 "name": action_name,

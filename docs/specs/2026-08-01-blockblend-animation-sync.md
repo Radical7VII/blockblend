@@ -101,12 +101,12 @@
 
 - `animations`：完整动画集合（全量快照）。无动画时为空数组 `[]`。
 - `id` / `name`：action 名。Blender data-block 名全局唯一，重命名 action = 删旧建新。
-- `length`：动画时长（秒），`(action.frame_range 末帧 − 首帧) / fps`。非负（`minimum: 0`）。
+- `length`：动画时长（秒），`(scene.frame_end − scene.frame_start) / fps`——跟随 Blender 时间轴播放范围（起始/结束帧），非 keyframe 覆盖范围。非负（`minimum: 0`）。
 - `loop`：`'loop'`（use_cyclic）或 `'once'`。
 - `fps`：场景 `scene.render.fps`，供 Blockbench 端展示/换算参考。正数（`exclusiveMinimum: 0`）。
 - `bones`：**按 bone_id 分组**的通道字典。key：bone id（即一期 bones 数组中的 id，`bb_root` 或 Empty 的 blockblend_id）；value：`rotation` / `position` / `scale` 三个通道数组。
 - 通道数组：每项为 keyframe `{ time, value, interpolation }`。
-  - `time`：秒，`frame / fps`（帧号直映：Blender 帧 N 对应 Blockbench 帧 N，不减去首帧偏移）。
+  - `time`：秒。`frame` 模式 = `max(frame − scene.frame_start, 0) / fps`（相对播放范围起点偏移，负帧 clamp 到 0）；`normalized` 模式 = `(frame − 首帧) / fps`。
   - `value`：`[x, y, z]`，**相对 rest pose 的 delta**（mcblend 语义），已套 `[-x, z, y]` 映射与 scale 换算。
   - `interpolation`：`'linear' | 'step' | 'catmullrom'`。
 - 某一通道无 keyframe 时为空数组 `[]`。**三通道（rotation/position/scale）必填**（serializer 始终输出三通道，Blockbench 端按必填处理，不兼容缺失）。
@@ -139,7 +139,7 @@ Bedrock 动画的 bone 通道值是**相对模型静止姿态的偏移**，不�
 
 不解析 fcurve 的贝塞尔曲线数学：
 
-1. 收集 action 下所有 fcurve 的 keyframe 帧号并集（只保留 `scene.frame_start..frame_end` 内），去重排序。
+1. 收集 action 下所有 fcurve 的 keyframe 帧号并集，去重排序（**不做 scene.frame range 裁剪**：keyframe 是 action 固有数据，Blender 默认 frame_start=1 会吞掉帧 0 的 keyframe；action.frame_range 才是权威范围）。
 2. 采样 rest pose：`frame_set(rest_frame)`，`rest_frame = max(first − 1, 0)`，`first = min(frame_range[0], 首 keyframe 帧)`——动画开始前的静止帧。**scene.frame_start 不参与 rest 采样**：frame_set 任意帧 Blender 均允许，fcurve 在首 keyframe 前取首 keyframe 值（静止）；若用 `frame_start − 1` 会把 rest 帧推进动画区间，取到插值而非静止姿态（实现时已实测修正，见实现计划快照 #7）。
 3. 对每个 keyframe 帧 `frame_set(frame, subframe)`，重采样每个绑定 Empty 的局部矩阵，套 §5 映射，再套 §5.1 delta。
 4. 帧间过渡由 Blockbench 的 interpolation 字段决定，Blender 引擎的插值在采样点已被正确计算。
@@ -158,10 +158,10 @@ Bedrock 动画的 bone 通道值是**相对模型静止姿态的偏移**，不�
 
 面板「时间模式」开关控制两种映射：
 
-- `'frame'`（默认，帧号直映）：`time = frame / fps`，**Blender 帧号直接映射 Blockbench 帧号，不减去首帧偏移**（帧 0→0、帧 1→1/fps）。Blockbench 时间轴按 fps 显示帧号时，Blender 帧 N 即 Blockbench 帧 N。
+- `'frame'`（默认，帧号直映）：`time = max(frame − scene.frame_start, 0) / fps`，**相对 Blender 播放范围起点偏移**（帧 < frame_start 时 clamp 到 0，保住帧 0 keyframe）。Blockbench 时间轴按 fps 显示帧号时，Blender 播放范围首帧即 Blockbench 帧 0。
 - `'normalized'`（时间归一化）：`time = (frame − 首帧) / fps`，动画首帧映射到 0。
 
-- `length`：`frame` 模式 = 末帧/fps；`normalized` 模式 = (末帧−首帧)/fps。
+- `length`：**两种模式统一 = (scene.frame_end − scene.frame_start) / fps**，跟随 Blender 时间轴播放长度（起始/结束帧同步）。
 - 小数精度：固定 4 位小数（round），避免 JSON 浮点抖动导致 diff 误判。
 - rest pose 采样帧不受模式影响：`rest_frame = max(first − 1, 0)`，first = min(frame_range 首帧, 首 keyframe 帧)。
 - 模式属于动画指纹的一部分：切换模式触发重新采样（不依赖缓存）。
