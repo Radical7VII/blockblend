@@ -165,6 +165,7 @@ Blender 与 Blockbench 都是右手系，但「朝上」的轴不同（Blender Z
 
 - `1 Blender unit = 1 block`。Bedrock 的 `size` 字段接受小数，首期**不强制取整**，保留几何精度。
 - 若用户希望像素对齐，可在后续版本加「取整」开关。
+  > **2026-08-01 判定：不做。** 取整属破坏性精度操作（Blender 1.3m → 42px 与源几何不一致），与「保留几何精度」的默认设计冲突；像素对齐是建模习惯，应由用户在 Blockbench 侧处理。见 `docs/plans/2026-08-01-blockblend-phase1-gaps.md` 更正说明。
 
 ## 6. Blender add-on 设计
 

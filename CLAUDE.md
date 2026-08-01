@@ -58,6 +58,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 | 实现踩过的坑（改前必看） | spec §13 |
 | 安装与使用 | `README.md` |
 | 任务拆分历史 | `docs/plans/2026-07-30-blockblend.md`（已执行，顶部有差异说明） |
+| 一期缺口优化（2026-08：稳定 id / 自动重试 / 错误诊断） | `docs/plans/2026-08-01-blockblend-phase1-gaps.md` |
 
 ## 第一期范围
 

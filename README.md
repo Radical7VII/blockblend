@@ -71,7 +71,7 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 5. 暂停开关——勾选后操作不影响 Blockbench
 6. 多 cube——不同位置/尺寸都正确
 
-自动化测试：Python 19 + TypeScript 7，全部通过。
+自动化测试：Python 30 + TypeScript 7，全部通过。
 
 ## 已知限制
 
