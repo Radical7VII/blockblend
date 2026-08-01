@@ -5,35 +5,41 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 ## 硬边界（违反就是 bug）
 
 - **Blender 端访问 bpy 数据必须在主线程**。序列化在主线程完成后，把纯 dict 丢给子线程发送。见 `watcher.py`。
-- **Blender `bpy.types.Object` 没有 `.uuid`**。用 `obj.as_pointer()`（会话内稳定）。见 `serializer.py:_obj_id`。
+- **Blender `bpy.types.Object` 没有 `.uuid`**。对象 id 由插件自动生成 uuid 并写回 `blockblend_id`（随 .blend 跨会话持久，无需人工干预）；序列化时仅当为空才写，值不变不写（避免多余 RNA 更新事件）。见 `serializer.py:_obj_id`。
 - **Blender add-on `__init__.py` 子模块 import 必须延迟到 `register()` 内部**。顶层 `from . import props` 会拉入 `bpy`，破坏离线 pytest。
 - **Blockbench Cube 更新必须用 `cube.extend({...})` + `Canvas.updateAll()`**。逐属性赋值不触发 mesh 重建。
 - **AddonPreferences 属性必须类内注解声明**（`port: bpy.props.IntProperty(...)`）。运行时赋值不生效，读回 `_PropertyDeferred`。低频设置（端口/缩放/防抖）在 Preferences > Add-ons 操作，面板只留高频控件。
-- **坐标映射 `[-x, z, y]`**（位置/方向向量）。纯 swap 会镜像。size 不翻号（长度）。见 `coord.py`。
+- **坐标映射与 mcblend 同步（用户决策）**：位置/向量 `[x, z, y]` 纯 swap **不翻号**；旋转 Blender 分量 = `(rad(rx), rad(rz), -rad(ry))`（swap + 翻 Y），rotation_mode='XZY'；size 不翻号（长度）。见 `coord.py`。⚠️ 该组合在 Blender 预览中是引擎镜像（mcblend 同款：写文件给引擎解析）；旧版曾用 `[-x,z,y]` 翻 X 追求预览一致，用户明确废弃。
+- **pivot 恒为绝对坐标（相对模型根）**——BB/Bedrock 语义（group.origin/cube.origin 直接是绝对值）。Blender 端位置存储也用 mcblend keep-transform：location = 绝对 pivot，parent 时 `matrix_parent_inverse = parent.matrix_world.inverted()` 抵消父变换（子世界 = 绝对 pivot，父旋转变化时子跟随）。见 `importer.py:_parent_bone`。
 - **Blockbench 端格式必须是 Bedrock**（`Format.id === 'bedrock'`）。否则跳过应用。
 - **`requireNativeModule('net')` 仅 desktop 版可用**。加载时检测，web 版提示。
 - **动画 keyframe 帧号不做 scene.frame range 裁剪**：Blender 默认 frame_start=1，按它裁剪会把帧 0 的 keyframe 吞掉（动画整个丢失）。scene 播放范围只决定 length 与 time 偏移，见 `serializer.py`。
 - **动画 length 跟随播放范围**：`length = (frame_end−frame_start)/fps`。改 Blender 播放范围后，动画指纹必须含 frame_start/end，且 watcher 要识别播放范围变化（depsgraph 更新里 scene id 是 type None，会被 MESH/EMPTY 过滤吞掉）——两层都漏过，导致「改长度 BB 不动」。
+- **反向同步（BB → BL）动画 keyframe 值是相对 rest pose 的 delta**（Blockbench 源码验证：播放 tick 先 `showDefaultPose` 复位到静态姿态、再 `bone.rotation += keyframe 值`）。Blender 端 fcurve 值 = 静态 rest + 映射(delta)（逐轴加减/乘）；直接抄绝对值会在 rest 非零时 double 叠加。见 `docs/specs/2026-08-01-blockblend-reverse-sync.md` §5.2。
+- **Blender 5.x 禁止对 RNA 数据块任意属性赋值**：action 身份存自定义属性必须走 item 语法 `action['blockblend_id'] = id`。且 **Blender 5.x Action 无 `.fcurves`**（keyframe 在 action slots），读写 fcurve 必须经 importer 的 `_fcurves_for` 兼容层（`bpy_extras.anim_utils.action_get_channelbag_for_slot`）。
+- **mesh.from_pydata 是追加语义**：重建 cube 网格前必须 `mesh.clear_geometry()`，否则顶点叠加。
+- **BB 端 snapshot id 优先 applier 反查**（Blender 上次推送的 payload id），回退 Group/Cube/Animation 的 uuid——否则经 Blender 推送过的工程拉回再推送会在 BB 端产生重复节点。**applier 应用 payload 时同样有 uuid 回退**（`indexUuidBones/indexUuidCubes` 全树索引，查找顺序「本会话表 → uuid 索引 → 新建」）：BB 原生工程 / 插件重启后推送，按 uuid 复用既有节点，不会复制一份（否则每次同步都重复）。
+- **反向拉取的模型结构**：bb_root 合成根不建对象（Blender 侧顶层 bone/cube 无 parent，直接是场景级对象）；cube 带纹理时重建网格只保留 BB enabled 面，并写 UV 层（角映射查表 `_FACE_UV_CORNERS`，推导自 Blockbench `CubeFace.UVToLocal` 渲染语义，BB v 向下 → Blender v 向上翻转；face.rotation 应用角旋转）+ 材质（名保留，不含位图）。size 有负分量（BB 镜像）时面翻转。见 `importer.py`。
 
 ## 坐标系（最容易改错的地方）
 
-Blender 右手系 Z-up → Blockbench 右手系 Y-up。为保持视觉一致翻 X：
+Blender 右手系 Z-up → Blockbench 右手系 Y-up。映射与 mcblend 同步（swap + 旋转翻 Y）：
 
 | Blender (x, y, z) | Blockbench |
 |---|---|
-| 位置/方向向量 | `[-x, z, y]` |
-| rotation（XYZ 欧拉弧度）| `[-deg(bx), deg(bz), deg(by)]` |
+| 位置/方向向量 | `[x, z, y]`（swap，不翻号） |
+| rotation（XYZ 欧拉弧度）| `[deg(bx), -deg(bz), deg(by)]` |
 | size（dimensions）| `[dx, dz, dy]` 不翻号 |
 
-mcblend 用纯 swap 是因为它写文件给引擎、不在乎预览镜像。我们要求预览一致，必须翻一个轴。详见 spec §5。
+映射与 mcblend 完全同步（含其引擎镜像语义）：mcblend 写文件给引擎解析（引擎自带补偿），我们导入/同步也照 mcblend，用户明确要求。详见 spec §5。
 
 ## 常用命令
 
 ```bash
-# Python 测试（57 个，无需 Blender）
+# Python 测试（111 个，无需 Blender）
 .venv/bin/python -m pytest tests/
 
-# TS 测试（19 个，无需 Blockbench）
+# TS 测试（34 个，无需 Blockbench）
 cd blockbench_plugin && node --test *.test.ts
 
 # 构建 Blockbench 插件 → dist/blockblend.js
@@ -59,6 +65,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 |---|---|
 | 设计全貌、坐标推导、协议字段 | `docs/specs/2026-07-30-blockblend-design.md` |
 | 动画同步 spec（采样/rest delta/插值/时间模式/播放范围） | `docs/specs/2026-08-01-blockblend-animation-sync.md` |
+| 反向同步 spec（BB → BL 拉取、rest delta 双向、id 反查、合并语义） | `docs/specs/2026-08-01-blockblend-reverse-sync.md` |
 | 实现踩过的坑（改前必看） | spec §13（一期）/ 动画 spec §5-§6（二期） |
 | 安装与使用 | `README.md` |
 | 任务拆分历史 | `docs/plans/2026-07-30-blockblend.md`（已执行，顶部有差异说明） |
@@ -68,4 +75,5 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 
 一期：Blender → Blockbench 单向实时几何同步（cube/bone 增删改、变换、重命名、稳定 id、断连自动重试）。
 二期：Empty 动画同步（action → Animation + Keyframe，采样式导出 + rest delta + 插值映射 + 时间模式 + 播放范围跟随）。
-未做：贴图/UV、反向同步（Blockbench → Blender）、NLA 多轨道、多会话。改这些属于新一期。
+三期：反向同步（Blockbench → Blender）：面板「同步到 Blender」拉取 BB 工程全量快照（bones/cubes/animations）按 id 合并进当前场景，BB 为权威源；动画 keyframe delta → fcurve（rest + delta），id 经 applier 反查双向一致；bone 组 → Empty（顶层无 parent）、cube 带纹理时还原每面 UV 层与材质名、跳过 enabled=false 面、负尺寸翻转面。见 `docs/specs/2026-08-01-blockblend-reverse-sync.md`。
+未做：纹理位图随快照传输（材质名 + UV 已还原，贴图需用户手动指定）、双向自动同步（BB 编辑实时推 BL）、NLA 多轨道、多会话。改这些属于新一期。
