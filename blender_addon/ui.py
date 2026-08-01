@@ -158,23 +158,25 @@ class BlockBlendImportOperator(bpy.types.Operator):
     def execute(self, context):
         scene = context.scene
         from datetime import datetime
-        from .loader import load_model_payload
-        from .importer import apply_snapshot
-        prefs = _prefs()
-        scale = prefs.blockblend_scale if prefs is not None else 16.0
+        from .loader import load_geometry_dict
+        from .mcimport import import_model
 
-        payload, error = load_model_payload(self.filepath)
-        if payload is None:
+        geometry, error = load_geometry_dict(self.filepath)
+        if geometry is None:
             scene.blockblend_last_error = f"导入失败: {error}"
             self.report({'ERROR'}, f"导入失败: {error}")
             return {'CANCELLED'}
 
-        stats, warnings = apply_snapshot(scene, payload, scale)
+        try:
+            warnings, root = import_model(geometry, "", context)
+        except Exception as e:
+            scene.blockblend_last_error = f"导入失败: {e}"
+            self.report({'ERROR'}, f"导入失败: {e}")
+            return {'CANCELLED'}
         scene.blockblend_status = "已连接"
         scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
         scene.blockblend_last_error = "; ".join(warnings) if warnings else ""
-        summary = (f"已导入: bones {stats['bones']}, cubes {stats['cubes']}, "
-                   f"动画 {stats['animations']}, 删除 {stats['deleted']}")
+        summary = f"已导入: {root.name}（{len(root.children)} 个顶层对象，警告 {len(warnings)}）"
         self.report({'INFO'}, summary)
         return {'FINISHED'}
 
