@@ -27,8 +27,14 @@ class Applier {
     this.boneNodes = {}; this.cubeNodes = {};
   }
 
-  apply(payload: SyncPayload): { ok: boolean; applied: { bones: number; cubes: number } } {
-    if (!this.ensureBedrock()) return { ok: false, applied: { bones: 0, cubes: 0 } };
+  apply(payload: SyncPayload): { ok: boolean; error?: string; applied: { bones: number; cubes: number } } {
+    if (!this.ensureBedrock()) {
+      return {
+        ok: false,
+        error: '当前项目格式不是 Bedrock，请在 Blockbench 切换到 Bedrock 格式',
+        applied: { bones: 0, cubes: 0 },
+      };
+    }
     const diff = computeDiff(this.lastPayload, payload);
     Undo.initEdit({ outliner: true, elements: Cube.all, selection: true });
     try {
@@ -47,7 +53,8 @@ class Applier {
       };
     } catch (e) {
       Undo.cancelEdit();
-      return { ok: false, applied: { bones: 0, cubes: 0 } };
+      const msg = e instanceof Error ? e.message : String(e);
+      return { ok: false, error: msg, applied: { bones: 0, cubes: 0 } };
     }
   }
 
