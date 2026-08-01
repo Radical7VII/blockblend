@@ -1,7 +1,7 @@
 import math
 from blender_addon.coord import (
     to_bb_vec, pivot_from_translation, rotation_from_blender_euler,
-    cube_origin_from_pivot_size, cube_size_from_dims,
+    cube_origin_from_pivot_size, cube_size_from_dims, rotation_delta_near,
 )
 
 
@@ -65,28 +65,42 @@ def test_cube_size_applies_scale():
 
 def test_rotation_delta_near_wraps_360():
     """pose 350°、rest 10° → delta 应 -20°(就近),不是 340°。"""
-    from blender_addon.coord import rotation_delta_near
     d = rotation_delta_near((350.0, 0.0, 0.0), (10.0, 0.0, 0.0))
     assert abs(d[0] - (-20.0)) < 1e-6
 
 
 def test_rotation_delta_near_simple():
     """pose 45°、rest 10° → delta 35°。"""
-    from blender_addon.coord import rotation_delta_near
     d = rotation_delta_near((45.0, 0.0, 0.0), (10.0, 0.0, 0.0))
     assert abs(d[0] - 35.0) < 1e-6
 
 
 def test_rotation_delta_near_no_wrap_needed():
     """负向小角度无需缠绕。"""
-    from blender_addon.coord import rotation_delta_near
     d = rotation_delta_near((-5.0, 0.0, 0.0), (0.0, 0.0, 0.0))
     assert abs(d[0] - (-5.0)) < 1e-6
 
 
 def test_rotation_delta_near_multi_axis():
     """多轴各自就近。"""
-    from blender_addon.coord import rotation_delta_near
     d = rotation_delta_near((350.0, 190.0, 0.0), (0.0, 0.0, 0.0))
     assert abs(d[0] - (-10.0)) < 1e-6
     assert abs(d[1] - (-170.0)) < 1e-6
+
+
+def test_rotation_delta_near_boundary_180():
+    """d=±180 时取 −180(等价表示,钉住实际行为)。"""
+    d = rotation_delta_near((180.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    assert abs(d[0] - (-180.0)) < 1e-9
+
+
+def test_rotation_delta_near_identity():
+    """pose == rest → 全 0。"""
+    d = rotation_delta_near((30.0, -45.0, 90.0), (30.0, -45.0, 90.0))
+    assert all(abs(v) < 1e-9 for v in d)
+
+
+def test_rotation_delta_near_full_turn():
+    """单圈以上缠绕:pose 370°、rest 10° → 0°。"""
+    d = rotation_delta_near((370.0, 0.0, 0.0), (10.0, 0.0, 0.0))
+    assert abs(d[0]) < 1e-9
