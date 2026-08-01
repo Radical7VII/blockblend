@@ -1,7 +1,8 @@
 """N 面板「BlockBlend」。
 
-布局：主开关（同行紧凑）→ 端口/缩放/防抖平铺 → 状态框（含立即同步）
+布局：主开关（同行紧凑）→ 状态框（含立即同步）
 → 选中对象（仅选中时显示）。控件量小，不做折叠。
+端口/缩放/防抖在偏好设置（Preferences > Add-ons > BlockBlend）。
 """
 import bpy
 
@@ -24,11 +25,7 @@ class BlockBlendPanel(bpy.types.Panel):
         sub.enabled = scene.blockblend_enabled
         sub.prop(scene, "blockblend_paused", toggle=True)
 
-        # 连接与换算：端口 / 缩放 / 防抖
-        layout.prop(scene, "blockblend_port")
-        layout.prop(scene, "blockblend_scale")
-        layout.prop(scene, "blockblend_debounce_ms")
-
+        # 连接：端口在偏好设置
         # 状态框：状态 + 立即同步同行，错误 tooltip 全量
         box = layout.box()
         row = box.row()

@@ -43,7 +43,7 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 ## 使用
 
 1. 两端都打开并加载插件。
-2. Blender N 面板 BlockBlend：设置端口（默认 32456，需与 Blockbench 一致），勾选「启用同步」。
+2. Blender N 面板 BlockBlend：勾选「启用同步」（端口/缩放/防抖在 偏好设置 > Add-ons > BlockBlend；默认端口 32456 需与 Blockbench 一致）。
 3. 在 Blender 中建模：Add > Mesh > Cube（同步为 Blockbench cube），Add > Empty（同步为 bone/Group）。把 Cube parent 到 Empty 可建立 bone 层级。
 4. 拖动、旋转、缩放、增删、重命名——Blockbench 实时跟随。
 5. **动画同步**：给 Empty 添加关键帧动画（选中 Empty → 按 I 插入 location/rotation/scale keyframe），开启同步后 Blockbench 出现同名 Animation，可在 Blockbench 动画模式播放/编辑。
@@ -51,11 +51,14 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 ### 面板控件
 
 - **启用同步 / 暂停**：同行开关。未勾选启用时「暂停」置灰；暂停时不序列化、不发送，编辑不影响 Blockbench。
-- **端口**：HTTP 端口，需与 Blockbench 插件一致。
-- **缩放**：Blender unit → block 比例，默认 16.0（1 Blender unit = 16px = 1 格）。
-- **防抖(ms)**：操作后等待多久再推送，默认 80。
 - **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因，悬停 tooltip 看全量）；框内「立即同步」手动触发一次全量推送（断连恢复已由自动重试接管）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **选中对象（仅选中时显示）**：BlockBlend ID 编辑 + 「生成随机 ID」。留空 = 会话内指针 id（重开文件会变）；设置/修改 id 后会自动推送，Blockbench 端按新 id 重建该对象。
+
+### 偏好设置（Preferences > Add-ons > BlockBlend）
+
+- **端口**：HTTP 端口，需与 Blockbench 插件一致，默认 32456。
+- **缩放**：Blender unit → block 比例，默认 16.0（1 Blender unit = 16px = 1 格）。
+- **防抖(ms)**：操作后等待多久再推送，默认 80。
 
 ## 验证状态（第一期）
 
