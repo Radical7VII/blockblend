@@ -135,6 +135,36 @@ def _apply_rot_inv(vec: Any, matrix: Any):
     return (nx, ny, nz)
 
 
+def _local_matrix_scale(obj: Any, ancestor: Any):
+    """返回 obj 相对 ancestor 的局部 scale 分量 (sx, sy, sz)。
+
+    动画 scale 通道必须用矩阵 scale 而非 obj.dimensions：Empty 的
+    dimensions 恒为 (0,0,0)（bound_box 全零），scale 动画会静默丢失。
+    mcblend 同款（get_local_matrix().to_scale()）。
+    """
+    if ancestor is None:
+        rel = obj.matrix_world
+    else:
+        rel = obj.matrix_world @ ancestor.matrix_world.inverted()
+    s = rel.to_scale()
+    try:
+        return (s[0], s[1], s[2])
+    except TypeError:
+        return tuple(s)
+
+
+def _frame_range_lo(scene: Any) -> float:
+    """scene.frame_start,缺失时默认 1。用 None 判断而非 or:frame_start=0 是合法值。"""
+    v = getattr(scene, "frame_start", None)
+    return 1.0 if v is None else float(v)
+
+
+def _frame_range_hi(scene: Any) -> float:
+    """scene.frame_end,缺失时默认 250。"""
+    v = getattr(scene, "frame_end", None)
+    return 250.0 if v is None else float(v)
+
+
 def _collect_action_frames(action: Any, scene: Any) -> List[float]:
     """action 全部 keyframe 帧号并集(限制在 scene.frame range 内),去重排序。"""
     frames: set = set()
@@ -144,8 +174,24 @@ def _collect_action_frames(action: Any, scene: Any) -> List[float]:
         for kp in getattr(fc, "keyframe_points", []):
             f = float(kp.co[0])
             frames.add(f)
-    lo = getattr(scene, "frame_start", None) or 1
-    hi = getattr(scene, "frame_end", None) or 250
+    lo = _frame_range_lo(scene)
+    hi = _frame_range_hi(scene)
+    return sorted(f for f in frames if lo <= f <= hi)
+
+
+def _channel_frames(action: Any, channel: str, scene: Any) -> List[float]:
+    """指定通道(keyframe 帧号并集(限制在 scene.frame range 内),去重排序。
+
+    用于通道独立帧集输出:每个通道只输出该通道有 keyframe 的帧。
+    """
+    frames: set = set()
+    for fc in getattr(action, "fcurves", []):
+        if _fcurve_channel(fc) != channel:
+            continue
+        for kp in getattr(fc, "keyframe_points", []):
+            frames.add(float(kp.co[0]))
+    lo = _frame_range_lo(scene)
+    hi = _frame_range_hi(scene)
     return sorted(f for f in frames if lo <= f <= hi)
 
 
@@ -168,14 +214,14 @@ def _frame_interpolation(action: Any, channel: str, frame: float) -> str:
     return "linear"
 
 
-def serialize_animations(scene: Any, scale: float = 16.0):
+def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
     """序列化场景中 Empty 的动画为 animations 数组。
 
     采样式导出(mcblend 同款):
     1. 按 action 名分组(共享 action 合并为一个 animation)。
     2. rest pose:frame_set(首帧−1)采样每个 Empty 的局部变换(动画开始前静止)。
     3. 逐 keyframe 帧 frame_set 重采样,相对 rest 算 delta,套 [-x,z,y] 映射。
-    4. 通道独立帧集:每个通道只输出该通道有 keyframe 的帧。
+    4. 通道独立帧集:每个通道只输出该通道有 keyframe 的帧(spec §4.3)。
 
     返回 (animations_list, ignored_mesh_count)。
     """
@@ -212,19 +258,32 @@ def serialize_animations(scene: Any, scale: float = 16.0):
             if not frames:
                 continue
             frame_range = getattr(action, "frame_range", None)
-            first = float(frame_range[0]) if frame_range else frames[0]
+            # 动画起点取两者较小:frame_range 首帧可能大于实际 keyframe 帧
+            # (如 keyframe 在帧 0、frame_range=(1,40) 时起点应为 0)
+            first = min(
+                float(frame_range[0]) if frame_range else frames[0],
+                frames[0])
+            # rest 帧必须在动画时间轴之前(≤ 首 keyframe 帧−1),否则会取到
+            # 插值而非静止值。frame_start 不参与:frame_set 任意帧 Blender
+            # 均允许,fcurve 在首 keyframe 前取首值(静止)。
             rest_frame = max(first - 1, 0)
 
-            # rest pose:每个 Empty 的 (pivot, rot, size)
+            # 每个 Empty 的 ancestor 在动画评估期间静态,帧循环外缓存一次
+            anc_cache: Dict[str, Any] = {}
+            for obj, bid in entries:
+                anc_cache[bid] = _find_empty_ancestor(obj)
+
+            # rest pose:每个 Empty 的 (pivot, rot, scale)
             scene.frame_set(rest_frame)
             rest: Dict[str, tuple] = {}
             for obj, bid in entries:
-                ancestor = _find_empty_ancestor(obj)
-                t, e, d = _local_matrix_parts(obj, ancestor)
+                ancestor = anc_cache[bid]
+                t, e, _ = _local_matrix_parts(obj, ancestor)
+                s = _local_matrix_scale(obj, ancestor)
                 rest[bid] = (
                     coord.pivot_from_translation(t, scale),
                     coord.rotation_from_xzy_euler(e),
-                    coord.cube_size_from_dims(d, scale),
+                    coord.cube_size_from_dims(s, scale),
                 )
 
             # 逐帧采样,按 bid 索引缓存(共享 action 多对象互不覆盖)
@@ -234,22 +293,24 @@ def serialize_animations(scene: Any, scale: float = 16.0):
             for f in frames:
                 scene.frame_set(f)
                 for obj, bid in entries:
-                    ancestor = _find_empty_ancestor(obj)
-                    t, e, d = _local_matrix_parts(obj, ancestor)
+                    ancestor = anc_cache[bid]
+                    t, e, _ = _local_matrix_parts(obj, ancestor)
+                    s = _local_matrix_scale(obj, ancestor)
                     pivot = coord.pivot_from_translation(t, scale)
                     rot = coord.rotation_from_xzy_euler(e)
-                    size = coord.cube_size_from_dims(d, scale)
+                    size = coord.cube_size_from_dims(s, scale)
                     rp, rr, rs = rest[bid]
                     per_bone[bid]["rotation"][f] = coord.rotation_delta_near(rot, rr)
                     per_bone[bid]["position"][f] = [pivot[i] - rp[i] for i in range(3)]
                     per_bone[bid]["scale"][f] = [
                         size[i] / rs[i] if rs[i] else 1.0 for i in range(3)]
 
+            # 通道独立帧集:每个通道只输出该通道有 keyframe 的帧(spec §4.3)
             bones_out: Dict[str, Dict[str, list]] = {}
             for obj, bid in entries:
                 chans: Dict[str, list] = {"rotation": [], "position": [], "scale": []}
                 for channel in ("rotation", "position", "scale"):
-                    for f in frames:
+                    for f in _channel_frames(action, channel, scene):
                         interp = _frame_interpolation(action, channel, f)
                         val = per_bone[bid][channel][f]
                         chans[channel].append({
@@ -260,10 +321,15 @@ def serialize_animations(scene: Any, scale: float = 16.0):
                 bones_out[bid] = chans
 
             use_cyclic = bool(getattr(action, "use_cyclic", False))
+            # length 用 action.frame_range(spec §4.3),非最后一个采样帧
+            if frame_range:
+                length = (float(frame_range[1]) - first) / fps
+            else:
+                length = (frames[-1] - first) / fps
             animations.append({
                 "id": action_name,
                 "name": action_name,
-                "length": round((frames[-1] - first) / fps, 4),
+                "length": round(length, 4),
                 "loop": "loop" if use_cyclic else "once",
                 "fps": fps,
                 "bones": bones_out,

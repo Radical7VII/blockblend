@@ -140,7 +140,7 @@ Bedrock 动画的 bone 通道值是**相对模型静止姿态的偏移**，不�
 不解析 fcurve 的贝塞尔曲线数学：
 
 1. 收集 action 下所有 fcurve 的 keyframe 帧号并集（只保留 `scene.frame_start..frame_end` 内），去重排序。
-2. 采样 rest pose：`frame_set(rest_frame)`，`rest_frame = max(action 首帧 − 1, scene.frame_start − 1)`，即动画开始前的静止帧（Blender 帧从 1 起，`frame 0` 恒为静止态；action 首帧若恰为 0 则取 −1 无意义，用 0）。
+2. 采样 rest pose：`frame_set(rest_frame)`，`rest_frame = max(first − 1, 0)`，`first = min(frame_range[0], 首 keyframe 帧)`——动画开始前的静止帧。**scene.frame_start 不参与 rest 采样**：frame_set 任意帧 Blender 均允许，fcurve 在首 keyframe 前取首 keyframe 值（静止）；若用 `frame_start − 1` 会把 rest 帧推进动画区间，取到插值而非静止姿态（实现时已实测修正，见实现计划快照 #7）。
 3. 对每个 keyframe 帧 `frame_set(frame, subframe)`，重采样每个绑定 Empty 的局部矩阵，套 §5 映射，再套 §5.1 delta。
 4. 帧间过渡由 Blockbench 的 interpolation 字段决定，Blender 引擎的插值在采样点已被正确计算。
 

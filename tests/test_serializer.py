@@ -43,8 +43,8 @@ def _transl(t):
     return m
 
 
-def _from_t_euler(translation, eul_xyz):
-    """由 translation 和 XYZ 分量欧拉合成 4x4（旋转按 X→Y→Z 顺序）。
+def _from_t_euler(translation, eul_xyz, scale_xyz=(1.0, 1.0, 1.0)):
+    """由 translation、XYZ 分量欧拉、scale 合成 4x4（旋转按 X→Y→Z 顺序）。
 
     serializer 调用的是 to_euler('XZY')，但 mathutils 的 Matrix.to_euler(order)
     与构造顺序无关——它从旋转矩阵反解出指定 order 的分量。这里我们只需要：
@@ -53,6 +53,11 @@ def _from_t_euler(translation, eul_xyz):
     """
     rx, ry, rz = (float(eul_xyz[0]), float(eul_xyz[1]), float(eul_xyz[2]))
     m = _matmul(_rot_z(rz), _matmul(_rot_y(ry), _rot_x(rx)))
+    # 右乘缩放：列 j 乘 s[j]
+    s = scale_xyz
+    for j in range(3):
+        for i in range(3):
+            m[i][j] *= s[j]
     for i in range(3):
         m[i][3] = float(translation[i])
     return m
@@ -102,8 +107,8 @@ class FakeMatrix:
     限定：旋转部分需可由 to_euler('XZY') 无歧义反解（零旋转或绕单轴旋转），
     这覆盖本插件测试全部场景。mathutils.Matrix 索引为 [row][col]。
     """
-    def __init__(self, translation, eul_xyz=(0.0, 0.0, 0.0)):
-        self._m = _from_t_euler(translation, eul_xyz)
+    def __init__(self, translation, eul_xyz=(0.0, 0.0, 0.0), scale_xyz=(1.0, 1.0, 1.0)):
+        self._m = _from_t_euler(translation, eul_xyz, scale_xyz)
     @classmethod
     def _from_rows(cls, rows):
         obj = cls.__new__(cls)
@@ -118,6 +123,13 @@ class FakeMatrix:
         return self._m[row]
     def to_translation(self):
         return (self._m[0][3], self._m[1][3], self._m[2][3])
+    def to_scale(self):
+        # 左上 3x3 各列长度 = 各轴缩放系数
+        m = self._m
+        sx = math.sqrt(m[0][0] ** 2 + m[1][0] ** 2 + m[2][0] ** 2)
+        sy = math.sqrt(m[0][1] ** 2 + m[1][1] ** 2 + m[2][1] ** 2)
+        sz = math.sqrt(m[0][2] ** 2 + m[1][2] ** 2 + m[2][2] ** 2)
+        return (sx, sy, sz)
     def to_euler(self, order):
         # 仅支持无歧义场景：取旋转部分，反解各轴角度。
         # 绕单轴或零旋转时，XZY 与 XYZ 分量一致。
@@ -239,7 +251,7 @@ class FakeScene:
             elif fc.data_path == 'scale':
                 scl[fc.array_index] = v
         obj.matrix_world = FakeMatrix(
-            tuple(loc), eul_xyz=tuple(rot))
+            tuple(loc), eul_xyz=tuple(rot), scale_xyz=tuple(scl))
 
 
 def test_empty_scene_has_only_root_bone():
@@ -521,3 +533,159 @@ def test_loop_mapping_use_cyclic():
     scene = FakeScene([e])
     payload = serialize_scene(scene, scale=1.0)
     assert payload["animations"][0]["loop"] == "loop"
+
+
+def test_frame_zero_keyframe_not_dropped():
+    """frame_start=0 时首帧 0 的 keyframe 不被 or 兜底吞掉。
+
+    回归:旧实现 `getattr(scene, "frame_start", None) or 1` 把 0 当 falsy
+    换成 1,帧 0 的 keyframe 被静默丢弃,动画起点错。
+    """
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(0, 0.0), (10, 1.0)], axis=0),
+                 _fcurve('location', [(0, 0.0)], axis=1),
+                 _fcurve('location', [(0, 0.0)], axis=2)]))
+    scene = FakeScene([e], frame_start=0)
+    payload = serialize_scene(scene, scale=1.0)
+    ch = payload["animations"][0]["bones"]["uE"]["position"]
+    # 帧 0 与帧 10 都在(未被裁剪);time=(0-首帧)/fps 且首帧应为 0
+    assert len(ch) == 2
+    assert abs(ch[0]["time"]) < 1e-9  # 帧 0 → time 0
+    assert abs(ch[1]["time"] - 10.0 / 24.0) < 1e-3  # round(…, 4) 精度
+
+
+def test_nonzero_rest_position_delta():
+    """非零 rest:rest 在 (3,0,0) 动画到 (5,0,0) → delta [-2,0,0](相对 rest,非绝对值)。
+
+    旧实现只用 rest=0 的用例,非零 rest 的 delta 语义从未被断言。
+    """
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    # rest = 帧 0 前的静止状态(帧 1 值为 3);动画到帧 10 值为 5
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(1, 3.0), (10, 5.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)]))
+    scene = FakeScene([e])
+    payload = serialize_scene(scene, scale=1.0)
+    ch = payload["animations"][0]["bones"]["uE"]["position"]
+    # 采样帧 = {1, 10};rest=帧 0(值为 3);帧 10 的 delta = 5−3 = 2 → 轴映射 [-2, 0, 0]
+    assert len(ch) == 2
+    assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
+    assert abs(ch[1]["value"][1]) < 1e-6
+    assert abs(ch[1]["value"][2]) < 1e-6
+
+
+def test_nonzero_rest_rotation_delta():
+    """非零 rest 旋转:rest 30° → pose 100° → delta 70°(相对 rest)。"""
+    import math
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Spin", [_fcurve('rotation_euler', [(1, math.radians(30.0))], axis=2),
+                 _fcurve('rotation_euler', [(1, 0.0)], axis=0),
+                 _fcurve('rotation_euler', [(1, 0.0)], axis=1),
+                 _fcurve('rotation_euler', [(1, math.radians(30.0)),
+                                            (20, math.radians(100.0))], axis=2)],
+        frame_range=(1, 20)))
+    scene = FakeScene([e])
+    payload = serialize_scene(scene, scale=1.0)
+    ch = payload["animations"][0]["bones"]["uE"]["rotation"]
+    assert len(ch) == 2
+    # 帧 20:100°−30°=70°,绕 Blender Z → BB Y 轴 +70°
+    assert abs(ch[1]["value"][1] - 70.0) < 1e-6
+
+
+def test_scale_animation_delta():
+    """scale 动画:rest scale 1.0 → pose 2.0 → delta 2.0(除法),从矩阵 scale 取而非 dimensions。
+
+    回归:旧实现用 obj.dimensions(Empty 恒 (0,0,0)),scale 通道恒 [1,1,1],
+    Empty 的 scale 动画静默丢失。
+    """
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)), dims=(0.0, 0.0, 0.0))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Grow", [_fcurve('scale', [(1, 1.0), (10, 2.0)], axis=0),
+                 _fcurve('scale', [(1, 1.0)], axis=1),
+                 _fcurve('scale', [(1, 1.0)], axis=2)]))
+    scene = FakeScene([e])
+    payload = serialize_scene(scene, scale=1.0)
+    ch = payload["animations"][0]["bones"]["uE"]["scale"]
+    assert len(ch) == 2
+    # 只动画了 axis0(2.0/1.0 = 2.0),axis1/2 无 keyframe 保持 1.0;swap 不翻号
+    assert abs(ch[1]["value"][0] - 2.0) < 1e-6
+    assert abs(ch[1]["value"][1] - 1.0) < 1e-6
+    assert abs(ch[1]["value"][2] - 1.0) < 1e-6
+
+
+def test_channel_without_keyframes_is_empty():
+    """无 keyframe 的通道输出空数组 [] 而非恒等帧。
+
+    回归:旧实现把全部帧塞进每个通道(rotation [0,0,0]×N、scale [1,1,1]×N),
+    违反 spec §4.3「某一通道无 keyframe 时为空数组 []」。
+    """
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 1.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)]))
+    scene = FakeScene([e])
+    payload = serialize_scene(scene, scale=1.0)
+    bones = payload["animations"][0]["bones"]["uE"]
+    assert bones["position"] != []
+    assert bones["rotation"] == []
+    assert bones["scale"] == []
+
+
+def test_length_uses_frame_range_not_last_keyframe():
+    """length 用 action.frame_range 而非最后一个采样帧。
+
+    回归:旧实现 length=(frames[-1]−first)/fps,keyframe 到帧 10 但
+    frame_range=(1,40) 时 length 应为 39/24=1.625 而非 9/24=0.375。
+    """
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 1.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)],
+        frame_range=(1, 40)))
+    scene = FakeScene([e])
+    payload = serialize_scene(scene, scale=1.0)
+    length = payload["animations"][0]["length"]
+    assert abs(length - 39.0 / 24.0) < 1e-4
+
+
+def test_rest_frame_uses_scene_frame_start():
+    """rest_frame 取 max(首帧−1, scene.frame_start−1),frame_start 更大时用后者。"""
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(30, 0.0), (40, 2.0)], axis=0),
+                 _fcurve('location', [(30, 0.0)], axis=1),
+                 _fcurve('location', [(30, 0.0)], axis=2)],
+        frame_range=(30, 40)))
+    scene = FakeScene([e], frame_start=25)
+    payload = serialize_scene(scene, scale=1.0)
+    # rest_frame = max(30−1, 25−1) = 29(旧实现 max(30−1,0)=29 相同);
+    # 关键:rest 采样在动画开始前的静止帧,不影响首 keyframe 值 0
+    ch = payload["animations"][0]["bones"]["uE"]["position"]
+    assert len(ch) == 2
+    assert abs(ch[0]["value"][0]) < 1e-9
+
+
+def test_rest_frame_before_first_keyframe():
+    """rest 帧必须 ≤ 首 keyframe 帧−1(fcurve 在首 keyframe 前取静止值)。
+
+    回归:若 rest 帧落在动画区间内会取到插值而非静止姿态;scene.frame_start
+    不参与 rest 采样(它只会把 rest 帧推进动画区间)。
+    """
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    # 动画从帧 5 开始(值 5);rest 应取帧 4(首 keyframe 前,值 5)
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(5, 5.0), (30, 7.0)], axis=0),
+                 _fcurve('location', [(5, 0.0)], axis=1),
+                 _fcurve('location', [(5, 0.0)], axis=2)],
+        frame_range=(5, 30)))
+    scene = FakeScene([e], frame_start=20)
+    payload = serialize_scene(scene, scale=1.0)
+    ch = payload["animations"][0]["bones"]["uE"]["position"]
+    # 采样帧裁剪到 [20, 40] → 只留帧 30;rest=帧 4(值 5)→ delta = 7−5 = 2 → [-2,0,0]
+    assert len(ch) == 1
+    assert abs(ch[0]["value"][0] - (-2.0)) < 1e-6
