@@ -247,6 +247,47 @@ def _frame_interpolation(action: Any, channel: str, frame: float, obj: Any = Non
     return "linear"
 
 
+def _anim_fingerprint(scene: Any, scale: float, fps: float,
+                      by_action: Dict[str, List], ignored_mesh: int) -> tuple:
+    """动画输出的只读指纹(不 frame_set,无副作用)。
+
+    覆盖所有影响 animations 输出的因素:scale/fps/帧范围/action 结构
+    (frame_range/use_cyclic/fcurves 的 keyframe 帧-值-插值)/绑定对象 bone_id。
+    任一变化(编辑 keyframe、加删 action、改循环、改 ID)指纹即变。
+    纯几何变更(旋转/移动未插帧的物体)不影响指纹。
+    """
+    parts: List = [float(scale), float(fps), ignored_mesh]
+    parts.append(float(getattr(scene, "frame_start", 1) or 1))
+    parts.append(float(getattr(scene, "frame_end", 250) or 250))
+    for action_name in sorted(by_action):
+        entries = by_action[action_name]
+        action = _action_of(entries[0][0])
+        if action is None:
+            continue
+        parts.append(action_name)
+        fr = getattr(action, "frame_range", None)
+        parts.append(tuple(float(x) for x in fr) if fr else None)
+        parts.append(bool(getattr(action, "use_cyclic", False)))
+        # 绑定对象 bone_id(影响输出骨头 id)
+        parts.append(tuple(sorted(bid for _, bid in entries)))
+        # fcurves:data_path + array_index + (帧,值,插值) 列表
+        fc_sigs = []
+        for fc in _action_fcurves(action, entries[0][0]):
+            kfs = tuple(
+                (float(kp.co[0]), float(kp.co[1]),
+                 getattr(kp, "interpolation", "LINEAR"))
+                for kp in getattr(fc, "keyframe_points", []))
+            fc_sigs.append((getattr(fc, "data_path", ""),
+                            getattr(fc, "array_index", 0), kfs))
+        parts.append(tuple(sorted(fc_sigs, key=lambda s: (s[0], s[1]))))
+    return tuple(parts)
+
+
+# 动画指纹缓存:几何变更时避免重复 frame_set 采样(会打断 Blender 交互)。
+# 键 = 指纹,值 = (animations, ignored_mesh)。上限 128 条,超限清空。
+_anim_cache: Dict[tuple, tuple] = {}
+
+
 def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
     """序列化场景中 Empty 的动画为 animations 数组。
 
@@ -279,6 +320,12 @@ def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
 
     if not by_action:
         return [], ignored_mesh
+
+    # 指纹缓存:动画结构未变时复用上次采样结果,避免 frame_set 打断交互
+    fp = _anim_fingerprint(scene, scale, fps, by_action, ignored_mesh)
+    cached = _anim_cache.get(fp)
+    if cached is not None:
+        return cached
 
     animations: List[Dict[str, Any]] = []
     original_frame = getattr(scene, "frame_current", 1)
@@ -371,7 +418,11 @@ def serialize_animations(scene: Any, scale: float = 16.0) -> tuple:
     finally:
         scene.frame_set(original_frame)
 
-    return animations, ignored_mesh
+    result = (animations, ignored_mesh)
+    if len(_anim_cache) >= 128:
+        _anim_cache.clear()
+    _anim_cache[fp] = result
+    return result
 
 
 def serialize_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:

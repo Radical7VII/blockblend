@@ -1,5 +1,14 @@
 import math
-from blender_addon.serializer import serialize_scene
+import pytest
+from blender_addon.serializer import serialize_scene, _anim_cache
+
+
+@pytest.fixture(autouse=True)
+def _clear_anim_cache():
+    """每个测试前清空动画指纹缓存,避免测试间串扰。"""
+    _anim_cache.clear()
+    yield
+    _anim_cache.clear()
 
 
 def _matmul(a, b):
@@ -689,3 +698,52 @@ def test_rest_frame_before_first_keyframe():
     # 采样帧裁剪到 [20, 40] → 只留帧 30;rest=帧 4(值 5)→ delta = 7−5 = 2 → [-2,0,0]
     assert len(ch) == 1
     assert abs(ch[0]["value"][0] - (-2.0)) < 1e-6
+
+
+def test_animation_cache_hit_avoids_resampling():
+    """几何变更(不动动画)时命中指纹缓存,复用上次动画输出。
+
+    回归:旧实现每次 serialize 都 frame_set 采样动画,用户在 Blender 旋转物体
+    (未提交 keyframe)会被动画系统按采样帧重算矩阵而拽回原位。缓存使纯几何
+    变更不再触发采样。
+    """
+    from blender_addon.serializer import _anim_cache
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 1.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)]))
+    scene = FakeScene([e])
+
+    p1 = serialize_scene(scene, scale=1.0)
+    assert len(_anim_cache) == 1, "首次应写入缓存"
+    anim1 = p1["animations"][0]["bones"]["uE"]["position"]
+
+    # 几何变更:移动 Empty 但不动 action/keyframe → 应命中缓存
+    e.matrix_world = FakeMatrix((5.0, 0.0, 0.0))
+    p2 = serialize_scene(scene, scale=1.0)
+    anim2 = p2["animations"][0]["bones"]["uE"]["position"]
+    assert anim2 == anim1, "几何变更不应改变动画输出(缓存命中)"
+    assert len(_anim_cache) == 1, "命中不应新增缓存条目"
+
+
+def test_animation_cache_invalidated_on_keyframe_change():
+    """动画数据变化(keyframe 值)时指纹失效,重新采样。"""
+    from blender_addon.serializer import _anim_cache
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    act = FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 1.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)])
+    e.animation_data = FakeAnimationData(act)
+    scene = FakeScene([e])
+
+    p1 = serialize_scene(scene, scale=1.0)
+    anim1 = p1["animations"][0]["bones"]["uE"]["position"]
+
+    # 改 keyframe 值:帧 10 从 1.0 → 3.0
+    act.fcurves[0].keyframe_points[1].co = (10, 3.0)
+    p2 = serialize_scene(scene, scale=1.0)
+    anim2 = p2["animations"][0]["bones"]["uE"]["position"]
+    assert anim2 != anim1, "keyframe 变更应重新采样"
+    assert abs(anim2[1]["value"][0] - (-3.0)) < 1e-6, "新采样值应为 -3(翻 X)"
