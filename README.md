@@ -43,16 +43,16 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 ## 使用
 
 1. 两端都打开并加载插件。
-2. Blender N 面板 BlockBlend：勾选「启用同步」（端口/缩放/防抖在 偏好设置 > Add-ons > BlockBlend；默认端口 32456 需与 Blockbench 一致）。
+*2. Blender N 面板 BlockBlend：点「开启」（端口/缩放/防抖在 偏好设置 > Add-ons > BlockBlend；默认端口 32456 需与 Blockbench 一致）。
 3. 在 Blender 中建模：Add > Mesh > Cube（同步为 Blockbench cube），Add > Empty（同步为 bone/Group）。把 Cube parent 到 Empty 可建立 bone 层级。
 4. 拖动、旋转、缩放、增删、重命名——Blockbench 实时跟随。
 5. **动画同步**：给 Empty 添加关键帧动画（选中 Empty → 按 I 插入 location/rotation/scale keyframe），开启同步后 Blockbench 出现同名 Animation，可在 Blockbench 动画模式播放/编辑。
 
 ### 面板控件
 
-- **启用同步 / 暂停**：同行开关。未勾选启用时「暂停」置灰；暂停时不序列化、不发送，编辑不影响 Blockbench。
+- **开启 / 停止 / 暂停**：单次按钮。「开启」= 启动同步并立即推送一次全量快照，之后实时跟随变更；已开启时再点「开启」= 手动对齐（重推一次）。「停止」= 停止同步（取消排队推送与重试，不再响应场景变更）；未开启时「停止/暂停」置灰。「暂停」= 暂停/恢复自动同步（暂停时编辑不影响 Blockbench，按钮变「继续」）。
 - **时间模式**：动画 keyframe 时间映射——「帧号」= 相对 Blender 播放范围起点偏移（frame_start 映射到 Blockbench 帧 0，默认）；「时间换算」= 动画首帧归一化到 0。
-- **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因，悬停 tooltip 看全量）；框内「立即同步」手动触发一次全量推送（断连恢复已由自动重试接管）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
+- **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **选中对象（仅选中时显示）**：BlockBlend ID 编辑 + 「生成随机 ID」。留空 = 会话内指针 id（重开文件会变）；设置/修改 id 后会自动推送，Blockbench 端按新 id 重建该对象。
 
 ### 偏好设置（Preferences > Add-ons > BlockBlend）
@@ -69,7 +69,7 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 2. 删除 cube——Blockbench 对应 cube 消失
 3. 重命名——cube 名同步
 4. 旋转——方向一致（含 X 翻号补偿）
-5. 暂停开关——勾选后操作不影响 Blockbench
+*5. 暂停——点「暂停」后操作不影响 Blockbench，点「继续」恢复
 6. 多 cube——不同位置/尺寸都正确
 
 动画同步已在真实 Blender 5.1 冒烟验证（2026-08-01）：Empty 关键帧动画 → Blockbench Animation 创建/更新/删除、时间模式切换、播放范围变更触发重新同步（length 跟随）。

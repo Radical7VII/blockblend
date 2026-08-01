@@ -74,7 +74,7 @@ def _on_depsgraph_update(scene, depsgraph):
     global _timer
     if _timer is None:
         delay = max(0.001, _debounce_ms() / 1000.0)
-        bpy.app.timers.register(_timer_callback, first_interval=delay)
+        _timer = bpy.app.timers.register(_timer_callback, first_interval=delay)
 
 
 def _serialize(scene):
@@ -129,7 +129,8 @@ def _send(payload, port):
     def _update_ui():
         global _retry_attempt, _retry_timer
         s = bpy.context.scene
-        if s is None:
+        # 已停止：丢弃飞行中线程的结果，不覆盖「已停止」状态
+        if s is None or not s.blockblend_enabled:
             return None
         if ok:
             s.blockblend_status = "已连接"
@@ -175,8 +176,30 @@ def _retry_callback():
     return None
 
 
+def stop():
+    """停止同步：取消排队中的防抖/重试 timer，重置状态显示为「已停止」。
+
+    由「停止」按钮调用。飞行中的发送线程不会回写状态（_update_ui 有
+    enabled 守卫）；depsgraph 监听保持挂载，但 enabled=False 时直接短路。
+    """
+    global _timer, _dirty, _retry_timer, _retry_attempt
+    for t in (_timer, _retry_timer):
+        if t is not None:
+            try:
+                bpy.app.timers.unregister(t)
+            except ValueError:
+                pass
+    _timer = None
+    _retry_timer = None
+    _dirty = False
+    _retry_attempt = 0
+    scene = bpy.context.scene
+    if scene is not None:
+        scene.blockblend_status = "已停止"
+
+
 def sync_now():
-    """手动触发一次同步（Operator 调用）。"""
+    """立即推送一次全量快照（「开启」按钮/勾选启用时调用；亦作手动对齐手段）。"""
     scene = bpy.context.scene
     if scene is None:
         return

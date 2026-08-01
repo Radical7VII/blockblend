@@ -1,8 +1,7 @@
 """N 面板「BlockBlend」。
 
-布局：主开关（同行紧凑）→ 状态框（含立即同步）
-→ 选中对象（仅选中时显示）。控件量小，不做折叠。
-端口/缩放/防抖在偏好设置（Preferences > Add-ons > BlockBlend）。
+布局：控制按钮（开启/停止/暂停，同行紧凑）→ 状态框 → 选中对象（仅选中时显示）。
+控件量小，不做折叠。端口/缩放/防抖在偏好设置（Preferences > Add-ons > BlockBlend）。
 """
 import bpy
 
@@ -18,22 +17,24 @@ class BlockBlendPanel(bpy.types.Panel):
         layout = self.layout
         scene = context.scene
 
-        # 主开关：启用同步 + 暂停（未启用时暂停置灰）
+        # 控制：开启 / 停止 / 暂停（单次按钮；未开启时停止/暂停置灰）
         row = layout.row(align=True)
-        row.prop(scene, "blockblend_enabled", toggle=True)
+        row.operator("blockblend.start", text="开启", icon='PLAY')
         sub = row.row(align=True)
         sub.enabled = scene.blockblend_enabled
-        sub.prop(scene, "blockblend_paused", toggle=True)
+        sub.operator("blockblend.stop", text="停止", icon='CANCEL')
+        paused = scene.blockblend_paused
+        sub.operator("blockblend.pause",
+                     text="继续" if paused else "暂停",
+                     icon='PLAY' if paused else 'PAUSE')
 
         # 连接：端口在偏好设置
         # 动画时间映射：帧号直映（默认）/ 时间归一化
         layout.prop(scene, "blockblend_time_mode")
-        # 状态框：状态 + 立即同步同行，错误 tooltip 全量
+        # 状态框：状态 + 错误，错误 tooltip 全量
         box = layout.box()
-        row = box.row()
         icon = 'LINKED' if scene.blockblend_status == "已连接" else 'UNLINKED'
-        row.label(text=f"状态: {scene.blockblend_status}", icon=icon)
-        row.operator("blockblend.sync_now", text="立即同步", icon='FILE_REFRESH')
+        box.label(text=f"状态: {scene.blockblend_status}", icon=icon)
         if scene.blockblend_last_error:
             # Blender label 无 tooltip 参数（报错重灾区）；错误串来自 client.py 均较短，完整显示
             box.label(text=scene.blockblend_last_error, icon='ERROR')
@@ -55,14 +56,43 @@ class BlockBlendPanel(bpy.types.Panel):
                 box.label(text="留空 = 会话内 id（重开文件会变）", icon='INFO')
 
 
-class BlockBlendSyncNowOperator(bpy.types.Operator):
-    bl_idname = "blockblend.sync_now"
-    bl_label = "立即同步"
-    bl_description = "立即向 Blockbench 推送一次完整快照"
+class BlockBlendStartOperator(bpy.types.Operator):
+    bl_idname = "blockblend.start"
+    bl_label = "开启"
+    bl_description = "开启同步并立即推送一次全量快照；已开启时点击 = 手动对齐"
 
     def execute(self, context):
+        scene = context.scene
+        was = scene.blockblend_enabled
+        scene.blockblend_enabled = True  # 首次开启：update 回调触发推送
+        if was:
+            # 已开启：手动重推（对齐 Blockbench 端状态）
+            from . import watcher
+            watcher.sync_now()
+        return {'FINISHED'}
+
+
+class BlockBlendStopOperator(bpy.types.Operator):
+    bl_idname = "blockblend.stop"
+    bl_label = "停止"
+    bl_description = "停止同步：取消排队推送与重试，不再响应场景变更"
+
+    def execute(self, context):
+        scene = context.scene
+        scene.blockblend_enabled = False
+        scene.blockblend_paused = False
         from . import watcher
-        watcher.sync_now()
+        watcher.stop()
+        return {'FINISHED'}
+
+
+class BlockBlendPauseOperator(bpy.types.Operator):
+    bl_idname = "blockblend.pause"
+    bl_label = "暂停"
+    bl_description = "暂停/恢复自动同步（暂停时编辑不影响 Blockbench）"
+
+    def execute(self, context):
+        context.scene.blockblend_paused = not context.scene.blockblend_paused
         return {'FINISHED'}
 
 
@@ -78,7 +108,8 @@ class BlockBlendGenIdOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
-_classes = (BlockBlendSyncNowOperator, BlockBlendGenIdOperator, BlockBlendPanel)
+_classes = (BlockBlendStartOperator, BlockBlendStopOperator,
+            BlockBlendPauseOperator, BlockBlendGenIdOperator, BlockBlendPanel)
 
 
 def register():

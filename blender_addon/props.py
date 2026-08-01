@@ -27,14 +27,28 @@ class BlockBlendPreferences(bpy.types.AddonPreferences):
         layout.prop(self, "blockblend_debounce_ms")
 
 
+def _on_enabled_changed(self, context):
+    """enabled 置 True = 启动同步：立即推送一次全量快照。
+
+    自动同步只响应场景变更；首次开启时场景无变更，若不主动推送
+    则 Blockbench 端保持空白（原「立即同步」按钮的职责）。延迟到
+    timer 执行，避免在属性赋值栈里做重活。
+    """
+    if not self.blockblend_enabled:
+        return
+    from . import watcher
+    bpy.app.timers.register(watcher.sync_now, first_interval=0)
+
+
 def register():
     bpy.types.Scene.blockblend_enabled = bpy.props.BoolProperty(
-        name="启用同步", default=False,
-        description="开启后场景变更会实时推送到 Blockbench",
+        name="已开启", default=False,
+        description="同步已开启；开启即立即推送一次全量快照，之后实时跟随场景变更",
+        update=_on_enabled_changed,
     )
     bpy.types.Scene.blockblend_paused = bpy.props.BoolProperty(
-        name="暂停", default=False,
-        description="勾选时暂停自动同步（不序列化、不发送）",
+        name="已暂停", default=False,
+        description="暂停自动同步（不序列化、不发送）",
     )
     # 偏好设置（Preferences > Add-ons > BlockBlend）
     bpy.utils.register_class(BlockBlendPreferences)
