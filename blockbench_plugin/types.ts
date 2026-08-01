@@ -40,9 +40,16 @@ export interface CubeDiff {
   updated: CubePayload[];
 }
 
+export interface AnimationDiff {
+  added: AnimationPayload[];
+  removed: string[];
+  updated: AnimationPayload[];
+}
+
 export interface Diff {
   bones: BoneDiff;
   cubes: CubeDiff;
+  animations: AnimationDiff;
   sceneChanged: boolean;
 }
 

@@ -1,4 +1,4 @@
-import type { SyncPayload, BonePayload, CubePayload, Diff } from './types.js';
+import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, Diff } from './types.js';
 
 export interface SnapshotIndex {
   scene_id: string;
@@ -36,19 +36,30 @@ function diffSet<T extends { id: string }>(
   return { added, removed, updated };
 }
 
+export function animationSig(a: AnimationPayload): string {
+  return JSON.stringify(a);
+}
+
 export function computeDiff(prevPayload: SyncPayload | null, next: SyncPayload): Diff {
   if (prevPayload === null || prevPayload.scene_id !== next.scene_id) {
     return {
       sceneChanged: true,
       bones: { added: next.bones, removed: [], updated: [] },
       cubes: { added: next.cubes, removed: [], updated: [] },
+      animations: { added: next.animations ?? [], removed: [], updated: [] },
     };
   }
   const prev = snapshotIndex(prevPayload);
   const nextIdx = snapshotIndex(next);
+  const prevAnims: Record<string, AnimationPayload> = {};
+  for (const a of prevPayload.animations ?? []) prevAnims[a.id] = a;
+  const nextAnims: Record<string, AnimationPayload> = {};
+  for (const a of next.animations ?? []) nextAnims[a.id] = a;
+  const anims = diffSet(prevAnims, nextAnims, animationSig);
   return {
     sceneChanged: false,
     bones: diffSet(prev.bones, nextIdx.bones, boneSig),
     cubes: diffSet(prev.cubes, nextIdx.cubes, cubeSig),
+    animations: anims,
   };
 }

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { computeDiff, snapshotIndex } from './diff.ts';
-import type { SyncPayload, CubePayload, BonePayload } from './types.ts';
+import type { SyncPayload, CubePayload, BonePayload, AnimationPayload, BoneChannel } from './types.ts';
 
 const rootBone: BonePayload = {
   id: 'bb_root', name: 'bb_root', parent: null,
@@ -9,7 +9,7 @@ const rootBone: BonePayload = {
 };
 
 function payload(bones: BonePayload[], cubes: CubePayload[], scene_id = 's1'): SyncPayload {
-  return { protocol: 'blockblend', version: 1, source: 'blender', scene_id, scale: 1, bones, cubes };
+  return { protocol: 'blockblend', version: 2, source: 'blender', scene_id, scale: 1, bones, cubes, animations: [] };
 }
 
 function cube(id: string, over: Partial<CubePayload> = {}): CubePayload {
@@ -62,4 +62,63 @@ test('unchanged cube not in updated', () => {
   assert.equal(diff.cubes.added.length, 0);
   assert.equal(diff.cubes.updated.length, 0);
   assert.equal(diff.cubes.removed.length, 0);
+});
+
+function animation(id: string, over: Partial<AnimationPayload> = {}): AnimationPayload {
+  return {
+    id, name: id, length: 1, loop: 'once', fps: 24,
+    bones: { bb_root: { rotation: [], position: [], scale: [] } },
+    ...over,
+  };
+}
+
+test('animations added when new', () => {
+  const next = payload([rootBone], [], 's1');
+  next.animations = [animation('Walk')];
+  const diff = computeDiff(null, next);
+  assert.equal(diff.animations.added.length, 1);
+  assert.equal(diff.animations.removed.length, 0);
+  assert.equal(diff.animations.updated.length, 0);
+});
+
+test('animations removed', () => {
+  const prev = payload([rootBone], [], 's1');
+  prev.animations = [animation('Walk')];
+  const next = payload([rootBone], [], 's1');
+  next.animations = [];
+  const diff = computeDiff(prev, next);
+  assert.equal(diff.animations.removed.length, 1);
+  assert.equal(diff.animations.added.length, 0);
+});
+
+test('animation keyframe change detected as updated', () => {
+  const ch: BoneChannel = {
+    rotation: [{ time: 0, value: [0, 0, 0], interpolation: 'linear' }],
+    position: [], scale: [],
+  };
+  const prev = payload([rootBone], [], 's1');
+  prev.animations = [animation('Walk', { bones: { bb_root: ch } })];
+  const next = payload([rootBone], [], 's1');
+  next.animations = [animation('Walk', {
+    bones: { bb_root: { ...ch, rotation: [{ time: 0.5, value: [1, 0, 0], interpolation: 'step' }] } },
+  })];
+  const diff = computeDiff(prev, next);
+  assert.deepEqual(diff.animations.updated.map(a => a.id), ['Walk']);
+});
+
+test('identical animations not updated', () => {
+  const prev = payload([rootBone], [], 's1');
+  prev.animations = [animation('Walk')];
+  const next = payload([rootBone], [], 's1');
+  next.animations = [animation('Walk')];
+  const diff = computeDiff(prev, next);
+  assert.equal(diff.animations.updated.length, 0);
+});
+
+test('scene change marks animations all added', () => {
+  const next = payload([rootBone], [], 'sceneB');
+  next.animations = [animation('Walk')];
+  const diff = computeDiff(null, next);
+  assert.equal(diff.sceneChanged, true);
+  assert.equal(diff.animations.added.length, 1);
 });
