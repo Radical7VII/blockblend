@@ -24,6 +24,10 @@ _sending = False
 # 不同 = BL 侧真实编辑 → 推。receiver apply 成功后调用 ack_fingerprint()
 # 刷新基线——「BB 操作 → BL」与「BL 操作 → BB」严格单向，无回声、无定时抑制。
 _last_acked_fp: str | None = None
+# 在途发送的内容指纹（_timer_callback 设置，_update_ui 成功时前移 ack 基线）。
+# 模块级：_update_ui 是 _send 的嵌套闭包，看不到 _timer_callback 的局部变量。
+# _sending 保证同一时刻只有一个在途发送，无并发竞争。
+_outgoing_fp: str | None = None
 # 上次同步时的播放范围;变化时强制触发(改 frame_start/end 的 depsgraph 事件
 # 里 id 是 scene 本身,不是 MESH/EMPTY,会被 _has_relevant_change 过滤)
 _last_frame_range: tuple = None
@@ -171,6 +175,7 @@ def _timer_callback():
         prune_orphan_actions()
     except Exception:
         pass
+    global _outgoing_fp
     port = _port()
     _start_send(payload, port)
     _outgoing_fp = payload_fingerprint(payload)
