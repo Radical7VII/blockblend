@@ -5,21 +5,143 @@ import { computeDiff, snapshotIndex, type SnapshotIndex } from './diff.ts';
 
 const ROOT_ID = 'bb_root';
 
+// 反查绑定持久化 key：节点 uuid → Blender payload id。内存反查表
+// (boneIds/cubeIds/animIds) 在插件重启后清空，若绑定只在内存，重启后
+// Blender 端 id 与 BB 节点 uuid 的对应关系断裂 → 正向同步按 Blender id
+// 找不到既有节点、反向拉取按 uuid 找不到 Blender 对象 → 每次重启后第一次
+// 同步都复制一份节点。持久化后跨会话恢复绑定，双向幂等。
+// 写入按 Blender scene_id 分区(场景替换时整体作废),读取按 node.uuid 全表合并
+// (uuid 全局唯一,跨 scene 无冲突,且拉取序列化路径不经 apply 也能恢复绑定)。
+const LS_KEY = 'blockblend_idmap';
+
+interface IdMap {
+  cubes: Record<string, string>; // node uuid → Blender payload id
+  bones: Record<string, string>;
+  anims: Record<string, string>;
+}
+
 class Applier {
   private lastPayload: SyncPayload | null = null;
   private boneNodes: Record<string, Group> = {};
   private cubeNodes: Record<string, Cube> = {};
   private animNodes: Record<string, Animation> = {};
   private animWarnings: string[] = [];
+  private sceneId: string | null = null;
+  // 当前 scene 的持久化绑定(apply 时载入,findXById 正向反查用,限定当前 scene)
+  private idMap: IdMap = { cubes: {}, bones: {}, anims: {} };
+  // localStorage 全表合并缓存(惰性)。getXxx 反查用:拉取序列化路径不经 apply,
+  // 重启后首次拉取也必须能恢复绑定,故不依赖 scene 上下文,按 node.uuid 全表查。
+  private persisted: IdMap | null = null;
 
   // 反向同步反查映射:BB 对象 → Blender 上次推送的 payload id(snapshot 序列化用)
+  // 内存表会话内最新;miss 时回退 localStorage 持久化绑定(跨会话)
   public boneIds: Map<Group, string> = new Map();
   public cubeIds: Map<Cube, string> = new Map();
   public animIds: Map<Animation, string> = new Map();
 
-  getBoneId(g: Group): string | undefined { return this.boneIds.get(g); }
-  getCubeId(c: Cube): string | undefined { return this.cubeIds.get(c); }
-  getAnimId(a: Animation): string | undefined { return this.animIds.get(a); }
+  getBoneId(g: Group): string | undefined {
+    return this.boneIds.get(g) ?? this.persistedTable().bones[g.uuid];
+  }
+  getCubeId(c: Cube): string | undefined {
+    return this.cubeIds.get(c) ?? this.persistedTable().cubes[c.uuid];
+  }
+  getAnimId(a: Animation): string | undefined {
+    return this.animIds.get(a) ?? this.persistedTable().anims[a.uuid];
+  }
+
+  // 全表合并缓存:读取时把各 scene 分区并成一张 uuid → id 表(node.uuid 全局
+  // 唯一,跨 scene 合并无冲突;分区仅用于写入隔离与场景替换清理)
+  private persistedTable(): IdMap {
+    if (this.persisted) return this.persisted;
+    const merged: IdMap = { cubes: {}, bones: {}, anims: {} };
+    try {
+      const all = JSON.parse(globalThis.localStorage?.getItem(LS_KEY) ?? '{}');
+      for (const key of Object.keys(all ?? {})) {
+        const entry = all[key];
+        if (!entry || typeof entry !== 'object') continue;
+        Object.assign(merged.cubes, entry.cubes ?? {});
+        Object.assign(merged.bones, entry.bones ?? {});
+        Object.assign(merged.anims, entry.anims ?? {});
+      }
+    } catch {
+      // 解析失败/存储不可用:空表
+    }
+    this.persisted = merged;
+    return merged;
+  }
+
+  // 载入当前 scene 的持久化绑定(localStorage 不可用时静默降级为空表)
+  private loadIdMap(sceneId: string) {
+    this.sceneId = sceneId;
+    this.idMap = { cubes: {}, bones: {}, anims: {} };
+    try {
+      const raw = globalThis.localStorage?.getItem(LS_KEY);
+      if (raw) {
+        const all = JSON.parse(raw);
+        if (all?.[sceneId]) this.idMap = all[sceneId];
+      }
+    } catch {
+      // 解析失败/存储不可用:空表,仅会话内绑定
+    }
+  }
+
+  // 把当前内存反查表快照写回 localStorage(apply 成功末尾调用)。按 scene 分区
+  // 写入(场景替换时整体清掉该分区),合并缓存同步更新。
+  private persist() {
+    if (!this.sceneId) return;
+    try {
+      const cubes: Record<string, string> = {};
+      for (const [node, id] of this.cubeIds) cubes[node.uuid] = id;
+      const bones: Record<string, string> = {};
+      for (const [node, id] of this.boneIds) bones[node.uuid] = id;
+      const anims: Record<string, string> = {};
+      for (const [node, id] of this.animIds) anims[node.uuid] = id;
+      const all = JSON.parse(globalThis.localStorage?.getItem(LS_KEY) ?? '{}');
+      all[this.sceneId] = { cubes, bones, anims };
+      globalThis.localStorage?.setItem(LS_KEY, JSON.stringify(all));
+      const merged = this.persistedTable();
+      Object.assign(merged.cubes, cubes);
+      Object.assign(merged.bones, bones);
+      Object.assign(merged.anims, anims);
+    } catch {
+      // 存储不可用:绑定仅会话内有效
+    }
+  }
+
+  // 正向同步查找:Blender payload id → BB 节点。内存表/索引按 id 查不到时
+  // (插件重启后,Blender id ≠ 节点 uuid),经持久化 idMap 反查节点 uuid 定位。
+  private findBoneById(uuidBones: Map<string, Group>, id: string): Group | undefined {
+    for (const uuid of Object.keys(this.idMap.bones)) {
+      if (this.idMap.bones[uuid] === id) {
+        const g = uuidBones.get(uuid);
+        if (g) return g;
+      }
+    }
+    return undefined;
+  }
+
+  private findCubeById(uuidCubes: Map<string, Cube>, id: string): Cube | undefined {
+    for (const uuid of Object.keys(this.idMap.cubes)) {
+      if (this.idMap.cubes[uuid] === id) {
+        const c = uuidCubes.get(uuid);
+        if (c) return c;
+      }
+    }
+    return undefined;
+  }
+
+  private findAnimById(id: string): Animation | undefined {
+    // Animation 不在 Outliner 树里(AnimationItem.all 全量索引);测试/异常环境
+    // 可能无 AnimationItem 全局,typeof 短路防御
+    const items = typeof AnimationItem !== 'undefined' ? AnimationItem.all : [];
+    for (const uuid of Object.keys(this.idMap.anims)) {
+      if (this.idMap.anims[uuid] === id) {
+        const anim = items.find((a) => a.uuid === uuid);
+        if (anim) return anim;
+      }
+    }
+    return undefined;
+  }
 
   private ensureBedrock(): string {
     // 返回空串 = 就绪；否则返回给用户看的错误提示
@@ -38,7 +160,7 @@ class Applier {
     return '';
   }
 
-  private clearAll() {
+  private clearAll(clearPersisted: boolean) {
     for (const id in this.cubeNodes) { this.cubeNodes[id]?.remove(); }
     for (const id in this.boneNodes) {
       if (id !== ROOT_ID) this.boneNodes[id]?.remove();
@@ -47,6 +169,21 @@ class Applier {
     this.boneNodes = {}; this.cubeNodes = {}; this.animNodes = {};
     this.boneIds.clear(); this.cubeIds.clear(); this.animIds.clear();
     this.animWarnings = [];
+    // 仅真正切换 Blender 场景时作废持久化绑定(节点全删,残留会误导复用);
+    // 重启后首次同步(lastPayload=null)保留,供 findXById 复用既有节点
+    if (clearPersisted) {
+      this.idMap = { cubes: {}, bones: {}, anims: {} };
+      if (this.sceneId) {
+        try {
+          const all = JSON.parse(globalThis.localStorage?.getItem(LS_KEY) ?? '{}');
+          delete all[this.sceneId];
+          globalThis.localStorage?.setItem(LS_KEY, JSON.stringify(all));
+          this.persisted = null;
+        } catch {
+          // 存储不可用:跳过清理
+        }
+      }
+    }
   }
 
   apply(payload: SyncPayload): { ok: boolean; error?: string; applied: { bones: number; cubes: number }; warnings: string[] } {
@@ -61,17 +198,25 @@ class Applier {
       };
     }
     const diff = computeDiff(this.lastPayload, payload);
+    // 先恢复持久化绑定：重启后内存反查表为空，正向查找链靠 idMap 兜底
+    this.loadIdMap(payload.scene_id);
     const uuidBones = this.indexUuidBones();
     const uuidCubes = this.indexUuidCubes();
     Undo.initEdit({ outliner: true, elements: Cube.all, selection: true });
     try {
-      if (diff.sceneChanged) this.clearAll();
+      if (diff.sceneChanged) {
+        // 真正的场景切换才作废持久化绑定;lastPayload=null(首次/重启后)保留
+        const sceneSwitched = this.lastPayload !== null && this.lastPayload.scene_id !== payload.scene_id;
+        this.clearAll(sceneSwitched);
+      }
       this.applyBones(payload, diff, uuidBones);
       this.applyCubes(diff, uuidCubes);
       this.applyAnimations(diff);
       this.lastPayload = payload;
       Undo.finishEdit('BlockBlend sync');
       Canvas.updateAll();
+      // 绑定建立/变更后落盘，下次会话(重启后)按 Blender id 复用同一批节点
+      this.persist();
       return {
         ok: true,
         applied: {
@@ -143,7 +288,11 @@ class Applier {
     const byId: Record<string, BonePayload> = {};
     for (const b of payload.bones) byId[b.id] = b;
     for (const id of diff.bones.removed) {
-      if (id !== ROOT_ID) this.boneNodes[id]?.remove();
+      if (id !== ROOT_ID) {
+        // remove(false)：不连带删除 children（cube 可能还在 payload 里重挂
+        // 到其他 bone/根；连带删掉后 updateCube 需重建，浪费且易丢失）
+        this.boneNodes[id]?.remove(false);
+      }
       const g = this.boneNodes[id];
       if (g) this.boneIds.delete(g);
       delete this.boneNodes[id];
@@ -153,6 +302,7 @@ class Applier {
       if (b.id === ROOT_ID) continue;
       let g = this.boneNodes[b.id];
       if (!g) g = uuidBones.get(b.id);  // BB 原生节点（id == uuid）→ 复用，不复制
+      if (!g) g = this.findBoneById(uuidBones, b.id);  // 重启后 Blender id ≠ 节点 uuid → 持久化反查
       if (!g) {
         g = new Group({
           name: b.name,
@@ -207,6 +357,14 @@ class Applier {
   }
 
   private addAnimation(a: AnimationPayload) {
+    // 重启后 animNodes 为空：经持久化 idMap 复用既有 Animation，避免重建
+    const existing = this.animNodes[a.id] ?? this.findAnimById(a.id);
+    if (existing) {
+      this.animNodes[a.id] = existing;
+      this.animIds.set(existing, a.id);
+      this.updateAnimation(a);
+      return;
+    }
     const anim = new Animation({ name: a.name, length: a.length, loop: a.loop });
     anim.add(false);
     this.animNodes[a.id] = anim;
@@ -254,7 +412,7 @@ class Applier {
   }
 
   private addCube(c: CubePayload, uuidCubes: Map<string, Cube>) {
-    const existing = this.cubeNodes[c.id] ?? uuidCubes.get(c.id);
+    const existing = this.cubeNodes[c.id] ?? uuidCubes.get(c.id) ?? this.findCubeById(uuidCubes, c.id);
     if (existing) {
       // BB 原生 cube（id == uuid）→ 复用并走更新路径，不复制
       this.cubeNodes[c.id] = existing;
@@ -292,7 +450,10 @@ class Applier {
       rotation: [...c.rotation] as [number, number, number],
     });
     const want = this.boneNodes[c.bone];
-    if (want && cube.parent !== want) cube.addTo(want, 0);
+    // 目标 bone 不存在（已删/bb_root 从不建 Group）→ 挂到 outliner 根。
+    // 无条件校正挂载：bone 删除后 cube 可能被连带脱离 Outliner，必须恢复
+    const target = want ?? 'root';
+    if (cube.parent !== target) cube.addTo(target, 0);
   }
 }
 

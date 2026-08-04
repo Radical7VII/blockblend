@@ -52,6 +52,14 @@ globalThis.Undo = {
 globalThis.Canvas = { updateAll() {}, updateView() {} };
 globalThis.Blockbench = { showQuickMessage() {} };
 
+// localStorage mock：跨"重启"持久化反查绑定（模拟插件重载后存储仍保留）
+const lsStore = new Map();
+(globalThis as unknown as { localStorage: unknown }).localStorage = {
+  getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),
+  setItem: (k, v) => void lsStore.set(k, String(v)),
+  removeItem: (k) => void lsStore.delete(k),
+};
+
 // 动画 mock:Animation/BoneAnimator/Keyframe
 const animations = new Map();
 let animSeq = 0;
@@ -91,6 +99,8 @@ class MockAnimation {
 }
 
 globalThis.Animation = MockAnimation;
+// AnimationItem.all 供 applier.findAnimById 遍历(重启后动画复用持久化绑定)
+globalThis.AnimationItem = { get all() { return [...animations.values()]; } };
 
 // 清理:每次测试前重置
 function resetAnimMocks() { animations.clear(); animSeq = 0; }
@@ -305,4 +315,160 @@ test('动画引用不存在的 bone → apply 返回 warnings 且下次清空', 
   p2.animations = [];
   const r2 = applier.apply(p2);
   assert.deepEqual(r2.warnings, []);
+});
+
+test('cube removed 删除 BB cube', () => {
+  cubes.clear(); groups.clear();
+  const p1 = cubeAt(0);
+  p1.scene_id = 'cube-removed-test';  // 独特 scene_id，避免 lastPayload 跨测试残留
+  applier.apply(p1);
+  assert.equal(cubes.size, 1);
+  const p2 = cubeAt(0);
+  p2.scene_id = 'cube-removed-test';
+  p2.cubes = [];
+  applier.apply(p2);
+  assert.equal(cubes.size, 0, 'removed cube 应删除');
+});
+
+test('bone removed 时 cube 重挂根不丢失', () => {
+  cubes.clear(); groups.clear();
+  const mk = (withBone) => ({
+    protocol: 'blockblend', version: 1, source: 'blender', scene_id: 'bone-removed-test', scale: 1,
+    bones: withBone
+      ? [
+        { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0,0,0], rotation: [0,0,0] },
+        { id: 'uE', name: 'Arm', parent: 'bb_root', pivot: [0,8,0], rotation: [0,0,0] },
+      ]
+      : [{ id: 'bb_root', name: 'bb_root', parent: null, pivot: [0,0,0], rotation: [0,0,0] }],
+    cubes: [{
+      id: 'c1', name: 'C', bone: withBone ? 'uE' : 'bb_root',
+      origin: [0,0,0], size: [1,1,1], pivot: [0.5,0.5,0.5], rotation: [0,0,0], inflate: 0,
+    }],
+  });
+  applier.apply(mk(true));
+  assert.equal(groups.size, 1, 'uE Group 应创建');
+  assert.equal(cubes.size, 1);
+  const cubeBefore = cubes.values().next().value;
+  const ueGroup = [...groups.values()][0];
+  assert.equal(cubeBefore.parent, ueGroup, 'cube 应挂在 uE 下');
+  // 删除 bone（cube 保留，bone 改 bb_root）
+  applier.apply(mk(false));
+  assert.equal(groups.size, 0, 'uE Group 应删除');
+  assert.equal(cubes.size, 1, 'cube 应保留（不连带丢失）');
+  const cubeAfter = cubes.values().next().value;
+  assert.equal(cubeAfter.parent, 'root', 'cube 应重挂 outliner 根');
+});
+
+// 模拟插件重启：内存节点表/反查表/当前 scene 绑定全清，localStorage 持久化保留。
+// 私有字段运行时可直接赋值；用 unknown 索引签名访问，避免 any。
+function simulatePluginRestart() {
+  const s = applier as unknown as Record<string, unknown>;
+  s.lastPayload = null;
+  s.cubeNodes = {};
+  s.boneNodes = {};
+  s.animNodes = {};
+  s.cubeIds = new Map();
+  s.boneIds = new Map();
+  s.animIds = new Map();
+  s.idMap = { cubes: {}, bones: {}, anims: {} };
+  s.sceneId = null;
+  s.persisted = null;
+}
+
+// 核心场景：Blender 先建模（payload id = Blender 自动生成的 blockblend_id，
+// ≠ BB 节点 uuid）→ 同步一次 → 重启插件 → 再同步。旧实现靠内存反查表连接
+// id 与节点，重启后断裂 → 每次重启后第一次同步复制一份。持久化后应复用。
+test('重启后 Blender id ≠ 节点 uuid 的正向同步仍复用既有节点', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const p = {
+    protocol: 'blockblend', version: 2, source: 'blender', scene_id: 'restart-s1', scale: 1,
+    bones: [
+      { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] },
+      { id: 'blenderBone1', name: 'Arm', parent: 'bb_root', pivot: [0, 8, 0], rotation: [0, 0, 0] },
+    ],
+    cubes: [{
+      id: 'blenderCube1', name: 'C', bone: 'blenderBone1',
+      origin: [0, 0, 0], size: [1, 1, 1], pivot: [0.5, 0.5, 0.5], rotation: [0, 0, 0], inflate: 0,
+    }],
+  };
+  applier.apply(p);
+  assert.equal(cubes.size, 1);
+  assert.equal(groups.size, 1);
+  const firstCube = [...cubes.values()][0];
+  assert.notEqual(firstCube.uuid, 'blenderCube1', 'BB 新建节点 uuid 与 Blender id 不同');
+
+  simulatePluginRestart();
+  applier.apply(p);
+  assert.equal(cubes.size, 1, '重启后复用既有 cube，不复制');
+  assert.equal(groups.size, 1, '重启后复用既有 bone，不复制');
+  assert.equal(applier.getCubeId(firstCube), 'blenderCube1', '持久化恢复反向绑定');
+  assert.equal(applier.getBoneId([...groups.values()][0]), 'blenderBone1');
+  // 幂等重放
+  applier.apply(p);
+  assert.equal(cubes.size, 1);
+  assert.equal(groups.size, 1);
+});
+
+test('重启后不 apply 直接反向拉取：getCubeId/getBoneId 从持久化恢复', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const p = {
+    protocol: 'blockblend', version: 2, source: 'blender', scene_id: 'restart-pull-s1', scale: 1,
+    bones: [
+      { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] },
+      { id: 'pullBone1', name: 'Arm', parent: 'bb_root', pivot: [0, 8, 0], rotation: [0, 0, 0] },
+    ],
+    cubes: [{
+      id: 'pullCube1', name: 'C', bone: 'pullBone1',
+      origin: [0, 0, 0], size: [1, 1, 1], pivot: [0.5, 0.5, 0.5], rotation: [0, 0, 0], inflate: 0,
+    }],
+  };
+  applier.apply(p);
+  const cubeA = [...cubes.values()][0];
+  const boneA = [...groups.values()][0];
+  simulatePluginRestart();
+  // 未再 apply（内存表全空）：快照序列化路径直接读 localStorage 恢复绑定
+  assert.equal(applier.getCubeId(cubeA), 'pullCube1');
+  assert.equal(applier.getBoneId(boneA), 'pullBone1');
+});
+
+test('重启后动画复用持久化绑定，不重建 Animation', () => {
+  resetAnimMocks();
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const p = cubeAt(0);
+  p.scene_id = 'anim-restart-s1';
+  p.version = 2;
+  p.animations = [{
+    id: 'animBlenderId1', name: 'Walk', length: 1, loop: 'once', fps: 24,
+    bones: { bb_root: { rotation: [], position: [], scale: [] } },
+  }];
+  applier.apply(p);
+  assert.equal(animations.size, 1);
+  const animA = [...animations.values()][0];
+  assert.equal(applier.getAnimId(animA), 'animBlenderId1');
+  simulatePluginRestart();
+  applier.apply(p);
+  assert.equal(animations.size, 1, '重启后复用既有 Animation，不复制');
+  assert.equal(applier.getAnimId(animA), 'animBlenderId1', '重启后反向拉取 id 从持久化恢复');
+});
+
+test('scene 切换 = 全清重建，不累积复制', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const mk = (sceneId) => ({
+    protocol: 'blockblend', version: 2, source: 'blender', scene_id: sceneId, scale: 1,
+    bones: [{ id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] }],
+    cubes: [{
+      id: 'sameBlenderId', name: 'C', bone: 'bb_root',
+      origin: [0, 0, 0], size: [1, 1, 1], pivot: [0.5, 0.5, 0.5], rotation: [0, 0, 0], inflate: 0,
+    }],
+  });
+  applier.apply(mk('iso-a'));
+  const cubeA = [...cubes.values()][0];
+  applier.apply(mk('iso-b'));
+  assert.equal(cubes.size, 1, 'scene 切换 clearAll 重建，不累积');
+  const cubeB = [...cubes.values()][0];
+  assert.notEqual(cubeB.uuid, cubeA.uuid, '切换后重建出新节点');
+  applier.apply(mk('iso-b'));
+  assert.equal(cubes.size, 1, '同 scene 幂等，不再新建');
+  applier.apply(mk('iso-a'));
+  assert.equal(cubes.size, 1, '回切 iso-a 同样重建一次，不累积');
 });
