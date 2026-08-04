@@ -8,7 +8,7 @@
 
 ### 目标
 
-**真正的双向同步，触发粒度 = 操作完成（编辑确认），不是拖拽过程实时同步**。用户工作流：在两个软件中来回修改模型与动画，每次"完成某个操作"后把改动同步到对方，整体体感优于实时同步（无噪音、无 1s 轮询延迟）。
+**真正的双向同步，触发粒度 = 操作完成（编辑确认），不是拖拽过程实时同步**。用户工作流：在两个软件中来回修改模型与动画，每次"完成某个操作"后把改动同步到对方，整体体感优于实时同步（无噪音、无拖拽过程推送）。
 
 - 双向通道：BL → BB（现有 POST /sync，防抖窗口提到操作粒度）；BB → BL（新增：BB 变化检测 + POST 到 BL 本地 server）。
 - 触发语义：**静默窗口**——连续编辑期间计时器持续重置，停止编辑 N ms（默认 500）后推送一次，合并窗口内全部变更。
@@ -20,7 +20,7 @@
 
 - 冲突检测/提示（后改者赢，不弹窗）。
 - 增量传输（仍全量快照 + 两端 diff；增量留后续）。
-- BB 事件驱动推送（`Blockbench.on('projectChanged')` 未验证前用轮询）。
+- BB 事件驱动推送：`Blockbench.on('finished_edit')`（`Undo.finishEdit()` 派发，一次拖动/编辑 = 一次事件，源码 `js/undo.js` 验证）+ `load_project`/`new_project` 触发对齐；5s 低频轮询兜底非 Undo 变化。
 - 纹理位图传输（现状限制）。
 
 ## 2. 总体架构
@@ -29,8 +29,8 @@
 操作完成（静默 500ms）后推送，两端对称：
 
 BL (add-on)                        BB (plugin)
-  depsgraph 监听                     变化检测（1s 轻量指纹轮询 + 500ms 静默）
-  ├─ 防抖 500ms（拖动中重置）          ├─ serializeProject 全量快照
+  depsgraph 监听                     事件驱动（finished_edit → 500ms 静默）
+  ├─ 防抖 500ms（编辑中重置）          ├─ 5s 低频轮询兜底（非 Undo 变化）
   ├─ serialize_scene 全量            ├─ POST /sync-reverse → BL :32457
   └─ POST /sync → BB :32456          └─ apply（收到 BL 推送后重置指纹基线）
         ▲                                  │
@@ -46,7 +46,7 @@ BL (add-on)                        BB (plugin)
 ## 3. 触发粒度（静默窗口）
 
 - BL：`watcher._debounce_ms` 默认 80 → **500ms**（偏好设置可配）。连续编辑（拖动/改 keyframe）期间 depsgraph 持续置 `_dirty`、timer 每次重注册，停止编辑静默 500ms 后推送一次。Blender 无「操作完成」原生事件，静默窗口是标准等价物。
-- BB：变化检测轮询 1s；检测到指纹变化后进入 500ms 静默观察（期间若指纹继续变化则重置计时），静默后推送一次。BB 编辑都经 Undo 系统，但事件未验证，轮询 + 静默可靠兜底。
+- BB：`finished_edit` 事件（操作完成）→ `markDirty` 重置 500ms 静默窗口 → 静默后 `serializeProject()` 全量推送一次；`load_project`/`new_project` 打开/新建工程立即对齐。5s 低频轮询兜底纹理绘制/非 Undo 修改/事件丢失（均经指纹比对）。
 
 ## 4. 冲突仲裁（后改者赢）
 
@@ -72,7 +72,7 @@ BL (add-on)                        BB (plugin)
 | 文件 | 改动 |
 |---|---|
 | `snapshot.ts` | 新增轻量 `projectFingerprint()`（节点 key 值 hash，不含动画 keyframe 细节） |
-| `index.ts` | 变化检测轮询 + 静默窗口 + `serializeProject()` POST 到 BL :32457；`onSync` apply 成功后重置指纹基线 |
+| `index.ts` | `finished_edit` 事件驱动 + 500ms 静默窗口 + `serializeProject()` POST 到 BL :32457；`onSync` apply 成功后重置指纹基线；5s 轮询兜底 |
 | `server.ts` | `protectModelDomain` 保留（旧 BL 客户端兼容，新客户端不裁剪不触发） |
 
 ### 协议
@@ -89,6 +89,6 @@ BL (add-on)                        BB (plugin)
 
 ## 7. 已知限制
 
-- 轮询（BB 侧 1s + BL 侧无轮询）与静默窗口：编辑确认后最多 ~1.5s 同步到位。
+- 静默窗口（BL 500ms 防抖；BB `finished_edit` 事件 + 500ms）：编辑确认后 ~500ms 同步到位。
 - 后改者赢：极端并发编辑丢改动，无冲突提示。
 - 动画整条重建（BB 端 updateAnimation）与 BEZIER 降级等现状限制不变。
