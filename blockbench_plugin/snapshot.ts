@@ -12,21 +12,20 @@ export interface PushDecision {
 }
 
 /** 变化检测决策（纯函数，可单测）：指纹 vs 基线 + 静默窗口。
- *  基线命中 → 不推；指纹持续变化（编辑中）→ 重置静默计时；
- *  指纹稳定且静默超过 QUIET_MS → 推。lastFp 为上次检测的指纹。 */
+ *  基线命中 → 不推；dirtySince 未设 → 记录变化时刻；
+ *  静默超过 QUIET_MS → 推。
+ *
+ *  注意：事件驱动下（index.ts markDirty）dirtySince = 变化发生时刻，
+ *  由 finished_edit 事件精确给出——「指纹仍在变化」的 lastFp 判定只适用于
+ *  轮询场景（2026-08-04 已删，轮询已移除）。 */
 export function decidePush(
   fp: string,
   baseline: string | null,
   dirtySince: number,
-  lastFp: string | null,
   now: number,
 ): PushDecision {
   if (baseline !== null && fp === baseline) {
     return { push: false, dirtySince: 0 };
-  }
-  if (fp !== lastFp) {
-    // 指纹仍在变化（编辑进行中）→ 重置静默计时
-    return { push: false, dirtySince: now };
   }
   if (dirtySince === 0) {
     return { push: false, dirtySince: now };

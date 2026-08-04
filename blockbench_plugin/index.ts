@@ -22,9 +22,7 @@ const BL_RECEIVER = 'http://127.0.0.1:32457/sync-reverse';
 
 // 上次已推送/已应用的工程指纹：指纹等于基线 → 不推（含自己 apply 的结果）。
 let pushBaseline: string | null = null;
-// 上次检测的指纹：指纹持续变化（编辑中）→ 重置静默计时。
-let lastFp: string | null = null;
-// 指纹变化起始时间（毫秒）：变化持续则重置，静默 QUIET_MS 后推送一次。
+// 指纹变化起始时间（毫秒）：markDirty（finished_edit 事件）设置，静默 QUIET_MS 后推送。
 let dirtySince = 0;
 
 /** 编辑完成/工程切换事件 → 标记脏并安排 500ms 静默后检测。 */
@@ -41,18 +39,23 @@ function detectAndPush() {
   try {
     if (typeof Format === 'undefined' || Format.id !== 'bedrock'
         || typeof Outliner === 'undefined' || !Array.isArray(Outliner.root)) {
-      // 工程未就绪：不检测（打开/新建 Bedrock 工程后由 load_project/new_project 事件触发）
-      dirtySince = 0;
+      // 工程未就绪：保留脏状态并重试（load_project 后 Outliner 就绪时序兜底）
+      if (dirtySince !== 0 && quietTimer === null) {
+        quietTimer = setTimeout(() => {
+          quietTimer = null;
+          detectAndPush();
+        }, 1000);
+      }
       return;
     }
     const fp = projectFingerprint();
-    const decision = decidePush(fp, pushBaseline, dirtySince, lastFp, Date.now());
-    lastFp = fp;
+    const decision = decidePush(fp, pushBaseline, dirtySince, Date.now());
     dirtySince = decision.dirtySince;
     if (decision.push) {
       pushSnapshot();
     }
-  } catch {
+  } catch (e) {
+    console.error('[blockblend] 变化检测失败:', e);
     dirtySince = 0;
   }
 }

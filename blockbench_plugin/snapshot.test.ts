@@ -395,21 +395,21 @@ test('parseDomains 解析 query 值', () => {
   assert.deepEqual(parseDomains('model,bogus'), ['model'], '非法项过滤,合法项保留');
 });
 
-test('decidePush 静默窗口：基线命中不推、变化重置计时、静默后推', () => {
+test('decidePush 静默窗口：基线命中不推、脏后静默推（事件驱动语义）', () => {
   // 基线命中 → 不推，重置计时
-  assert.deepEqual(decidePush('fp1', 'fp1', 0, 'fp1', 1000), { push: false, dirtySince: 0 });
-  // 首次变化（fp ≠ lastFp）→ 开始计时，不推
-  assert.deepEqual(decidePush('fp2', 'fp1', 0, 'fp1', 1000), { push: false, dirtySince: 1000 });
-  // 指纹稳定但未到窗口 → 不推，保持计时
-  assert.deepEqual(decidePush('fp2', 'fp1', 1000, 'fp2', 1300), { push: false, dirtySince: 1000 });
-  // 指纹稳定且到达窗口 → 推，重置
-  assert.deepEqual(decidePush('fp2', 'fp1', 1000, 'fp2', 1500), { push: true, dirtySince: 0 });
+  assert.deepEqual(decidePush('fp1', 'fp1', 0, 1000), { push: false, dirtySince: 0 });
+  // dirtySince 未设（无事件）→ 记录变化时刻，不推
+  assert.deepEqual(decidePush('fp2', 'fp1', 0, 1000), { push: false, dirtySince: 1000 });
+  // 未到窗口 → 不推，保持计时
+  assert.deepEqual(decidePush('fp2', 'fp1', 1000, 1300), { push: false, dirtySince: 1000 });
+  // 到达窗口 → 推，重置
+  assert.deepEqual(decidePush('fp2', 'fp1', 1000, 1500), { push: true, dirtySince: 0 });
   // 边界：正好 QUIET_MS
-  assert.deepEqual(decidePush('fp2', 'fp1', 1000, 'fp2', 1000 + QUIET_MS), { push: true, dirtySince: 0 });
-  // 变化持续（fp ≠ lastFp）→ 重置计时（编辑中不推）
-  assert.deepEqual(decidePush('fp3', 'fp1', 1000, 'fp2', 1500), { push: false, dirtySince: 1500 });
+  assert.deepEqual(decidePush('fp2', 'fp1', 1000, 1000 + QUIET_MS), { push: true, dirtySince: 0 });
+  // 事件驱动：markDirty 已给出变化时刻，指纹较基线变化即推（无 lastFp 重置）
+  assert.deepEqual(decidePush('fp3', 'fp1', 1500, 2000), { push: true, dirtySince: 0 });
   // 基线为 null（插件刚启动）→ 首轮开始计时
-  assert.deepEqual(decidePush('fp1', null, 0, null, 10), { push: false, dirtySince: 10 });
+  assert.deepEqual(decidePush('fp1', null, 0, 10), { push: false, dirtySince: 10 });
 });
 
 test('projectFingerprint 稳定且随模型变化', () => {
