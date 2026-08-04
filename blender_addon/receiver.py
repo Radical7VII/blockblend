@@ -84,7 +84,11 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def _tick():
-    """主线程 timer：消费接收缓冲 → apply_snapshot。返回 0.2 持续轮询。"""
+    """主线程 timer：消费接收缓冲 → apply_snapshot。返回 0.2 持续轮询。
+
+    「停止」= 双向全停：blockblend_enabled 为 False 时丢弃缓冲（BB 推送
+    不再应用）。手动「同步到 Blender」绕过本缓冲，不受影响。
+    """
     global _pending, _timer
     if _pending is not None:
         payload, _ = _pending
@@ -92,7 +96,7 @@ def _tick():
         if payload is not None:
             import bpy
             scene = bpy.context.scene
-            if scene is not None:
+            if scene is not None and scene.blockblend_enabled:
                 from datetime import datetime
                 from .importer import apply_snapshot
                 try:

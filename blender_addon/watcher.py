@@ -79,7 +79,7 @@ def _frame_range_changed(scene) -> bool:
 
 
 def _on_depsgraph_update(scene, depsgraph):
-    if not scene.blockblend_enabled or scene.blockblend_paused:
+    if not scene.blockblend_enabled:
         return
     # 播放范围变化(动画 length 跟随)或几何/动画变更 → 触发
     if not _frame_range_changed(scene) and not _has_relevant_change(depsgraph):
@@ -120,7 +120,7 @@ def _timer_callback():
     if scene is None:
         _timer = None
         return None
-    if scene.blockblend_paused or not scene.blockblend_enabled:
+    if not scene.blockblend_enabled:
         _dirty = False
         _timer = None
         return None
@@ -218,7 +218,7 @@ def _retry_callback():
     scene = bpy.context.scene
     if scene is None:
         return None
-    if not scene.blockblend_enabled or scene.blockblend_paused:
+    if not scene.blockblend_enabled:
         global _retry_attempt
         _retry_attempt = 0
         return None

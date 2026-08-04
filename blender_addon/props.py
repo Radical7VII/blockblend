@@ -43,12 +43,8 @@ def _on_enabled_changed(self, context):
 def register():
     bpy.types.Scene.blockblend_enabled = bpy.props.BoolProperty(
         name="已开启", default=False,
-        description="同步已开启；开启即立即推送一次全量快照，之后实时跟随场景变更",
+        description="同步已开启；开启即立即推送一次全量快照，之后编辑完成后自动双向同步",
         update=_on_enabled_changed,
-    )
-    bpy.types.Scene.blockblend_paused = bpy.props.BoolProperty(
-        name="已暂停", default=False,
-        description="暂停自动同步（不序列化、不发送）",
     )
     # 偏好设置（Preferences > Add-ons > BlockBlend）
     bpy.utils.register_class(BlockBlendPreferences)
@@ -84,7 +80,7 @@ def register():
 
 def unregister():
     for prop in (
-        "blockblend_enabled", "blockblend_paused", "blockblend_time_mode",
+        "blockblend_enabled", "blockblend_time_mode",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
         "blockblend_anim_warning",
     ):

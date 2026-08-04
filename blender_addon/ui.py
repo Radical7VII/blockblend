@@ -23,16 +23,12 @@ class BlockBlendPanel(bpy.types.Panel):
         layout = self.layout
         scene = context.scene
 
-        # 控制：开启 / 停止 / 暂停（单次按钮；未开启时停止/暂停置灰）
+        # 控制：开启 / 停止（双向同步开关；停止 = 双向全停）
         row = layout.row(align=True)
         row.operator("blockblend.start", text="开启", icon='PLAY')
         sub = row.row(align=True)
         sub.enabled = scene.blockblend_enabled
         sub.operator("blockblend.stop", text="停止", icon='CANCEL')
-        paused = scene.blockblend_paused
-        sub.operator("blockblend.pause",
-                     text="继续" if paused else "暂停",
-                     icon='PLAY' if paused else 'PAUSE')
 
         # 反向同步：从 Blockbench 拉取全量快照合并进当前场景（BB 为权威）
         row = layout.row(align=True)
@@ -73,24 +69,13 @@ class BlockBlendStartOperator(bpy.types.Operator):
 class BlockBlendStopOperator(bpy.types.Operator):
     bl_idname = "blockblend.stop"
     bl_label = "停止"
-    bl_description = "停止同步：取消排队推送与重试，不再响应场景变更"
+    bl_description = "停止同步（双向）：取消排队推送与重试，不再响应场景变更，也不再接收 Blockbench 推送"
 
     def execute(self, context):
         scene = context.scene
         scene.blockblend_enabled = False
-        scene.blockblend_paused = False
         from . import watcher
         watcher.stop()
-        return {'FINISHED'}
-
-
-class BlockBlendPauseOperator(bpy.types.Operator):
-    bl_idname = "blockblend.pause"
-    bl_label = "暂停"
-    bl_description = "暂停/恢复自动同步（暂停时编辑不影响 Blockbench）"
-
-    def execute(self, context):
-        context.scene.blockblend_paused = not context.scene.blockblend_paused
         return {'FINISHED'}
 
 
@@ -181,8 +166,7 @@ class BlockBlendImportOperator(bpy.types.Operator):
 
 
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
-            BlockBlendPauseOperator, BlockBlendPullOperator,
-            BlockBlendPanel)
+            BlockBlendPullOperator, BlockBlendPanel)
 
 
 def register():
