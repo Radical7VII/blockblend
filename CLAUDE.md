@@ -29,7 +29,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
   - 冲突仲裁 = **后改者赢**（last-write-wins）：接收端直接 apply 对方快照，无冲突检测/提示。
   - **receiver 随 addon register 启动**（`__init__.py`），与「开启」开关无关——BB 推送不需要 BL 开同步。
   - 分域权威已移除：无 `bb_model_authority` 开关、无方向锁（watcher 全量序列化）、无 follow.py、无导入 JSON UI（`BlockBlendImportOperator` 类保留但不注册）。`protectModelDomain`（server.ts）保留兼容旧客户端（新客户端不裁剪不触发）。
-- **Blender 端无「只读」强制**：双向模式下 Blender 编辑模型对象会推回 BB（后改者赢）。
+- **错误报告遵循 Blender 惯例（2026-08-04）**：Operator 上下文（手动拉取/导入）用 `self.report({'ERROR'}, ...)` + `{'CANCELLED'}`（进 Info Editor——**唯一能写 Info 的通道**，非 Operator 调不了）；自动同步路径（timer/线程，无 operator 上下文）用 `print(f"[blockblend] ...")` + traceback（Blender 官方 addon 惯例，如 io_scene_gltf2）**并同时写入 `scene.blockblend_last_error`**（N 面板状态框）。全局兜底：`errors.py` 的 `sys.excepthook`（主线程 timer/handler 异常→console+面板）/ `threading.excepthook`（子线程→仅 console，线程不能碰 bpy），随 addon register/unregister 安装/恢复，幂等；**hook 自身绝不抛**（无 bpy/无 scene 时静默降级）。macOS 从 Finder 启动 Blender 时 stdout 被丢弃——print 只在从终端 `blender` 启动或打开 Console 编辑器时可见，这是平台限制不是 bug。新增错误点：面板 + print 两处都写；新增异常分支：让 excepthook 兜底。
 - **scene_id 是稳定 id**（`Scene.blockblend_id`，随 .blend 保存，空时自动生成写回）而非场景名：重命名场景不触发 BB 端 sceneChanged 全清重建。改 scene_id 语义或几何指纹键时两者必须同步。
 
 ## 坐标系（最容易改错的地方）
