@@ -5,7 +5,7 @@ Blender ↔ Blockbench 实时同步插件。
 - **一期（Blender → BB）**：Blender 中建模（mesh/empty 增删改、变换、重命名），近实时（防抖 80ms）同步到 Blockbench Bedrock 模型。
 - **二期**：Empty 动画同步（action/fcurve → Blockbench Animation + Keyframe）。
 - **三期（BB → Blender）**：点「同步到 Blender」把 Blockbench 工程全部内容（bones/cubes/animations）拉取合并进 Blender 当前场景（BB 为权威源）。
-- **四期（双向同步 v2，2026-08-04）**：**真正双向 + 操作完成粒度**。BL 编辑松手/静默后推 BB（防抖 500ms）；BB 编辑完成后推 BL（Blockbench 官方 `finished_edit` 事件（操作完成）→ 500ms 静默窗口 → POST 到 BL 本地接收端 :32457；5s 轮询兜底）。冲突仲裁：后改者赢。动画同样双向。取代此前分域权威模式（界面已简化：只保留 开启/停止 + 同步到 Blender + 时间模式）。
+- **四期（双向同步 v2，2026-08-04）**：**真正双向 + 操作完成粒度**。BL 编辑松手/静默后推 BB（防抖 500ms）；BB 编辑完成后推 BL（Blockbench 官方 `finished_edit` 事件（操作完成）→ 500ms 静默窗口 → POST 到 BL 本地接收端 :32457）。冲突仲裁：后改者赢。动画同样双向。取代此前分域权威模式（界面已简化：只保留 开启/停止 + 同步到 Blender + 时间模式）。
 
 贴图同步在后续路线。
 
@@ -16,7 +16,7 @@ Blender ↔ Blockbench 实时同步插件。
 
 BL (add-on)                        BB (plugin)
   depsgraph 监听                     事件驱动（finished_edit → 500ms 静默）
-  ├─ 防抖 500ms（编辑中重置）          ├─ 5s 低频轮询兜底（非 Undo 变化）
+  ├─ 防抖 500ms（编辑中重置）          ├─ serializeProject 全量快照
   ├─ serialize_scene 全量            ├─ POST /sync-reverse → BL :32457
   └─ POST /sync → BB :32456          └─ apply（收到 BL 推送后重置指纹基线）
         ▲                                  │
@@ -58,7 +58,7 @@ BL (add-on)                        BB (plugin)
 3. 在 Blender 中建模：Add > Mesh > Cube（同步为 Blockbench cube），Add > Empty（同步为 bone/Group）。把 Cube parent 到 Empty 可建立 bone 层级。
 4. 拖动、旋转、缩放、增删、重命名——操作完成后（松手静默 500ms）自动同步到 Blockbench。
 5. **动画同步（双向）**：给 Empty 添加关键帧动画（选中 Empty → 按 I 插入 location/rotation/scale keyframe），开启同步后 Blockbench 出现同名 Animation；在 Blockbench 动画模式编辑 keyframe 也会推回 Blender。
-6. **双向同步（BB → Blender 自动）**：在 Blockbench 中建好/改好工程（增删 cube/bone、改 pivot/UV、编辑动画），操作完成后 BB 插件自动推送到 Blender（~1.5s 内）。BB 工程全部内容（bone/Group → Empty、cube → Mesh、Animation → action）按 id 合并进当前场景，BB 中删除的内容在 Blender 同步后也删除。bone 组直接用 Empty 表示（顶层无父对象）；带纹理的 cube 还原每面 UV 层与材质名（enabled=false 的面跳过，负尺寸面翻转）；只动带 BlockBlend ID 的对象，你自己建的无 id 对象不受影响。冲突仲裁 = 后改者赢（后推送的一边覆盖同对象改动）。
+6. **双向同步（BB → Blender 自动）**：在 Blockbench 中建好/改好工程（增删 cube/bone、改 pivot/UV、编辑动画），操作完成后 BB 插件自动推送到 Blender（~500ms 内）。BB 工程全部内容（bone/Group → Empty、cube → Mesh、Animation → action）按 id 合并进当前场景，BB 中删除的内容在 Blender 同步后也删除。bone 组直接用 Empty 表示（顶层无父对象）；带纹理的 cube 还原每面 UV 层与材质名（enabled=false 的面跳过，负尺寸面翻转）；只动带 BlockBlend ID 的对象，你自己建的无 id 对象不受影响。冲突仲裁 = 后改者赢（后推送的一边覆盖同对象改动）。
 
 ### 面板控件
 
@@ -101,7 +101,7 @@ BL (add-on)                        BB (plugin)
 - **动画 length 跟随 Blender 播放范围**（`(frame_end−frame_start)/fps`），不是 keyframe 覆盖范围；改 Blender 时间轴起止帧会触发重新同步。keyframe 时间相对播放范围起点偏移（帧 0 < frame_start 时 clamp 到 0）。
 - Blender BEZIER 插值降级为 Blockbench catmullrom（视觉近似，非精确贝塞尔）。
 - 动画级 diff 整条重建：在 Blockbench 手动编辑的动画会被下次同步覆盖（后改者赢语义，与几何一致）。
-- **双向同步（四期）触发粒度**：操作完成后同步（BL 防抖默认 500ms；BB 侧 `finished_edit` 事件（`Undo.finishEdit()` 触发，一次拖动/编辑 = 一次事件，源码 `js/undo.js` 验证）+ 500ms 静默窗口），~500ms 到位；不是拖拽过程实时。**冲突仲裁 = 后改者赢**：两端快速交替编辑同一对象可能覆盖对方未推送的改动（无冲突提示）。BB 端 5s 低频轮询兜底纹理绘制/非 Undo 修改/事件丢失；打开/新建工程由 `load_project`/`new_project` 事件触发。
+- **双向同步（四期）触发粒度**：操作完成后同步（BL 防抖默认 500ms；BB 侧 `finished_edit` 事件（`Undo.finishEdit()` 触发，一次拖动/编辑 = 一次事件，源码 `js/undo.js` 验证）+ 500ms 静默窗口），~500ms 到位；不是拖拽过程实时。**冲突仲裁 = 后改者赢**：两端快速交替编辑同一对象可能覆盖对方未推送的改动（无冲突提示）。打开/新建工程由 `load_project`/`new_project` 事件触发；不走 Undo 的修改（控制台/脚本直接改属性、纹理绘制位图）不触发同步（已知限制）。
 - **全新 BB 工程（从未经 Blender 推送）拉取后再开启正向同步**：BB 端会产生同名重复节点（id 反查无记录）；经 Blender 推送过的工程无此问题。
 - 拉取只动带 BlockBlend ID 的对象：BB 中删除的内容在 Blender 侧对应对象被删除；用户自建无 id 对象不受影响。
 - Blockbench 端整次 diff 合并为单条 Undo（设计决策，避免拖动产生几百条 undo）。

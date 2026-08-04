@@ -20,7 +20,7 @@
 
 - 冲突检测/提示（后改者赢，不弹窗）。
 - 增量传输（仍全量快照 + 两端 diff；增量留后续）。
-- BB 事件驱动推送：`Blockbench.on('finished_edit')`（`Undo.finishEdit()` 派发，一次拖动/编辑 = 一次事件，源码 `js/undo.js` 验证）+ `load_project`/`new_project` 触发对齐；5s 低频轮询兜底非 Undo 变化。
+- BB 事件驱动推送（无轮询）：`Blockbench.on('finished_edit')`（`Undo.finishEdit()` 派发，一次拖动/编辑 = 一次事件，源码 `js/undo.js` 验证）+ `load_project`/`new_project` 触发对齐；不走 Undo 的修改不触发（已知限制）。
 - 纹理位图传输（现状限制）。
 
 ## 2. 总体架构
@@ -30,7 +30,7 @@
 
 BL (add-on)                        BB (plugin)
   depsgraph 监听                     事件驱动（finished_edit → 500ms 静默）
-  ├─ 防抖 500ms（编辑中重置）          ├─ 5s 低频轮询兜底（非 Undo 变化）
+  ├─ 防抖 500ms（编辑中重置）          ├─ serializeProject 全量快照
   ├─ serialize_scene 全量            ├─ POST /sync-reverse → BL :32457
   └─ POST /sync → BB :32456          └─ apply（收到 BL 推送后重置指纹基线）
         ▲                                  │
@@ -46,7 +46,7 @@ BL (add-on)                        BB (plugin)
 ## 3. 触发粒度（静默窗口）
 
 - BL：`watcher._debounce_ms` 默认 80 → **500ms**（偏好设置可配）。连续编辑（拖动/改 keyframe）期间 depsgraph 持续置 `_dirty`、timer 每次重注册，停止编辑静默 500ms 后推送一次。Blender 无「操作完成」原生事件，静默窗口是标准等价物。
-- BB：`finished_edit` 事件（操作完成）→ `markDirty` 重置 500ms 静默窗口 → 静默后 `serializeProject()` 全量推送一次；`load_project`/`new_project` 打开/新建工程立即对齐。5s 低频轮询兜底纹理绘制/非 Undo 修改/事件丢失（均经指纹比对）。
+- BB：`finished_edit` 事件（操作完成）→ `markDirty` 重置 500ms 静默窗口 → 静默后 `serializeProject()` 全量推送一次；`load_project`/`new_project` 打开/新建工程立即对齐。无轮询（几何/动画编辑均经 Undo 系统，事件全覆盖）。
 
 ## 4. 冲突仲裁（后改者赢）
 
@@ -72,7 +72,7 @@ BL (add-on)                        BB (plugin)
 | 文件 | 改动 |
 |---|---|
 | `snapshot.ts` | 新增轻量 `projectFingerprint()`（节点 key 值 hash，不含动画 keyframe 细节） |
-| `index.ts` | `finished_edit` 事件驱动 + 500ms 静默窗口 + `serializeProject()` POST 到 BL :32457；`onSync` apply 成功后重置指纹基线；5s 轮询兜底 |
+| `index.ts` | `finished_edit` 事件驱动（无轮询）+ 500ms 静默窗口 + `serializeProject()` POST 到 BL :32457；`onSync` apply 成功后重置指纹基线 |
 | `server.ts` | `protectModelDomain` 保留（旧 BL 客户端兼容，新客户端不裁剪不触发） |
 
 ### 协议
@@ -89,6 +89,6 @@ BL (add-on)                        BB (plugin)
 
 ## 7. 已知限制
 
-- 静默窗口（BL 500ms 防抖；BB `finished_edit` 事件 + 500ms）：编辑确认后 ~500ms 同步到位。
+- 已知限制：不走 Undo 的 BB 修改（控制台/脚本直接改属性、纹理绘制位图）不触发 BB → BL 同步；纹理位图本来就不在同步内容里，几何/动画全部编辑路径均经 Undo 已验证（拖动、旋转、缩放、属性面板、keyframe、动画增删改/重命名、节点增删、Outliner 操作）。
 - 后改者赢：极端并发编辑丢改动，无冲突提示。
 - 动画整条重建（BB 端 updateAnimation）与 BEZIER 降级等现状限制不变。
