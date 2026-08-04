@@ -16,10 +16,33 @@ interface NetModule {
   createServer(cb: (socket: NetSocket) => void): NetServer;
 }
 
+export interface SnapshotResult {
+  ok: boolean;
+  payload?: SyncPayload;
+  error?: string;
+}
+
 export interface ServerCallbacks {
   onSync: (payload: SyncPayload) => { ok: boolean; error?: string; applied?: { bones: number; cubes: number }; warnings?: string[] };
   onHealth: () => boolean;
-  onSnapshot: () => { ok: boolean; payload?: SyncPayload; error?: string };
+  onSnapshot: (domains?: string) => SnapshotResult;
+}
+
+/** 模型域保护：payload 声明不含 'model'（Blender 模型权威模式下只推动画域）时，
+ *  用 BB 自身当前工程快照的几何填充，保证几何 diff 恒空、BB 模型永不被
+ *  Blender 的空/旧几何覆盖。首次推送（applier 无 lastPayload）也安全：
+ *  sceneChanged 全量 added 的是 BB 自己的节点，applier 按 uuid 复用。 */
+export function protectModelDomain(
+  payload: SyncPayload,
+  onSnapshot: () => SnapshotResult,
+): SyncPayload {
+  if (payload.domains && !payload.domains.includes('model')) {
+    const snap = onSnapshot();
+    if (snap.ok && snap.payload) {
+      return { ...payload, bones: snap.payload.bones, cubes: snap.payload.cubes };
+    }
+  }
+  return payload;
 }
 
 const OK = 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n';
@@ -103,23 +126,28 @@ export class BlockBlendServer {
 
   private route(socket: NetSocket, method: string, path: string, body: string) {
     let resp: string;
-    if (method === 'GET' && path === '/health') {
+    // query 仅用于 GET /snapshot?domains=model（模型域裁剪）
+    const q = path.indexOf('?');
+    const pathOnly = q === -1 ? path : path.slice(0, q);
+    const query = q === -1 ? undefined : path.slice(q + 1);
+    if (method === 'GET' && pathOnly === '/health') {
       resp = respond(OK, { ok: this.cb.onHealth() });
-    } else if (method === 'GET' && path === '/snapshot') {
+    } else if (method === 'GET' && pathOnly === '/snapshot') {
       try {
-        const r = this.cb.onSnapshot();
+        const r = this.cb.onSnapshot(query);
         resp = r.ok ? respond(OK, r.payload) : respond(ERR, r);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         resp = respond(ERR, { ok: false, error: msg });
       }
-    } else if (method === 'POST' && path === '/sync') {
+    } else if (method === 'POST' && pathOnly === '/sync') {
       try {
         const p = JSON.parse(body) as SyncPayload;
         if (p.protocol !== 'blockblend' || p.version !== 2) {
           resp = respond(BAD, { ok: false, error: 'protocol mismatch' });
         } else {
-          const r = this.cb.onSync(p);
+          const effective = protectModelDomain(p, () => this.cb.onSnapshot());
+          const r = this.cb.onSync(effective);
           resp = respond(r.ok ? OK : ERR, r);
         }
       } catch (e) {

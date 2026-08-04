@@ -1,6 +1,6 @@
 /// <reference types="blockbench-types" />
 import { applier } from './applier.ts';
-import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, BoneChannel, KeyframePayload } from './types.ts';
+import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, BoneChannel, KeyframePayload, Domain } from './types.ts';
 
 const ROOT_ID = 'bb_root';
 
@@ -65,7 +65,20 @@ function extractChannel(kfs: _Keyframe[]): KeyframePayload[] {
   return out;
 }
 
-export function serializeProject(): SnapshotResult {
+/** 解析 GET /snapshot?domains=... 的 query 值：'model'|'animation'|'model,animation'。
+ *  空串/非法值 → undefined（全量，向后兼容）。 */
+export function parseDomains(raw: string | undefined | null): Domain[] | undefined {
+  if (!raw) return undefined;
+  const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return undefined;
+  const out: Domain[] = [];
+  for (const p of parts) {
+    if (p === 'model' || p === 'animation') out.push(p);
+  }
+  return out.length ? out : undefined;
+}
+
+export function serializeProject(domains?: Domain[]): SnapshotResult {
   if (typeof Format === 'undefined' || Format.id !== 'bedrock') {
     return { ok: false, error: '当前项目格式不是 Bedrock，请在 Blockbench 切换到 Bedrock 格式' };
   }
@@ -133,6 +146,8 @@ export function serializeProject(): SnapshotResult {
   walk(Outliner.root, ROOT_ID);
 
   const animations: AnimationPayload[] = [];
+  // domains 裁剪：不含 'animation' 时跳过逐 keyframe 序列化（模型跟随场景只关心几何）
+  if (domains === undefined || domains.includes('animation')) {
   for (const anim of AnimationItem.all) {
     const bonesByAnim: Record<string, BoneChannel> = {};
     for (const animatorId of Object.keys(anim.animators)) {
@@ -156,6 +171,7 @@ export function serializeProject(): SnapshotResult {
       fps: 24, // 仅供参考,Blender 端以本地 fps 换算帧号
       bones: bonesByAnim,
     });
+  }
   }
 
   const payload: SyncPayload = {

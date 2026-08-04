@@ -41,6 +41,17 @@ class BlockBlendPanel(bpy.types.Panel):
         row.operator("blockblend.import_model", text="导入 JSON…", icon='FILE_FOLDER')
         layout.label(text="导入 JSON 用于排查模型结构，与拉取同语义（BB 权威）", icon='INFO')
 
+        # BB 模型权威模式（分域权威 spec 2026-08-04）：模型域 BB 权威 + 自动跟随
+        layout.prop(scene, "blockblend_bb_model_authority", text="BB 模型权威（自动跟随）")
+        if scene.blockblend_bb_model_authority:
+            box2 = layout.box()
+            icon = 'LINKED' if scene.blockblend_follow_status == "跟随中" else 'UNLINKED'
+            box2.label(text=f"模型跟随: {scene.blockblend_follow_status}", icon=icon)
+            if scene.blockblend_follow_last_error:
+                box2.label(text=scene.blockblend_follow_last_error, icon='ERROR')
+            if scene.blockblend_follow_last_sync:
+                box2.label(text=f"上次跟随: {scene.blockblend_follow_last_sync}")
+
         # 连接：端口在偏好设置
         # 动画时间映射：帧号直映（默认）/ 时间归一化
         layout.prop(scene, "blockblend_time_mode")
@@ -184,7 +195,8 @@ class BlockBlendImportOperator(bpy.types.Operator):
 
 
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
-            BlockBlendPullOperator, BlockBlendImportOperator, BlockBlendPanel)
+            BlockBlendPauseOperator, BlockBlendPullOperator,
+            BlockBlendImportOperator, BlockBlendPanel)
 
 
 def register():

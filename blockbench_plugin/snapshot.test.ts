@@ -138,7 +138,7 @@ globalThis.Project = { name: 'TestProject' };
 globalThis.Format = { id: 'bedrock' };
 globalThis.AnimationItem = { all: [] as any[] };
 
-const { serializeProject } = await import('./snapshot.ts');
+const { serializeProject, parseDomains } = await import('./snapshot.ts');
 const { applier } = await import('./applier.ts');
 
 // 清理:每次测试前重置工程与 applier 反查映射(避免跨测试串扰)
@@ -364,6 +364,35 @@ test('locator/texture_mesh/null_object 跳过', () => {
   const p = (serializeProject() as { ok: true; payload: any }).payload;
   assert.equal(p.bones.length, 1, '只有合成根 bb_root');
   assert.equal(p.cubes.length, 0);
+});
+
+test('domains=model 时跳过动画序列化(几何保留)', () => {
+  reset();
+  const g = new MockGroup({ name: 'Bone' });
+  const c = new MockCube({ name: 'C1', from: [-8, -8, -8], to: [8, 8, 8] });
+  Outliner.root = [g, c];
+  const anim = new MockAnimation({
+    name: 'Walk', length: 2, loop: 'loop',
+    animators: { a1: new MockBoneAnimator({ group: g, rotations: [new MockKeyframe({ time: 0, values: [0, 0, 0] })] }) },
+  });
+  AnimationItem.all = [anim];
+  const p = (serializeProject(['model']) as { ok: true; payload: any }).payload;
+  assert.equal(p.animations.length, 0, '模型域裁剪后无动画');
+  assert.equal(p.cubes.length, 1, '几何照常序列化');
+  assert.equal(p.bones.length, 2, 'bb_root + Bone');
+  // 全量(缺省)时动画仍在
+  const full = (serializeProject() as { ok: true; payload: any }).payload;
+  assert.equal(full.animations.length, 1);
+});
+
+test('parseDomains 解析 query 值', () => {
+  assert.deepEqual(parseDomains('model'), ['model']);
+  assert.deepEqual(parseDomains('animation'), ['animation']);
+  assert.deepEqual(parseDomains('model,animation'), ['model', 'animation']);
+  assert.deepEqual(parseDomains(''), undefined);
+  assert.deepEqual(parseDomains(undefined), undefined);
+  assert.deepEqual(parseDomains('bogus'), undefined, '非法值全部过滤 → 全量');
+  assert.deepEqual(parseDomains('model,bogus'), ['model'], '非法项过滤,合法项保留');
 });
 
 test('无 getGroup 的 animator(EffectAnimator 等)跳过,group 缺失跳过', () => {

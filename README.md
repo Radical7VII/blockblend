@@ -1,8 +1,13 @@
 # BlockBlend
 
-Blender → Blockbench 的实时几何同步。在 Blender 中建模（mesh/empty 的增删改、变换、重命名），近实时（防抖 80ms）同步到 Blockbench 的 Bedrock 模型。二期已加入 Empty 动画同步（action/fcurve → Blockbench Animation + Keyframe）。三期加入反向同步：点「同步到 Blender」把 Blockbench 工程全部内容（bones/cubes/animations）拉取合并进 Blender 当前场景（BB 为权威源）。
+Blender ↔ Blockbench 实时同步插件。
 
-双向同步已具备（正向实时推送 + 反向手动拉取）；贴图同步在后续路线。
+- **一期（Blender → BB）**：Blender 中建模（mesh/empty 增删改、变换、重命名），近实时（防抖 80ms）同步到 Blockbench Bedrock 模型。
+- **二期**：Empty 动画同步（action/fcurve → Blockbench Animation + Keyframe）。
+- **三期（BB → Blender）**：点「同步到 Blender」把 Blockbench 工程全部内容（bones/cubes/animations）拉取合并进 Blender 当前场景（BB 为权威源）。
+- **四期（分域权威，2026-08-04）**：**BB 做模型、Blender 做动画、BB 最终导出**。「BB 模型权威」开关：模型域（bones/cubes/UV/贴图）BB 编辑自动轮询跟随到 Blender 舞台（只读投影），Blender 只负责动画并实时推回 BB，导出在 BB。
+
+贴图同步在后续路线。
 
 ## 架构
 
@@ -16,12 +21,19 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
                                    │ GET /snapshot（「同步到 Blender」按钮）
   importer.apply_snapshot ────────┘
   (BB 工程 → Empty/Mesh/action)
+
+  ── 分域权威模式（BB 模型权威开关）──
+  BB 改模型 ──GET /snapshot?domains=model──► Blender 舞台自动跟随
+              （follow.py 轮询 1s + 指纹 + apply_snapshot 增量对账）
+  Blender 动画 ──POST /sync?domains=animation──► BB 仅应用动画域
+              （server 层用 BB 自身工程填充几何 → 几何 diff 恒空，模型不被覆盖）
 ```
 
-- Blockbench 起 HTTP server，Blender 主动推送。
+- Blockbench 起 HTTP server，Blender 主动推送（或跟随轮询拉取）。
 - 全量快照 + Blockbench 端 id diff：无状态、无漂移、易调试。
 - 坐标映射 `[-x, z, y]`（X 翻号 + swap，Blender 右手系 Z-up → Blockbench 右手系 Y-up，保定向预览一致；旋转 X 分量翻号）。2026-08-04 从 mcblend 语义切回（mcblend 的 `[x,z,y]` 纯 swap 是镜像变换，Blockbench 里模型左右颠倒）。
 - 动画同步（二期）：Blender 的 Empty 动画（`action` + `fcurves`）采样式导出为 Blockbench Animation；keyframe 值相对 rest pose 的 delta，坐标映射与几何一致；插值 LINEAR→linear / CONSTANT→step / BEZIER→catmullrom。
+- 分域权威（四期）：模型域 BB 权威 + 动画域 Blender 权威，两个方向不重叠，天然无冲突仲裁。协议 `domains` 字段裁剪 + 接收端保护（详见 `docs/specs/2026-08-04-blockblend-bb-model-authority.md`）。
 
 ## 安装
 
@@ -55,10 +67,11 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 ### 面板控件
 
 - **开启 / 停止 / 暂停**：单次按钮。「开启」= 启动同步并立即推送一次全量快照，之后实时跟随变更；已开启时再点「开启」= 手动对齐（重推一次）。「停止」= 停止同步（取消排队推送与重试，不再响应场景变更）；未开启时「停止/暂停」置灰。「暂停」= 暂停/恢复自动同步（暂停时编辑不影响 Blockbench，按钮变「继续」）。
-- **同步到 Blender**：从 Blockbench 拉取整个工程合并进当前场景（Blockbench 为权威源）。无需先「开启」；拉取后若「开启」已启用，随后推送同 id 到 BB 无变更（幂等）。**与导入 JSON 共用同一套构建算法**（mcblend 同步：pivot 绝对 + keep-transform、SPHERE bone、UV/材质）。
+- **BB 模型权威（自动跟随）**（四期）：开启后模型域归 Blockbench——BB 里建/改模型（cube/pivot/UV/层级/命名）在 ~1s 内自动跟随到 Blender 舞台；Blender 的几何改动不推回 BB（方向锁），Blender 只做动画（动画照常实时推 BB）。开启时正向推送自动裁剪为只推动画域。**注意：开启本开关时运行中的 Blockbench 插件需是新构建（含 domains 协议支持）。**
+- **同步到 Blender**：从 Blockbench 拉取整个工程合并进当前场景（Blockbench 为权威源，**含动画**）。无需先「开启」；拉取后若「开启」已启用，随后推送同 id 到 BB 无变更（幂等）。**与导入 JSON 共用同一套构建算法**（mcblend 同步：pivot 绝对 + keep-transform、SPHERE bone、UV/材质）。模型权威模式下此按钮定位为**一次性迁移/全量对齐**（如首次打开 BB 工程把模型 + 现成动画带进 Blender）；日常模型对齐走「BB 模型权威」自动跟随（只模型域，不覆盖你正在做的动画）。
 - **导入 JSON…**：本地选择 `.bbmodel` 或 Bedrock `geometry.json` 文件直接导入（与拉取同语义：BB 权威、按 id 合并、支持 UV/材质名）。构建技术对齐 mcblend 导入器：bone 组用 SPHERE 空对象显示（半径 0.2）、cube 顶点式重建（原点 = 枢轴）、pivot 绝对坐标；坐标映射 `[-x,z,y]` 与拉取/正向同步一致（2026-08-04 切回翻 X）。用于不启动 Blockbench 时排查模型结构；不支持动画（动画需经「同步到 Blender」…
 - **时间模式**：动画 keyframe 时间映射——「帧号」= 相对 Blender 播放范围起点偏移（frame_start 映射到 Blockbench 帧 0，默认）；「时间换算」= 动画首帧归一化到 0。
-- **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
+- **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。模型权威模式开启时额外显示模型跟随状态（跟随中 / 未连接 + 上次跟随时间 + 错误）。
 - **对象 ID 自动管理**：无需手动指定。同步时插件为每个对象自动生成稳定 BlockBlend ID（随 .blend 保存，跨会话/重开文件不变），Blockbench 端按 id 增删改，不会因重开文件产生重复节点。
 
 ### 偏好设置（Preferences > Add-ons > BlockBlend）
@@ -84,7 +97,9 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 
 反向同步已在真实 Blender 5.1 冒烟验证（2026-08-01）：BB 快照 → Empty（含 XZY 旋转映射）/Mesh（含非居中枢轴）/action（rest + delta 的 fcurve 值、插值、帧号、循环）全部正确；幂等重放不重复建对象、fcurve 不叠加；stale 对象删除、无 id 对象不动。跨语言联调：Python client GET /snapshot 拉到 BB 快照通过。
 
-自动化测试：Python 132 + TypeScript 42，全部通过（3 个 importer 用例需真实 Blender，离线跳过）。
+分域权威已在真实 Blender 5.1 冒烟验证（2026-08-04）：apply_snapshot(domains=('model',)) 只应用几何不创建 action；rest 重映射（BB 改 pivot → fcurve 平移、动画 delta 保持）；增量对账（同 payload 重复 apply 不重建 mesh）。跨语言联调（Node harness 32457）：POST /sync domains=['animation'] 几何被 BB 自身快照填充（bones=4 cubes=1，保护生效）、无 domains 不填充；GET /snapshot?domains=model 正常解析。
+
+自动化测试：Python 141 + TypeScript 48，全部通过（3 个 importer 用例需真实 Blender，离线跳过）。
 
 ## 已知限制
 
@@ -103,6 +118,7 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 - Blockbench 格式必须是 Bedrock；切到其他格式会提示并跳过应用。
 - 单窗口同步（连一个 Blockbench 实例）。
 - 断连后自动重试：发送失败按 1s→2s→4s→8s→10s 指数退避（封顶 10s），成功后清零；无需手动干预。
+- **分域权威模式（四期）**：模型权威模式下 Blender 手动编辑模型对象（拖 Empty 摆 pose）不推回 BB，且在下一次 BB 快照变化时被覆盖（Blender 侧无「只读」强制，仅靠方向锁忽略；漂移提示留 M2）；跟随删除 bone 时其 action 绑定不自动解除（孤儿引用，动作数据仍保留在 data.actions，留 M2）；模型跟随用 1s 轮询（BB 端无类型化工程变化事件），编辑延迟 ~1s。
 
 ## 开发
 
@@ -112,15 +128,16 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 blockblend/
 ├── blender_addon/        # Blender add-on（纯 Python）
 │   ├── coord.py          # 坐标转换纯函数（可单测，无 bpy 依赖）
-│   ├── serializer.py     # 场景 → 协议 payload
-│   ├── client.py         # HTTP POST（子线程）
-│   ├── watcher.py        # depsgraph + 防抖 timer
-│   ├── props.py / ui.py  # 属性与 N 面板
+│   ├── serializer.py     # 场景 → 协议 payload（含 domains 域裁剪）
+│   ├── client.py         # HTTP POST/GET（子线程；get_snapshot 支持 domains query）
+│   ├── watcher.py        # depsgraph + 防抖 timer（模型权威模式方向锁）
+│   ├── follow.py         # BB 模型权威跟随：轮询 GET /snapshot?domains=model + 指纹
+│   ├── props.py / ui.py  # 属性与 N 面板（含「BB 模型权威」开关）
 │   └── __init__.py
 ├── blockbench_plugin/    # Blockbench 插件（TypeScript + esbuild）
-│   ├── types.ts          # 协议类型
+│   ├── types.ts          # 协议类型（含 domains 字段）
 │   ├── diff.ts           # 快照 diff（纯函数，可单测）
-│   ├── server.ts         # net TCP + 极简 HTTP
+│   ├── server.ts         # net TCP + 极简 HTTP（GET /snapshot?domains=、POST 模型域保护）
 │   ├── applier.ts        # 应用 diff 到 Blockbench
 │   ├── index.ts          # BBPlugin.register 入口
 │   └── build.mjs
@@ -155,12 +172,14 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 - [设计 spec](docs/specs/2026-07-30-blockblend-design.md)
 - [动画同步 spec（二期）](docs/specs/2026-08-01-blockblend-animation-sync.md)
 - [反向同步 spec（三期）](docs/specs/2026-08-01-blockblend-reverse-sync.md)
+- [分域权威 spec（四期：BB 做模型、Blender 做动画、BB 导出）](docs/specs/2026-08-04-blockblend-bb-model-authority.md)
 - [实现计划](docs/plans/2026-07-30-blockblend.md)
 - [二期动画实现计划](docs/plans/2026-08-01-blockblend-animation-sync.md)
 
 ## 后续路线
 
 1. 纹理位图传输（材质名 + UV 已就绪，缺位图与 per-face 材质差异）
-2. 双向自动同步（BB 编辑实时推 BL）
-3. 协议级增量推送（Blender 端几何指纹缓存已落地，仅剩未变化对象的网络传输优化）
-4. 多会话（同时连多个 Blockbench 窗口）
+2. 分域权威 M2：孤儿 action 处理（跟随删除 bone 时解除其 action 绑定）、动画 id 语义统一（Blender 推送时给 action 写 blockblend_id，为动画域双向留路）
+3. 分域权威 M3（可选）：BB 事件驱动替代轮询、本地几何漂移检测提示
+4. 协议级增量推送（Blender 端几何指纹缓存已落地，仅剩未变化对象的网络传输优化）
+5. 多会话（同时连多个 Blockbench 窗口）

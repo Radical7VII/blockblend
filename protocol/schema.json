@@ -9,6 +9,11 @@
     "source": { "enum": ["blender", "blockbench"] },
     "scene_id": { "type": "string" },
     "scale": { "type": "number", "minimum": 0 },
+    "domains": {
+      "type": "array",
+      "items": { "enum": ["model", "animation"] },
+      "description": "本快照携带的数据域；缺省 = 模型+动画（旧客户端向后兼容）。模型权威模式 Blender 只推 ['animation']"
+    },
     "bones": {
       "type": "array",
       "items": {

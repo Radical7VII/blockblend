@@ -30,6 +30,8 @@ export interface CubePayload {
   texture_size: [number, number] | null;
 }
 
+export type Domain = 'model' | 'animation';
+
 export interface SyncPayload {
   protocol: 'blockblend';
   version: 2;
@@ -39,6 +41,9 @@ export interface SyncPayload {
   bones: BonePayload[];
   cubes: CubePayload[];
   animations: AnimationPayload[];
+  /** 本快照携带的数据域；缺省 = 模型+动画（旧客户端向后兼容）。
+   *  模型权威模式 Blender 只推 ['animation']；接收端据此保护非权威域。 */
+  domains?: Domain[];
 }
 
 export interface BoneDiff {

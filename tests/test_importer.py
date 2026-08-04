@@ -848,3 +848,93 @@ def test_animation_extends_frame_end_not_shrinks():
     data3 = FakeData()
     apply_snapshot(scene3, _payload(bones=[_bone("bb_root")]), 16.0, data=data3)
     assert scene3.frame_end == 30
+
+
+# ── 分域权威（spec 2026-08-04）：domains 裁剪 / 增量对账 / rest 重映射 ──
+
+
+def test_apply_snapshot_model_domain_skips_animations():
+    """模型跟随传 domains=('model',)：只应用几何，不创建/删除 action，播放范围不动。"""
+    scene = FakeScene(fps=24, frame_start=1)
+    data = FakeData()
+    payload = _payload(
+        bones=[_bone("bb_root"), _bone("b1", pivot=(0.0, 16.0, 0.0))],
+        cubes=[_cube("c1")],
+        animations=[_animation("A1", bones={
+            "b1": {"rotation": [{"time": 0.0, "value": [90.0, 0.0, 0.0],
+                                   "interpolation": "linear"}],
+                   "position": [], "scale": []}})],
+    )
+    stats, warnings = apply_snapshot(scene, payload, 16.0, data=data,
+                                     domains=("model",))
+    assert stats == {"bones": 1, "cubes": 1, "animations": 0, "deleted": 0}
+    assert warnings == []
+    assert len(data.actions) == 0, "模型域不应用动画 → 不创建 action"
+    empties = [o for o in scene.objects if o.blockblend_id == "b1"]
+    assert len(empties) == 1 and empties[0].animation_data is None
+    assert scene.frame_end == 250, "播放范围调整属动画域，模型域不动"
+
+
+def test_rest_remap_preserves_animation_delta():
+    """BB 改 bone pivot 且 bone 有动画：rest 更新时 fcurve 平移，动画 delta 保持。
+
+    场景：b1 位置动画（keyframe 绝对 = rest + delta）。pivot (0,16,0) → (0,32,0)
+    后 rest Blender 从 (0,0,1) 变 (0,0,2)，location z fcurve 平移 +1；
+    delta（相对新 rest）不变，后续正向推送 BB 动画数据不漂移。
+    """
+    scene = FakeScene(fps=24, frame_start=1)
+    data = FakeData()
+    payload1 = _payload(
+        bones=[_bone("bb_root"), _bone("b1", pivot=(0.0, 16.0, 0.0))],
+        animations=[_animation("A1", bones={
+            "b1": {"position": [{"time": 0.0, "value": [16.0, 0.0, 0.0],
+                                   "interpolation": "linear"}],
+                   "rotation": [], "scale": []}})],
+    )
+    apply_snapshot(scene, payload1, 16.0, data=data)
+    empty = next(o for o in scene.objects if o.blockblend_id == "b1")
+    action = empty.animation_data.action
+    # rest loc = (0,0,1)（pivot (0,16,0)）；delta = to_bl_vec([16,0,0],16) = (-1,0,0)
+    assert tuple(empty.location) == (0.0, 0.0, 1.0)
+    loc_x = _fcurve(action, "location", 0)
+    assert loc_x.keyframe_points[0].co == (1.0, -1.0)
+    loc_z = _fcurve(action, "location", 2)
+    assert loc_z.keyframe_points[0].co == (1.0, 1.0)
+
+    # BB 改 pivot → 模型域跟随（不应用动画域）：rest (0,0,2)，fcurve 平移 (0,0,+1)
+    payload2 = _payload(
+        bones=[_bone("bb_root"), _bone("b1", pivot=(0.0, 32.0, 0.0))])
+    stats, warnings = apply_snapshot(scene, payload2, 16.0, data=data,
+                                     domains=("model",))
+    assert stats["animations"] == 0
+    assert tuple(empty.location) == (0.0, 0.0, 2.0)
+    assert loc_z.keyframe_points[0].co == (1.0, 2.0), "fcurve 随 rest 平移，delta 保持"
+    assert loc_x.keyframe_points[0].co == (1.0, -1.0), "x 通道不受 y 方向 rest 变化影响"
+
+
+def test_upsert_cube_skips_rebuild_when_unchanged():
+    """dims/transform/name 一致时跳过重建（增量对账）：网格数据不被重写。
+
+    fake 无 dimensions（depsgraph 依赖）→ 默认重建（方向安全）；手动设上后
+    未变化 cube 跳过重建（哨兵顶点保留），几何变化时重建（哨兵被冲掉）。
+    """
+    scene = FakeScene()
+    data = FakeData()
+    payload = _payload(
+        bones=[_bone("bb_root")],
+        cubes=[_cube("c1", size=(16.0, 16.0, 16.0), pivot=(8.0, 8.0, 8.0))])
+    apply_snapshot(scene, payload, 16.0, data=data)
+    obj = next(o for o in scene.objects if o.blockblend_id == "c1")
+    assert len(obj.data.vertices) == 8, "顶点式 cube = 8 角点"
+    # 模拟真实 bpy（depsgraph 刷新后 dimensions 准确）
+    obj.dimensions = (1.0, 1.0, 1.0)
+    obj.data.vertices[0] = ("SENTINEL",)
+    stats, warnings = apply_snapshot(scene, payload, 16.0, data=data)
+    assert obj.data.vertices[0] == ("SENTINEL",), "未变化 cube 不应重建网格"
+
+    # 几何变化（size 16→32 x 轴）→ 重建，哨兵被冲掉
+    payload2 = _payload(
+        bones=[_bone("bb_root")],
+        cubes=[_cube("c1", size=(32.0, 16.0, 16.0), pivot=(8.0, 8.0, 8.0))])
+    apply_snapshot(scene, payload2, 16.0, data=data)
+    assert obj.data.vertices[0] != ("SENTINEL",), "几何变化应重建"

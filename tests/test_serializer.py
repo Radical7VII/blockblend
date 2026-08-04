@@ -913,3 +913,25 @@ def test_dict_scene_without_id_falls_back_to_name():
     assert p1["scene_id"] == "mymodel"
     p2 = serialize_scene(scene, scale=1.0)
     assert p2["scene_id"] == "mymodel", "dict 形式无写回，保持稳定"
+
+
+def test_domains_animation_only_drops_geometry():
+    """模型权威模式只推动画域：bones/cubes 发空 + domains 标记。"""
+    empty = FakeObj("E", "uE", 'EMPTY', FakeMatrix((1.0, 2.0, 3.0)))
+    cube = FakeObj("C", "uC", 'MESH', FakeMatrix((5.0, 0.0, 0.0)),
+                   dims=(2.0, 2.0, 2.0))
+    scene = FakeScene([empty, cube])
+    payload = serialize_scene(scene, scale=1.0, domains=('animation',))
+    assert payload["bones"] == []
+    assert payload["cubes"] == []
+    assert payload["domains"] == ['animation']
+    assert payload["scene_id"] == scene.blockblend_id, "其余字段保留"
+
+
+def test_domains_default_full_payload():
+    """缺省 domains = 全量（向后兼容），payload 显式标记。"""
+    empty = FakeObj("E", "uE", 'EMPTY', FakeMatrix((1.0, 0.0, 0.0)))
+    scene = FakeScene([empty])
+    payload = serialize_scene(scene, scale=1.0)
+    assert len(payload["bones"]) == 2  # bb_root + E
+    assert payload["domains"] == ['model', 'animation']
