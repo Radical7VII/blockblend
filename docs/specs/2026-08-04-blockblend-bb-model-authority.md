@@ -1,6 +1,6 @@
 # BlockBlend 设计文档：分域权威（BB 做模型、Blender 做动画、BB 导出）
 
-- 状态：**设计已确认（2026-08-04）**，M1 实现中
+- 状态：**已废弃（2026-08-04），被 `2026-08-04-blockblend-bidirectional-sync.md`（双向同步 v2）取代**——用户决策：不做单向权威，做真正双向 + 操作完成粒度。本文保留作历史参考。
 - 日期：2026-08-04
 - 阶段：四期（分域权威）
 - 关联：一期几何同步 `2026-07-30-blockblend-design.md`；二期动画同步 `2026-08-01-blockblend-animation-sync.md`；三期反向同步 `2026-08-01-blockblend-reverse-sync.md`

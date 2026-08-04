@@ -1,6 +1,41 @@
 /// <reference types="blockbench-types" />
 import { applier } from './applier.ts';
 import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, BoneChannel, KeyframePayload, Domain } from './types.ts';
+import { fnv1a } from './diff.ts';
+
+// 双向同步 v2 变化检测：静默窗口（编辑停止多久后推送）。与 index.ts 共用。
+export const QUIET_MS = 500;
+
+export interface PushDecision {
+  push: boolean;
+  dirtySince: number;
+}
+
+/** 变化检测决策（纯函数，可单测）：指纹 vs 基线 + 静默窗口。
+ *  基线命中 → 不推；指纹持续变化（编辑中）→ 重置静默计时；
+ *  指纹稳定且静默超过 QUIET_MS → 推。lastFp 为上次检测的指纹。 */
+export function decidePush(
+  fp: string,
+  baseline: string | null,
+  dirtySince: number,
+  lastFp: string | null,
+  now: number,
+): PushDecision {
+  if (baseline !== null && fp === baseline) {
+    return { push: false, dirtySince: 0 };
+  }
+  if (fp !== lastFp) {
+    // 指纹仍在变化（编辑进行中）→ 重置静默计时
+    return { push: false, dirtySince: now };
+  }
+  if (dirtySince === 0) {
+    return { push: false, dirtySince: now };
+  }
+  if (now - dirtySince >= QUIET_MS) {
+    return { push: true, dirtySince: 0 };
+  }
+  return { push: false, dirtySince };
+}
 
 const ROOT_ID = 'bb_root';
 
@@ -76,6 +111,48 @@ export function parseDomains(raw: string | undefined | null): Domain[] | undefin
     if (p === 'model' || p === 'animation') out.push(p);
   }
   return out.length ? out : undefined;
+}
+
+/** 轻量工程指纹（双向同步 v2 变化检测用）：遍历 outliner 节点取 key 值 hash。
+ *  不做完整序列化（不解析 UV/纹理、不提取动画 keyframe），1s 轮询开销可控。
+ *  覆盖：节点增删/改名/变换/尺寸/inflate、动画增删/改名/length/loop。 */
+export function projectFingerprint(): string {
+  const parts: string[] = [];
+  const walk = (nodes: OutlinerNode[]) => {
+    for (const n of nodes ?? []) {
+      if (n.type === 'group') {
+        const g = n as Group;
+        parts.push(`g:${g.uuid}:${g.name}:${g.origin.join(',')}:${g.rotation.join(',')}`);
+        if ((g as Group).children?.length) walk((g as Group).children);
+      } else if (n.type === 'cube') {
+        const c = n as Cube;
+        parts.push(`c:${c.uuid}:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}`);
+        if ((c as Cube).children?.length) walk((c as Cube).children);
+      }
+    }
+  };
+  if (typeof Outliner !== 'undefined' && Array.isArray(Outliner.root)) {
+    walk(Outliner.root);
+  }
+  if (typeof AnimationItem !== 'undefined') {
+    for (const anim of AnimationItem.all) {
+      const kfParts: string[] = [];
+      for (const id of Object.keys(anim.animators ?? {})) {
+        const at = anim.animators[id] as Partial<BoneAnimator>;
+        if (typeof at.getGroup !== 'function') continue;
+        for (const ch of ['rotations', 'position', 'scale'] as const) {
+          for (const k of ((at as any)?.[ch] ?? []) as _Keyframe[]) {
+            // molang 字符串值不参与（与 extractChannel 一致：跳过不可序列化帧）
+            const raw = [k.get('x'), k.get('y'), k.get('z')];
+            if (raw.some((v) => typeof v === 'string')) continue;
+            kfParts.push(`${ch}:${k.time}:${raw.join(',')}:${k.interpolation}`);
+          }
+        }
+      }
+      parts.push(`a:${anim.uuid}:${anim.name}:${anim.length}:${anim.loop}:${fnv1a(kfParts.join('|'))}`);
+    }
+  }
+  return fnv1a(parts.join('|'));
 }
 
 export function serializeProject(domains?: Domain[]): SnapshotResult {

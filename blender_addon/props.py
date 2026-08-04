@@ -40,18 +40,6 @@ def _on_enabled_changed(self, context):
     bpy.app.timers.register(watcher.sync_now, first_interval=0)
 
 
-def _on_model_authority_changed(self, context):
-    """BB 模型权威开关：开启 = 启动模型跟随轮询；关闭 = 停止。
-
-    模型权威模式下 watcher 自动裁剪为只推动画域（几何回推关闭）。
-    """
-    from . import follow
-    if self.blockblend_bb_model_authority:
-        follow.start()
-    else:
-        follow.stop()
-
-
 def register():
     bpy.types.Scene.blockblend_enabled = bpy.props.BoolProperty(
         name="已开启", default=False,
@@ -81,18 +69,6 @@ def register():
     bpy.types.Scene.blockblend_anim_warning = bpy.props.StringProperty(
         default="", description="动画同步提示(如 mesh 动画被忽略)",
     )
-    # BB 模型权威模式（分域权威 spec 2026-08-04）：模型域归 BB，Blender 舞台
-    # 自动跟随 BB 工程；正向推送自动裁剪为只推动画域
-    bpy.types.Scene.blockblend_bb_model_authority = bpy.props.BoolProperty(
-        name="BB 模型权威", default=False,
-        description="模型由 Blockbench 管理并自动跟随到 Blender 舞台；Blender 只做动画",
-        update=_on_model_authority_changed,
-    )
-    bpy.types.Scene.blockblend_follow_status = bpy.props.StringProperty(default="未开启")
-    bpy.types.Scene.blockblend_follow_last_sync = bpy.props.StringProperty(default="")
-    bpy.types.Scene.blockblend_follow_last_error = bpy.props.StringProperty(
-        default="", description="模型跟随最近一次错误详情",
-    )
     # 对象级稳定标识：随 .blend 保存，跨会话稳定；序列化时为空自动生成 uuid 并写回
     bpy.types.Object.blockblend_id = bpy.props.StringProperty(
         name="BlockBlend ID", default="",
@@ -107,17 +83,10 @@ def register():
 
 
 def unregister():
-    try:
-        from . import follow
-        follow.stop()
-    except Exception:
-        pass
     for prop in (
         "blockblend_enabled", "blockblend_paused", "blockblend_time_mode",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
-        "blockblend_anim_warning", "blockblend_bb_model_authority",
-        "blockblend_follow_status", "blockblend_follow_last_sync",
-        "blockblend_follow_last_error",
+        "blockblend_anim_warning",
     ):
         if hasattr(bpy.types.Scene, prop):
             delattr(bpy.types.Scene, prop)

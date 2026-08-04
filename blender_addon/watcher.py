@@ -30,7 +30,7 @@ def _prefs():
 
 def _debounce_ms():
     prefs = _prefs()
-    return prefs.blockblend_debounce_ms if prefs is not None else 80
+    return prefs.blockblend_debounce_ms if prefs is not None else 500
 
 
 def _scale():
@@ -52,30 +52,15 @@ def _has_relevant_change(depsgraph):
     serializer 采样只读不写、frame_set 不触发 depsgraph，故 Action 更新一定是
     外部编辑，无反馈循环风险。Blender 5.1 headless 实测确认（2026-08-01）。
 
-    BB 模型权威模式（分域权威 spec 2026-08-04）：几何域归 BB，MESH/EMPTY
-    更新仅当动画相关（对象有 activity action）才触发推送——用户在 Blender 拖
-    Empty 摆 pose 是模型域变化，不推（BB 说了算）；拖 keyframe co / 改插值
-    发 EMPTY 事件且对象有 action，照常推。
+    双向同步 v2（2026-08-04）：去掉分域方向锁，几何/动画变更一律放行；
+    触发粒度由防抖静默窗口（默认 500ms）控制。
     """
-    model_authority = False
-    try:
-        scene = bpy.context.scene
-        model_authority = scene is not None and getattr(
-            scene, "blockblend_bb_model_authority", False)
-    except Exception:
-        pass
     try:
         for upd in depsgraph.updates:
             obj = upd.id
             if isinstance(obj, bpy.types.Action):
                 return True
             if getattr(obj, "type", None) in ('MESH', 'EMPTY'):
-                if model_authority:
-                    # 仅动画相关对象放行；几何变化忽略（不推回 BB）
-                    ad = getattr(obj, "animation_data", None)
-                    if ad is not None and getattr(ad, "action", None) is not None:
-                        return True
-                    continue
                 return True
     except Exception:
         return True
@@ -111,17 +96,11 @@ def _serialize(scene):
     """序列化 + 更新动画警告。返回 payload 或 None(失败)。
 
     mesh 有 action 时被忽略(Bedrock cube 不能动画),计数写入面板提示。
-    BB 模型权威模式（分域权威 spec 2026-08-04）：只序列化动画域
-    （bones/cubes 发空 + domains 标记；BB 端 server 用 BB 自身工程填充几何，
-    保证模型不被 Blender 覆盖）。
+    双向同步 v2（2026-08-04）：全量序列化（几何+动画），不再做域裁剪。
     """
-    domains = None
-    if getattr(scene, "blockblend_bb_model_authority", False):
-        domains = ("animation",)
     try:
         payload = serialize_scene(scene, scale=_scale(),
-                                  time_mode=scene.blockblend_time_mode,
-                                  domains=domains)
+                                  time_mode=scene.blockblend_time_mode)
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
         return None

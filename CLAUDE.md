@@ -22,15 +22,14 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **BB 端 snapshot id 优先 applier 反查**（Blender 上次推送的 payload id），回退 Group/Cube/Animation 的 uuid——否则经 Blender 推送过的工程拉回再推送会在 BB 端产生重复节点。**applier 应用 payload 时同样有 uuid 回退**（`indexUuidBones/indexUuidCubes` 全树索引，查找顺序「本会话表 → uuid 索引 → 新建」）：BB 原生工程 / 插件重启后推送，按 uuid 复用既有节点，不会复制一份（否则每次同步都重复）。
 - **反向拉取的模型结构**：bb_root 合成根不建对象（Blender 侧顶层 bone/cube 无 parent，直接是场景级对象）；cube 带纹理时重建网格只保留 BB enabled 面，并写 UV 层（角映射查表 `_FACE_UV_CORNERS`，推导自 Blockbench `CubeFace.UVToLocal` 渲染语义，BB v 向下 → Blender v 向上翻转；face.rotation 应用角旋转）+ 材质（名保留，不含位图）。size 有负分量（BB 镜像）时面翻转。见 `importer.py`。
 - **同步发送链路（2026-08 优化）**：同刻至多 1 个发送线程（`_sending` in-flight 去重；`_timer_callback` 在途时保留 `_dirty`，由 `_update_ui` 清标志后补发，不丢变更）。client 经 `SyncClient.shared(port)` 单例复用连接（http.client + 锁；server 端 500 排查时回滚为 `Connection: close`，每次请求关闭——client 的 `will_close` 处理保证下次自动重建，连接失效重试一次）。几何序列化有指纹缓存（`serializer._geom_cache`，键含稳定 scene_id，覆盖矩阵/dims/name/id/父链/对象集合），动画另有 `_anim_cache`，两者解耦。
-- **分域权威协议（2026-08-04 四期，见 `docs/specs/2026-08-04-blockblend-bb-model-authority.md`）**：`SyncPayload.domains?: ('model'|'animation')[]`，缺省 = 全量（旧客户端向后兼容）。模型权威模式（`Scene.blockblend_bb_model_authority`）：
-  - Blender → BB 只推 `domains: ['animation']`（serializer 域裁剪，bones/cubes 发空）；**BB 端 server 在 route 层用 `onSnapshot()`（BB 自身当前工程）填充几何**（`server.ts: protectModelDomain`），几何 diff 恒空 → BB 模型永不被 Blender 空/旧几何覆盖。**不要**把域过滤挪进 applier（applier↔snapshot 循环依赖）。
-  - BB → Blender 模型跟随：`follow.py` 子线程 `GET /snapshot?domains=model`（跳过动画序列化）→ 主线程 timer（1s）→ 模型域指纹（bones+cubes md5）变化才 `apply_snapshot(..., domains=('model',))`（**不应用动画域**——BB 快照动画是 Blender 推过去的旧数据，应用会覆盖正在编辑的动画）。
-  - **方向锁（watcher）**：模型权威模式 `_has_relevant_change` 只放行 Action 数据块 / 有 `animation_data.action` 引用的 MESH/EMPTY；无动画引用的几何变化忽略（用户拖 Empty 摆 pose 不推回 BB）。
-  - **增量对账（importer）**：`_upsert_bone/_upsert_cube` 已有对象且 name/transform/dimensions 与目标一致时跳过写入/重建（rest 未变不写 transform 是动画不跳的前提）；dimensions 读不到（depsgraph 未刷新）时保守重建（方向安全）。
-  - **rest 重映射（importer `_remap_rest_fcurves`）**：bone rest 变化且有动画引用时，先平移该对象 action 的 location/rotation_euler fcurve（新 rest − 旧 rest），再改 rest——保持 keyframe delta 不变，BB 动画数据不漂移。`kp.co[1]` 真实 bpy 是可变 Vector；离线 fake 是 tuple，需 try/except 重建。
-  - **动画 id 统一（M2，serializer `_action_id`）**：动画 id = `action.blockblend_id`（首次序列化生成 uuid 写回，item 语法），不再用 action.name——改名不删旧建新、反向拉取按 id 复用同一 action、BB 端按 uuid 复用原生 Animation（applier.addAnimation 加 AnimationItem uuid 回退）。`_anim_fingerprint` 必须含 blockblend_id（id 变化失效缓存）。**存量 action 首次升级后 id 从 name 变 uuid → BB 端一次性删旧建新（最终一致，可接受）**。
-  - **孤儿 action 清理（M2，serializer `prune_orphan_actions`）**：清理「有 blockblend_id 且无任何对象引用」的 action；用户自建（无 id）与共享 action 不碰。只在 watcher 动画推送路径调用（主线程），follow 模型跟随不调（bone 删除后动画数据保留，避免误删）。
-  - **Blender 端无「只读」强制**：模型权威模式只是方向锁忽略几何回推；用户拖模型对象不报错，下下次 BB 快照变化时被覆盖（漂移提示留 M2）。
+- **双向同步（2026-08-04 四期 v2，见 `docs/specs/2026-08-04-blockblend-bidirectional-sync.md`，取代分域权威）**：
+  - 触发粒度 = 操作完成：BL 侧 `watcher._debounce_ms` 默认 **500ms**（编辑中 depsgraph 持续置脏、timer 重注册，静默才推）；BB 侧 1s 轻量指纹轮询（`projectFingerprint`，含 keyframe 值）+ 500ms 静默窗口（`decidePush(fp, baseline, dirtySince, lastFp, now)`——指纹持续变化重置计时，防止轮询间隔 > 窗口导致编辑中误推）。
+  - BB → BL 推送：`receiver.py` 本地 HTTP server **:32457**（固定端口），`POST /sync-reverse` 收全量快照入缓冲（接收线程），主线程 timer（200ms）消费 → `apply_snapshot`。接收线程**绝不碰 bpy 数据**（同 watcher 约束）。端口被占时 `receiver.start()` 返回 False 且 BB 推送静默失败（面板无提示，已知限制）。
+  - **回环终止**：BB 端 `onSync` apply 成功后 `pushBaseline = projectFingerprint()`（基线重置，不推自己 apply 的结果）；值相同 → 两端 diff 空。BL 端 apply 触发 depsgraph → 推回 BB 时 diff 空 → 终止。
+  - 冲突仲裁 = **后改者赢**（last-write-wins）：接收端直接 apply 对方快照，无冲突检测/提示。
+  - **receiver 随 addon register 启动**（`__init__.py`），与「开启」开关无关——BB 推送不需要 BL 开同步。
+  - 分域权威已移除：无 `bb_model_authority` 开关、无方向锁（watcher 全量序列化）、无 follow.py、无导入 JSON UI（`BlockBlendImportOperator` 类保留但不注册）。`protectModelDomain`（server.ts）保留兼容旧客户端（新客户端不裁剪不触发）。
+- **Blender 端无「只读」强制**：双向模式下 Blender 编辑模型对象会推回 BB（后改者赢）。
 - **scene_id 是稳定 id**（`Scene.blockblend_id`，随 .blend 保存，空时自动生成写回）而非场景名：重命名场景不触发 BB 端 sceneChanged 全清重建。改 scene_id 语义或几何指纹键时两者必须同步。
 
 ## 坐标系（最容易改错的地方）
@@ -68,10 +67,11 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 
 ## 协议
 
-- `POST /sync` — 全量快照（bones + cubes + animations），Blender 推送，Blockbench 按 id diff；payload 可带 `domains` 声明数据域（缺省全量）
-- `GET /snapshot` — BB 全量快照；`GET /snapshot?domains=model` — 只拉几何（模型跟随用）
+- `POST /sync` — 全量快照（bones + cubes + animations），Blender 推送，Blockbench 按 id diff；payload 可带 `domains` 声明数据域（旧客户端兼容，新客户端恒全量）
+- `POST /sync-reverse` — 全量快照，Blockbench 推送，Blender 本地接收端（receiver.py :32457）按 id 合并
+- `GET /snapshot` — BB 全量快照（手动「同步到 Blender」）；`GET /snapshot?domains=model` 兼容旧客户端
 - `GET /health` — 健康检查
-- 默认端口 32456（loopback）
+- 端口：BB server 32456（可配）；BL receiver 32457（固定）
 - 协议 schema：`protocol/schema.json`
 
 ## 深入文档
@@ -81,7 +81,8 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 | 设计全貌、坐标推导、协议字段 | `docs/specs/2026-07-30-blockblend-design.md` |
 | 动画同步 spec（采样/rest delta/插值/时间模式/播放范围） | `docs/specs/2026-08-01-blockblend-animation-sync.md` |
 | 反向同步 spec（BB → BL 拉取、rest delta 双向、id 反查、合并语义） | `docs/specs/2026-08-01-blockblend-reverse-sync.md` |
-| 分域权威 spec（四期：BB 模型权威 + Blender 动画权威 + BB 导出） | `docs/specs/2026-08-04-blockblend-bb-model-authority.md` |
+| 分域权威 spec（四期，已废弃，被双向同步取代） | `docs/specs/2026-08-04-blockblend-bb-model-authority.md` |
+| 双向同步 spec（四期 v2：操作完成粒度、后改者赢） | `docs/specs/2026-08-04-blockblend-bidirectional-sync.md` |
 | 实现踩过的坑（改前必看） | spec §13（一期）/ 动画 spec §5-§6（二期） |
 | 安装与使用 | `README.md` |
 | 任务拆分历史 | `docs/plans/2026-07-30-blockblend.md`（已执行，顶部有差异说明） |
@@ -92,5 +93,5 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 一期：Blender → Blockbench 单向实时几何同步（cube/bone 增删改、变换、重命名、稳定 id、断连自动重试）。
 二期：Empty 动画同步（action → Animation + Keyframe，采样式导出 + rest delta + 插值映射 + 时间模式 + 播放范围跟随）。
 三期：反向同步（Blockbench → Blender）：面板「同步到 Blender」拉取 BB 工程全量快照（bones/cubes/animations）按 id 合并进当前场景，BB 为权威源；动画 keyframe delta → fcurve（rest + delta），id 经 applier 反查双向一致；bone 组 → Empty（顶层无 parent）、cube 带纹理时还原每面 UV 层与材质名、跳过 enabled=false 面、负尺寸翻转面。见 `docs/specs/2026-08-01-blockblend-reverse-sync.md`。
-四期：分域权威（BB 做模型、Blender 做动画、BB 导出）：`blockblend_bb_model_authority` 开关开启后模型域 BB 权威自动跟随（follow.py 轮询 + apply_snapshot 增量对账 + rest 重映射），Blender 几何回推关闭（方向锁），动画域照常 Blender → BB 实时；协议 `domains` 裁剪 + BB 端几何保护（protectModelDomain）。M2：动画 id 统一为 action.blockblend_id（改名稳定 + applier 动画 uuid 复用）+ 孤儿 action 清理（prune_orphan_actions）。见 `docs/specs/2026-08-04-blockblend-bb-model-authority.md`。
-未做：纹理位图随快照传输（材质名 + UV 已还原，贴图需用户手动指定）、BB 编辑动画域反向（动画始终以 Blender 为源）、NLA 多轨道、多会话。改这些属于新一期。
+四期：双向同步 v2（BB ↔ Blender 双向、操作完成粒度、后改者赢）：BL 防抖 500ms 推 BB（watcher 全量序列化）；BB 变化检测（1s 轻量指纹 + 500ms 静默）POST /sync-reverse 到 BL receiver.py（:32457）；回环靠指纹基线重置 + diff 幂等终止。动画双向（id = action.blockblend_id 稳定，M2）。见 `docs/specs/2026-08-04-blockblend-bidirectional-sync.md`。
+未做：纹理位图随快照传输（材质名 + UV 已还原，贴图需用户手动指定）、增量协议、BB 事件驱动替代轮询、冲突提示、NLA 多轨道、多会话。改这些属于新一期。

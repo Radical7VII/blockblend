@@ -138,7 +138,7 @@ globalThis.Project = { name: 'TestProject' };
 globalThis.Format = { id: 'bedrock' };
 globalThis.AnimationItem = { all: [] as any[] };
 
-const { serializeProject, parseDomains } = await import('./snapshot.ts');
+const { serializeProject, parseDomains, projectFingerprint, decidePush, QUIET_MS } = await import('./snapshot.ts');
 const { applier } = await import('./applier.ts');
 
 // 清理:每次测试前重置工程与 applier 反查映射(避免跨测试串扰)
@@ -393,6 +393,50 @@ test('parseDomains 解析 query 值', () => {
   assert.deepEqual(parseDomains(undefined), undefined);
   assert.deepEqual(parseDomains('bogus'), undefined, '非法值全部过滤 → 全量');
   assert.deepEqual(parseDomains('model,bogus'), ['model'], '非法项过滤,合法项保留');
+});
+
+test('decidePush 静默窗口：基线命中不推、变化重置计时、静默后推', () => {
+  // 基线命中 → 不推，重置计时
+  assert.deepEqual(decidePush('fp1', 'fp1', 0, 'fp1', 1000), { push: false, dirtySince: 0 });
+  // 首次变化（fp ≠ lastFp）→ 开始计时，不推
+  assert.deepEqual(decidePush('fp2', 'fp1', 0, 'fp1', 1000), { push: false, dirtySince: 1000 });
+  // 指纹稳定但未到窗口 → 不推，保持计时
+  assert.deepEqual(decidePush('fp2', 'fp1', 1000, 'fp2', 1300), { push: false, dirtySince: 1000 });
+  // 指纹稳定且到达窗口 → 推，重置
+  assert.deepEqual(decidePush('fp2', 'fp1', 1000, 'fp2', 1500), { push: true, dirtySince: 0 });
+  // 边界：正好 QUIET_MS
+  assert.deepEqual(decidePush('fp2', 'fp1', 1000, 'fp2', 1000 + QUIET_MS), { push: true, dirtySince: 0 });
+  // 变化持续（fp ≠ lastFp）→ 重置计时（编辑中不推）
+  assert.deepEqual(decidePush('fp3', 'fp1', 1000, 'fp2', 1500), { push: false, dirtySince: 1500 });
+  // 基线为 null（插件刚启动）→ 首轮开始计时
+  assert.deepEqual(decidePush('fp1', null, 0, null, 10), { push: false, dirtySince: 10 });
+});
+
+test('projectFingerprint 稳定且随模型变化', () => {
+  reset();
+  const g = new MockGroup({ name: 'Arm', origin: [0, 8, 0], rotation: [0, 0, 0] });
+  const c = new MockCube({ name: 'C', from: [-8, -8, -8], to: [8, 8, 8] });
+  Outliner.root = [g, c];
+  const fp1 = projectFingerprint();
+  assert.equal(projectFingerprint(), fp1, '同工程指纹稳定');
+  g.origin = [0, 16, 0];
+  assert.notEqual(projectFingerprint(), fp1, '变换变化 → 指纹变');
+});
+
+test('projectFingerprint 覆盖动画 keyframe 值与新增动画', () => {
+  reset();
+  const g = new MockGroup({ name: 'Bone' });
+  Outliner.root = [g];
+  const anim = new MockAnimation({
+    name: 'Walk', length: 2, loop: 'loop',
+    animators: { a1: new MockBoneAnimator({ group: g, rotations: [new MockKeyframe({ time: 0, values: [0, 0, 0] })] }) },
+  });
+  AnimationItem.all = [anim];
+  const fp1 = projectFingerprint();
+  anim.animators.a1.rotations[0].values = [10, 0, 0];
+  assert.notEqual(projectFingerprint(), fp1, 'keyframe 值变化 → 指纹变');
+  anim.animators.a1.rotations.push(new MockKeyframe({ time: 1, values: [1, 1, 1] }));
+  assert.notEqual(projectFingerprint(), fp1, '新增 keyframe → 指纹变');
 });
 
 test('无 getGroup 的 animator(EffectAnimator 等)跳过,group 缺失跳过', () => {

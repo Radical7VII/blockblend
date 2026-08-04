@@ -39,7 +39,7 @@ function diffSet<T extends { id: string }>(
 // FNV-1a 32 位哈希：动画签名避免全量 JSON 字符串参与比较（大动画时
 // stringify 产物只用于算 hash，不驻留内存）。碰撞概率 2^-32，最坏后果是
 // 动画被误判 updated 重建一次，无害。
-function fnv1a(str: string): string {
+export function fnv1a(str: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < str.length; i++) {
     h ^= str.charCodeAt(i);

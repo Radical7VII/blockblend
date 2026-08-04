@@ -9,14 +9,16 @@ bl_info = {
 }
 
 def register():
-    from . import props, watcher, ui
+    from . import props, watcher, ui, receiver
     props.register()
     ui.register()
     watcher.register()
+    receiver.start()
 
 
 def unregister():
-    from . import props, watcher, ui
+    from . import props, watcher, ui, receiver
+    receiver.stop()
     watcher.unregister()
     ui.unregister()
     props.unregister()

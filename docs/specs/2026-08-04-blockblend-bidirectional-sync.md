@@ -1,0 +1,94 @@
+# BlockBlend 设计文档：双向同步 v2（操作完成粒度）
+
+- 状态：**设计已确认（2026-08-04），实现中**
+- 日期：2026-08-04
+- 取代：`2026-08-04-blockblend-bb-model-authority.md` 的分域权威模式（用户决策：不做单向权威，做真正双向）
+
+## 1. 目标与非目标
+
+### 目标
+
+**真正的双向同步，触发粒度 = 操作完成（编辑确认），不是拖拽过程实时同步**。用户工作流：在两个软件中来回修改模型与动画，每次"完成某个操作"后把改动同步到对方，整体体感优于实时同步（无噪音、无 1s 轮询延迟）。
+
+- 双向通道：BL → BB（现有 POST /sync，防抖窗口提到操作粒度）；BB → BL（新增：BB 变化检测 + POST 到 BL 本地 server）。
+- 触发语义：**静默窗口**——连续编辑期间计时器持续重置，停止编辑 N ms（默认 500）后推送一次，合并窗口内全部变更。
+- 冲突仲裁：**后改者赢（last-write-wins）**——接收端直接 apply 对方快照，天然后到者覆盖。用户决策（2026-08-04）。
+- 动画双向：BL fcurve ↔ BB Animation，同样后改者赢。
+- **界面极简**：删掉分域权威开关、模型跟随状态、导入 JSON 等无关功能，只保留「开启/停止/暂停 + 同步到 Blender（手动对齐兜底）+ 时间模式 + 状态框」。
+
+### 非目标
+
+- 冲突检测/提示（后改者赢，不弹窗）。
+- 增量传输（仍全量快照 + 两端 diff；增量留后续）。
+- BB 事件驱动推送（`Blockbench.on('projectChanged')` 未验证前用轮询）。
+- 纹理位图传输（现状限制）。
+
+## 2. 总体架构
+
+```
+操作完成（静默 500ms）后推送，两端对称：
+
+BL (add-on)                        BB (plugin)
+  depsgraph 监听                     变化检测（1s 轻量指纹轮询 + 500ms 静默）
+  ├─ 防抖 500ms（拖动中重置）          ├─ serializeProject 全量快照
+  ├─ serialize_scene 全量            ├─ POST /sync-reverse → BL :32457
+  └─ POST /sync → BB :32456          └─ apply（收到 BL 推送后重置指纹基线）
+        ▲                                  │
+        │  receiver.py（本地 HTTP server）  │
+        │  线程收包 → 主线程 timer →        │
+        └──── apply_snapshot（增量对账）────┘
+```
+
+- BL 侧新增 `receiver.py`：threading `http.server` 监听 `:32457`，`POST /sync-reverse` 收全量快照入缓冲；主线程 timer 消费 → `apply_snapshot`（增量对账，不动用户自建无 id 对象）。
+- BB 侧新增变化检测：1s 轻量工程指纹（节点 key 值 hash，不做完整序列化）→ 变化后静默 500ms → `serializeProject()` 全量 POST 到 BL。**收到 BL 推送 apply 成功后重置指纹基线**（不推自己 apply 的结果，防回环）。
+- 回环终止：两端都靠「值相同 → diff 空 → 不动作」幂等终止；BB 端额外靠基线重置。
+
+## 3. 触发粒度（静默窗口）
+
+- BL：`watcher._debounce_ms` 默认 80 → **500ms**（偏好设置可配）。连续编辑（拖动/改 keyframe）期间 depsgraph 持续置 `_dirty`、timer 每次重注册，停止编辑静默 500ms 后推送一次。Blender 无「操作完成」原生事件，静默窗口是标准等价物。
+- BB：变化检测轮询 1s；检测到指纹变化后进入 500ms 静默观察（期间若指纹继续变化则重置计时），静默后推送一次。BB 编辑都经 Undo 系统，但事件未验证，轮询 + 静默可靠兜底。
+
+## 4. 冲突仲裁（后改者赢）
+
+- 接收端直接 apply：A 推送的改动被 B 推送覆盖（后到者赢），两端最终收敛到「最后推送的快照」。
+- 不弹窗、不检测同对象冲突。面板状态框显示最近一次同步方向/时间与错误。
+- 风险（接受）：快速交替编辑同一对象时可能覆盖对方未推送的改动——静默窗口让冲突概率降到「双方同时编辑且都在 500ms 内推送」，可接受。
+
+## 5. 代码改动清单
+
+### Blender 端
+
+| 文件 | 改动 |
+|---|---|
+| `receiver.py`（新） | 本地 HTTP server :32457 + 缓冲 + 主线程 timer apply；register 启动 / unregister 停止 |
+| `watcher.py` | 删方向锁分支（模型权威判断）；防抖默认 500ms；`_serialize` 恢复全量（不裁剪 domains） |
+| `follow.py` | **删除**（被 BB 推送取代） |
+| `props.py` | 删 `blockblend_bb_model_authority` + 跟随状态字段；加 receiver 端口偏好（默认 32457） |
+| `ui.py` | 删模型权威开关/跟随状态框/导入 JSON 行；保留 开启/停止/暂停/同步到 Blender/时间模式/状态框 |
+| `__init__.py` | register/unregister 接 receiver |
+
+### Blockbench 端
+
+| 文件 | 改动 |
+|---|---|
+| `snapshot.ts` | 新增轻量 `projectFingerprint()`（节点 key 值 hash，不含动画 keyframe 细节） |
+| `index.ts` | 变化检测轮询 + 静默窗口 + `serializeProject()` POST 到 BL :32457；`onSync` apply 成功后重置指纹基线 |
+| `server.ts` | `protectModelDomain` 保留（旧 BL 客户端兼容，新客户端不裁剪不触发） |
+
+### 协议
+
+- 新增 `POST /sync-reverse`（BL 本地 server，BB → BL）：body = SyncPayload（source='blockbench'）。
+- 既有 `POST /sync` / `GET /snapshot` / `GET /health` 不变（兼容旧端）。
+
+## 6. 测试计划
+
+- TS：`projectFingerprint` 稳定性/变化；变化检测静默逻辑（fake 时钟）；推送目标 URL。
+- Python：receiver 的请求解析/校验（纯逻辑部分）；apply 路径复用现有 apply_snapshot 测试。
+- 真实 Blender 冒烟：起 receiver → 模拟 BB POST /sync-reverse → 场景更新（增量、幂等）。
+- 跨语言联调：Node harness 模拟 BB 变化检测推送 → BL receiver 接收 → apply；BL 推送 → BB apply → BB 不反向自推（基线重置）。
+
+## 7. 已知限制
+
+- 轮询（BB 侧 1s + BL 侧无轮询）与静默窗口：编辑确认后最多 ~1.5s 同步到位。
+- 后改者赢：极端并发编辑丢改动，无冲突提示。
+- 动画整条重建（BB 端 updateAnimation）与 BEZIER 降级等现状限制不变。
