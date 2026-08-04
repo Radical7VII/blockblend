@@ -357,8 +357,12 @@ class Applier {
   }
 
   private addAnimation(a: AnimationPayload) {
-    // 重启后 animNodes 为空：经持久化 idMap 复用既有 Animation，避免重建
-    const existing = this.animNodes[a.id] ?? this.findAnimById(a.id);
+    // 复用链：本会话表 → 持久化反查 → AnimationItem uuid 索引（Blender 动画
+    // id 已统一为 blockblend_id，首次拉取的 BB 原生动画 id == Animation uuid，
+    // 推送时按 uuid 复用既有 Animation，不复制；BB 原生工程/插件重启后同样命中）
+    const items = typeof AnimationItem !== 'undefined' ? AnimationItem.all : [];
+    const existing = this.animNodes[a.id] ?? this.findAnimById(a.id)
+      ?? items.find((x) => x.uuid === a.id);
     if (existing) {
       this.animNodes[a.id] = existing;
       this.animIds.set(existing, a.id);

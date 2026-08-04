@@ -440,7 +440,8 @@ def test_empty_action_single_keyframe_rest_delta_zero():
     payload = serialize_scene(scene, scale=1.0)
     assert len(payload["animations"]) == 1
     anim = payload["animations"][0]
-    assert anim["id"] == "Walk" and anim["name"] == "Walk"
+    # 动画 id = blockblend_id（首次生成 uuid 写回，与对象 id 同语义），name 仍为 action 名
+    assert len(anim["id"]) == 16 and anim["name"] == "Walk"
     assert anim["loop"] == "once"
     assert anim["fps"] == 24
     ch = anim["bones"]["uE"]["position"]
@@ -935,3 +936,90 @@ def test_domains_default_full_payload():
     payload = serialize_scene(scene, scale=1.0)
     assert len(payload["bones"]) == 2  # bb_root + E
     assert payload["domains"] == ['model', 'animation']
+
+
+# ── 动画 id 统一（M2）：blockblend_id 稳定标识 ───────────────────────
+
+
+def _anim_scene(action):
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(action)
+    return FakeScene([e])
+
+
+def _one_keyframe_action(name):
+    return FakeAction(name, [_fcurve('location', [(1, 0.0)], axis=0)])
+
+
+def test_animation_id_stable_and_name_change_keeps_id():
+    """动画 id = blockblend_id：改名不删旧建新（BB 端 Animation 保持）。"""
+    from blender_addon.serializer import _action_id
+    action = _one_keyframe_action("Walk")
+    scene = _anim_scene(action)
+    p1 = serialize_scene(scene, scale=1.0)
+    anim_id = p1["animations"][0]["id"]
+    # 首次序列化写回 blockblend_id（与 _obj_id 同模式）
+    assert _action_id(action) == anim_id
+    # 改名后 id 不变
+    action.name = "Run"
+    scene2 = _anim_scene(action)
+    p2 = serialize_scene(scene2, scale=1.0)
+    assert p2["animations"][0]["id"] == anim_id
+    assert p2["animations"][0]["name"] == "Run"
+    # 改名应失效动画缓存（name 进指纹）
+    assert len(_anim_cache) == 2
+
+
+def test_animation_id_reuses_existing_blockblend_id():
+    """预设 blockblend_id（如反向拉取写入）→ 沿用，不重新生成。"""
+    from blender_addon.serializer import _action_id
+    action = _one_keyframe_action("Walk")
+    action.blockblend_id = "prefixed-id-1"
+    scene = _anim_scene(action)
+    payload = serialize_scene(scene, scale=1.0)
+    assert payload["animations"][0]["id"] == "prefixed-id-1"
+    assert _action_id(action) == "prefixed-id-1"
+
+
+# ── 孤儿 action 清理（M2）─────────────────────────────────────────
+
+
+class _FakeData:
+    """最小 data 容器：actions（list，支持 remove）+ objects。"""
+    def __init__(self):
+        self.actions = []
+        self.objects = []
+
+
+def test_prune_orphan_actions_removes_only_plugin_managed_unreferenced():
+    from blender_addon.serializer import prune_orphan_actions
+    data = _FakeData()
+    a_user = FakeAction("UserAnim", [])                       # 无 id → 不碰
+    a_orphan = FakeAction("Orphan", [])
+    a_orphan.blockblend_id = "id2"                            # 有 id 无引用 → 删
+    a_live = FakeAction("Live", [])
+    a_live.blockblend_id = "id3"
+    obj = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    obj.animation_data = FakeAnimationData(a_live)             # 有引用 → 保留
+    data.actions.extend([a_user, a_orphan, a_live])
+    data.objects.append(obj)
+
+    removed = prune_orphan_actions(data)
+    assert removed == 1
+    assert data.actions == [a_user, a_live]
+
+
+def test_prune_orphan_actions_keeps_shared_action():
+    """共享 action（多个对象引用）不删。"""
+    from blender_addon.serializer import prune_orphan_actions
+    data = _FakeData()
+    shared = FakeAction("Shared", [])
+    shared.blockblend_id = "id-s"
+    o1 = FakeObj("A", "uA", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    o2 = FakeObj("B", "uB", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    o1.animation_data = FakeAnimationData(shared)
+    o2.animation_data = FakeAnimationData(shared)
+    data.actions.append(shared)
+    data.objects.extend([o1, o2])
+    assert prune_orphan_actions(data) == 0
+    assert data.actions == [shared]

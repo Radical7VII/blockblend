@@ -26,6 +26,71 @@ def _action_of(obj: Any):
     return getattr(ad, "action", None)
 
 
+def _action_id_or_none(action: Any):
+    """只读 action 的 blockblend_id；无则不生成（孤儿清理等场景避免副作用）。"""
+    try:
+        return action["blockblend_id"]
+    except (KeyError, TypeError, AttributeError):
+        return getattr(action, "blockblend_id", None)
+
+
+def _action_id(action: Any) -> str:
+    """action 的稳定标识（跨会话持久）：blockblend_id 自定义属性。
+
+    与对象 id（_obj_id）语义一致：首次序列化时生成 uuid 写回（随 .blend
+    保存），之后稳定——动画改名不影响 id，BB 端 Animation 不再删旧建新；
+    反向拉取时按同一 id 复用 action（动画域双向 id 一致）。
+    Blender 5.x 对 RNA 数据块禁止任意属性赋值 → item 语法写自定义属性；
+    只读环境写失败时回退 action 名（幂等稳定）。
+    """
+    existing = _action_id_or_none(action)
+    if existing:
+        return str(existing)
+    new_id = uuid.uuid4().hex[:16]
+    try:
+        action["blockblend_id"] = new_id
+        return new_id
+    except (TypeError, AttributeError):
+        try:
+            action.blockblend_id = new_id
+            return new_id
+        except Exception:
+            return getattr(action, "name", new_id)
+
+
+def prune_orphan_actions(data: Any = None) -> int:
+    """清理插件管理的孤儿 action（有 blockblend_id 且无任何对象引用）。
+
+    动画域 Blender 权威：本地删除/解除动画后，action 块残留在 data.actions；
+    动画推送时一并清除，避免堆积。用户自建 action（无 blockblend_id）与
+    仍有引用的共享 action 不碰。返回清理数。主线程调用（bpy 数据限制）。
+    """
+    if data is None:
+        try:
+            import bpy
+            data = bpy.data
+        except Exception:
+            return 0
+    removed = 0
+    for action in list(getattr(data, "actions", [])):
+        if not _action_id_or_none(action):
+            continue
+        referenced = False
+        for obj in getattr(data, "objects", []):
+            ad = getattr(obj, "animation_data", None)
+            if ad is not None and getattr(ad, "action", None) is action:
+                referenced = True
+                break
+        if referenced:
+            continue
+        try:
+            data.actions.remove(action)
+            removed += 1
+        except Exception:
+            pass
+    return removed
+
+
 def _action_fcurves(action: Any, obj: Any = None):
     """取 action 的 fcurve 列表,兼容 Blender 4.4+ action slots。
 
@@ -269,6 +334,8 @@ def _anim_fingerprint(scene: Any, scale: float, fps: float,
         if action is None:
             continue
         parts.append(action_name)
+        # 动画输出 id = blockblend_id（首次生成写回）；id 变化必须失效缓存
+        parts.append(_action_id(action))
         fr = getattr(action, "frame_range", None)
         parts.append(tuple(float(x) for x in fr) if fr else None)
         parts.append(bool(getattr(action, "use_cyclic", False)))
@@ -544,7 +611,7 @@ def serialize_animations(scene: Any, scale: float = 16.0,
             hi = float(getattr(scene, "frame_end", 250) or 250)
             length = max(hi - lo, 0.0) / fps
             animations.append({
-                "id": action_name,
+                "id": _action_id(action),
                 "name": action_name,
                 "length": round(length, 4),
                 "loop": "loop" if use_cyclic else "once",

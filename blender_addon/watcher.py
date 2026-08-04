@@ -158,6 +158,12 @@ def _timer_callback():
     if payload is None:
         _timer = None
         return None
+    # 动画域推送时清理插件管理的孤儿 action（无引用 + 有 blockblend_id）
+    from .serializer import prune_orphan_actions
+    try:
+        prune_orphan_actions()
+    except Exception:
+        pass
     port = _port()
     _start_send(payload, port)
     # 短周期再跑一次，把期间产生的新变更吃掉

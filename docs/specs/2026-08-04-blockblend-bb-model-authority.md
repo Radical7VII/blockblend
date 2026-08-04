@@ -132,8 +132,8 @@
 
 ## 6. 里程碑
 
-- **M1（本 spec 落地）**：协议 domains + BB 端几何保护 + Blender 端跟随/增量对账/方向锁/UI + rest 重映射。交付闭环：BB 改模型 → Blender 实时跟随；Blender 打动画 → BB 实时；模型变化动画不跳。
-- **M2**：孤儿 action 处理（跟随删除 bone 时解除其 action 绑定）；动画 id 语义统一（Blender 推送时给 action 写 blockblend_id，为动画域双向留路）。
+- **M1（已落地 2026-08-04）**：协议 domains + BB 端几何保护 + Blender 端跟随/增量对账/方向锁/UI + rest 重映射。交付闭环：BB 改模型 → Blender 实时跟随；Blender 打动画 → BB 实时；模型变化动画不跳。
+- **M2（已落地 2026-08-04）**：孤儿 action 清理（`prune_orphan_actions`，动画推送路径自动清理无引用插件 action）；动画 id 语义统一（action.blockblend_id 稳定标识，改名不删旧建新；applier 动画按 AnimationItem uuid 复用原生 Animation，动画域双向 id 一致）。
 - **M3（可选）**：BB 事件驱动替代轮询；本地几何漂移检测提示。
 
 ## 7. 测试计划

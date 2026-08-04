@@ -28,6 +28,8 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
   - **方向锁（watcher）**：模型权威模式 `_has_relevant_change` 只放行 Action 数据块 / 有 `animation_data.action` 引用的 MESH/EMPTY；无动画引用的几何变化忽略（用户拖 Empty 摆 pose 不推回 BB）。
   - **增量对账（importer）**：`_upsert_bone/_upsert_cube` 已有对象且 name/transform/dimensions 与目标一致时跳过写入/重建（rest 未变不写 transform 是动画不跳的前提）；dimensions 读不到（depsgraph 未刷新）时保守重建（方向安全）。
   - **rest 重映射（importer `_remap_rest_fcurves`）**：bone rest 变化且有动画引用时，先平移该对象 action 的 location/rotation_euler fcurve（新 rest − 旧 rest），再改 rest——保持 keyframe delta 不变，BB 动画数据不漂移。`kp.co[1]` 真实 bpy 是可变 Vector；离线 fake 是 tuple，需 try/except 重建。
+  - **动画 id 统一（M2，serializer `_action_id`）**：动画 id = `action.blockblend_id`（首次序列化生成 uuid 写回，item 语法），不再用 action.name——改名不删旧建新、反向拉取按 id 复用同一 action、BB 端按 uuid 复用原生 Animation（applier.addAnimation 加 AnimationItem uuid 回退）。`_anim_fingerprint` 必须含 blockblend_id（id 变化失效缓存）。**存量 action 首次升级后 id 从 name 变 uuid → BB 端一次性删旧建新（最终一致，可接受）**。
+  - **孤儿 action 清理（M2，serializer `prune_orphan_actions`）**：清理「有 blockblend_id 且无任何对象引用」的 action；用户自建（无 id）与共享 action 不碰。只在 watcher 动画推送路径调用（主线程），follow 模型跟随不调（bone 删除后动画数据保留，避免误删）。
   - **Blender 端无「只读」强制**：模型权威模式只是方向锁忽略几何回推；用户拖模型对象不报错，下下次 BB 快照变化时被覆盖（漂移提示留 M2）。
 - **scene_id 是稳定 id**（`Scene.blockblend_id`，随 .blend 保存，空时自动生成写回）而非场景名：重命名场景不触发 BB 端 sceneChanged 全清重建。改 scene_id 语义或几何指纹键时两者必须同步。
 
@@ -90,5 +92,5 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 一期：Blender → Blockbench 单向实时几何同步（cube/bone 增删改、变换、重命名、稳定 id、断连自动重试）。
 二期：Empty 动画同步（action → Animation + Keyframe，采样式导出 + rest delta + 插值映射 + 时间模式 + 播放范围跟随）。
 三期：反向同步（Blockbench → Blender）：面板「同步到 Blender」拉取 BB 工程全量快照（bones/cubes/animations）按 id 合并进当前场景，BB 为权威源；动画 keyframe delta → fcurve（rest + delta），id 经 applier 反查双向一致；bone 组 → Empty（顶层无 parent）、cube 带纹理时还原每面 UV 层与材质名、跳过 enabled=false 面、负尺寸翻转面。见 `docs/specs/2026-08-01-blockblend-reverse-sync.md`。
-四期：分域权威（BB 做模型、Blender 做动画、BB 导出）：`blockblend_bb_model_authority` 开关开启后模型域 BB 权威自动跟随（follow.py 轮询 + apply_snapshot 增量对账 + rest 重映射），Blender 几何回推关闭（方向锁），动画域照常 Blender → BB 实时；协议 `domains` 裁剪 + BB 端几何保护（protectModelDomain）。见 `docs/specs/2026-08-04-blockblend-bb-model-authority.md`。
+四期：分域权威（BB 做模型、Blender 做动画、BB 导出）：`blockblend_bb_model_authority` 开关开启后模型域 BB 权威自动跟随（follow.py 轮询 + apply_snapshot 增量对账 + rest 重映射），Blender 几何回推关闭（方向锁），动画域照常 Blender → BB 实时；协议 `domains` 裁剪 + BB 端几何保护（protectModelDomain）。M2：动画 id 统一为 action.blockblend_id（改名稳定 + applier 动画 uuid 复用）+ 孤儿 action 清理（prune_orphan_actions）。见 `docs/specs/2026-08-04-blockblend-bb-model-authority.md`。
 未做：纹理位图随快照传输（材质名 + UV 已还原，贴图需用户手动指定）、BB 编辑动画域反向（动画始终以 Blender 为源）、NLA 多轨道、多会话。改这些属于新一期。

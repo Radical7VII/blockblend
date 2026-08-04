@@ -451,6 +451,29 @@ test('重启后动画复用持久化绑定，不重建 Animation', () => {
   assert.equal(applier.getAnimId(animA), 'animBlenderId1', '重启后反向拉取 id 从持久化恢复');
 });
 
+test('动画 id == Animation uuid（BB 原生/拉取后）→ 复用不复制', () => {
+  // 清持久化 + applier 状态，避免上个测试的 animNodes/uuid 残留干扰
+  lsStore.clear();
+  simulatePluginRestart();
+  resetAnimMocks();
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  // BB 原生动画：AnimationItem.all 已存在 uuid 节点（M2 动画 id 统一后
+  // Blender 推送 id == 拉取时写入的 uuid，必须复用而非新建）
+  const native = new MockAnimation({ name: 'Native', length: 1, loop: 'once' });
+  const p = cubeAt(0);
+  p.scene_id = 'anim-uuid-reuse';
+  p.version = 2;
+  p.animations = [{
+    id: native.uuid, name: 'Native', length: 1, loop: 'once', fps: 24,
+    bones: { bb_root: { rotation: [], position: [], scale: [] } },
+  }];
+  applier.apply(p);
+  assert.equal(animations.size, 1, 'id == uuid 复用原生 Animation，不复制');
+  assert.equal(applier.getAnimId(native), native.uuid, '反查表绑定原生动画');
+  applier.apply(p);
+  assert.equal(animations.size, 1, '幂等重放仍不新建');
+});
+
 test('scene 切换 = 全清重建，不累积复制', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
   const mk = (sceneId) => ({

@@ -5,7 +5,7 @@ Blender ↔ Blockbench 实时同步插件。
 - **一期（Blender → BB）**：Blender 中建模（mesh/empty 增删改、变换、重命名），近实时（防抖 80ms）同步到 Blockbench Bedrock 模型。
 - **二期**：Empty 动画同步（action/fcurve → Blockbench Animation + Keyframe）。
 - **三期（BB → Blender）**：点「同步到 Blender」把 Blockbench 工程全部内容（bones/cubes/animations）拉取合并进 Blender 当前场景（BB 为权威源）。
-- **四期（分域权威，2026-08-04）**：**BB 做模型、Blender 做动画、BB 最终导出**。「BB 模型权威」开关：模型域（bones/cubes/UV/贴图）BB 编辑自动轮询跟随到 Blender 舞台（只读投影），Blender 只负责动画并实时推回 BB，导出在 BB。
+- **四期（分域权威，2026-08-04）**：**BB 做模型、Blender 做动画、BB 最终导出**。「BB 模型权威」开关：模型域（bones/cubes/UV/贴图）BB 编辑自动轮询跟随到 Blender 舞台（只读投影），Blender 只负责动画并实时推回 BB，导出在 BB。M2：动画 id 统一为 action.blockblend_id（改名不删旧建新、动画域双向 id 一致、BB 端按 uuid 复用原生 Animation）、孤儿 action 自动清理。
 
 贴图同步在后续路线。
 
@@ -97,15 +97,15 @@ Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
 
 反向同步已在真实 Blender 5.1 冒烟验证（2026-08-01）：BB 快照 → Empty（含 XZY 旋转映射）/Mesh（含非居中枢轴）/action（rest + delta 的 fcurve 值、插值、帧号、循环）全部正确；幂等重放不重复建对象、fcurve 不叠加；stale 对象删除、无 id 对象不动。跨语言联调：Python client GET /snapshot 拉到 BB 快照通过。
 
-分域权威已在真实 Blender 5.1 冒烟验证（2026-08-04）：apply_snapshot(domains=('model',)) 只应用几何不创建 action；rest 重映射（BB 改 pivot → fcurve 平移、动画 delta 保持）；增量对账（同 payload 重复 apply 不重建 mesh）。跨语言联调（Node harness 32457）：POST /sync domains=['animation'] 几何被 BB 自身快照填充（bones=4 cubes=1，保护生效）、无 domains 不填充；GET /snapshot?domains=model 正常解析。
+分域权威已在真实 Blender 5.1 冒烟验证（2026-08-04）：apply_snapshot(domains=('model',)) 只应用几何不创建 action；rest 重映射（BB 改 pivot → fcurve 平移、动画 delta 保持）；增量对账（同 payload 重复 apply 不重建 mesh）。跨语言联调（Node harness 32457）：POST /sync domains=['animation'] 几何被 BB 自身快照填充（bones=4 cubes=1，保护生效）、无 domains 不填充；GET /snapshot?domains=model 正常解析。M2（2026-08-04）：动画 id = blockblend_id 改名稳定（真实 Blender 5.1：id 不变 name 更新）、prune 清理孤儿 action、用户 action 保留。
 
-自动化测试：Python 141 + TypeScript 48，全部通过（3 个 importer 用例需真实 Blender，离线跳过）。
+自动化测试：Python 145 + TypeScript 49，全部通过（3 个 importer 用例需真实 Blender，离线跳过）。
 
 ## 已知限制
 
 - 仅同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）、UV 层与材质名、Empty 动画。**纹理位图不随快照传输**（体积/URL 不可靠）：材质名与 UV 已精确还原，贴图需在 Blender 里手动指定图像文件；per-face 纹理差异（BB 高级用法）暂按 cube 主纹理归一化。
 - **动画仅 Empty（bone）可同步**：Bedrock 格式只有 bone 能动画，mesh 的动画被忽略并在面板提示（Blockbench 官方约束）。
-- 动画只读活动 action（NLA 多轨道不展开）；共享 action 的多个 Empty 合并为一个 Blockbench Animation。
+- **动画只读活动 action（NLA 多轨道不展开）；共享 action 的多个 Empty 合并为一个 Blockbench Animation。**动画 id = `action.blockblend_id`（首次序列化生成 uuid 写回，随 .blend 保存）——改名不删旧建新；反向拉取按同一 id 复用 action（动画域双向 id 一致）。无引用的插件管理 action 在动画推送时自动清理（`prune_orphan_actions`）；用户自建 action（无 blockblend_id）不碰。
 - **动画 length 跟随 Blender 播放范围**（`(frame_end−frame_start)/fps`），不是 keyframe 覆盖范围；改 Blender 时间轴起止帧会触发重新同步。keyframe 时间相对播放范围起点偏移（帧 0 < frame_start 时 clamp 到 0）。
 - Blender BEZIER 插值降级为 Blockbench catmullrom（视觉近似，非精确贝塞尔）。
 - 动画级 diff 整条重建：在 Blockbench 手动编辑的动画会被下次同步覆盖（Blender 是权威，与几何一致）。
@@ -179,7 +179,6 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 ## 后续路线
 
 1. 纹理位图传输（材质名 + UV 已就绪，缺位图与 per-face 材质差异）
-2. 分域权威 M2：孤儿 action 处理（跟随删除 bone 时解除其 action 绑定）、动画 id 语义统一（Blender 推送时给 action 写 blockblend_id，为动画域双向留路）
-3. 分域权威 M3（可选）：BB 事件驱动替代轮询、本地几何漂移检测提示
-4. 协议级增量推送（Blender 端几何指纹缓存已落地，仅剩未变化对象的网络传输优化）
-5. 多会话（同时连多个 Blockbench 窗口）
+2. 分域权威 M3（可选）：BB 事件驱动替代轮询、本地几何漂移检测提示
+3. 协议级增量推送（Blender 端几何指纹缓存已落地，仅剩未变化对象的网络传输优化）
+4. 多会话（同时连多个 Blockbench 窗口）
