@@ -6,6 +6,7 @@
 """
 import bpy
 import threading
+import traceback
 from datetime import datetime
 from .serializer import serialize_scene
 from .client import SyncClient, next_retry_delay
@@ -103,6 +104,7 @@ def _serialize(scene):
                                   time_mode=scene.blockblend_time_mode)
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
+        print(f"[blockblend] 序列化失败: {e}\n{traceback.format_exc()}")
         return None
     from .serializer import serialize_animations
     _, ignored = serialize_animations(scene, scale=_scale(),
@@ -195,6 +197,7 @@ def _send(payload, port):
         else:
             s.blockblend_status = "未连接"
             s.blockblend_last_error = error
+            print(f"[blockblend] 推送失败: {error}")
             _schedule_retry()
         return None
 

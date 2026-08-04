@@ -12,6 +12,7 @@
 """
 import json
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 RECEIVER_PORT = 32457
@@ -107,6 +108,7 @@ def _tick():
                         "; ".join(warnings) if warnings else "")
                 except Exception as e:
                     scene.blockblend_last_error = f"接收失败: {e}"
+                    print(f"[blockblend] 接收失败: {e}\n{traceback.format_exc()}")
     return POLL_INTERVAL
 
 
@@ -119,6 +121,7 @@ def start() -> bool:
         _server = ThreadingHTTPServer(('127.0.0.1', RECEIVER_PORT), _Handler)
     except OSError as e:
         _last_error = f"接收端口 {RECEIVER_PORT} 被占用: {e}"
+        print(f"[blockblend] 接收端口 {RECEIVER_PORT} 被占用: {e}")
         return False
     _last_error = ""
     _thread = threading.Thread(target=_server.serve_forever, daemon=True)
