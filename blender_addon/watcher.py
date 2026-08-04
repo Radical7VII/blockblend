@@ -6,11 +6,11 @@
 """
 import bpy
 import threading
-import time
 import traceback
 from datetime import datetime
 from .serializer import serialize_scene
 from .client import SyncClient, next_retry_delay
+from .coord import payload_fingerprint
 
 _timer = None
 _dirty = False
@@ -19,24 +19,30 @@ _retry_timer = None
 # 是否有发送线程在途（主线程读写；子线程不碰）。全量快照幂等，
 # 在途时跳过新发送不会丢数据：期间变更置 _dirty 后由 depsgraph 重新注册 timer 补发
 _sending = False
-# 回声抑制（双向同步）：receiver apply 后短窗口内抑制自动回推，
-# 防止「BL 应用 BB 推送 → depsgraph 触发 → 推回全量 → 覆盖 BB」的回环。
-# BL 应用后的数据 = BB 数据（幂等），但 GUI 里 matrix_world/dimensions
-# 存在刷新时序窗口，推回可能带误差 → BB 端漂移缩小（用户实测 2026-08-04）。
-_suppress_until = 0.0
+# 方向感知（双向同步）：BL 端最后确认的序列化指纹（ack 基线）。
+# watcher 序列化后对比：相同 = 内容与 BB 最后推来的一致（回声/幂等）→ 不推；
+# 不同 = BL 侧真实编辑 → 推。receiver apply 成功后调用 ack_fingerprint()
+# 刷新基线——「BB 操作 → BL」与「BL 操作 → BB」严格单向，无回声、无定时抑制。
+_last_acked_fp: str | None = None
 # 上次同步时的播放范围;变化时强制触发(改 frame_start/end 的 depsgraph 事件
 # 里 id 是 scene 本身,不是 MESH/EMPTY,会被 _has_relevant_change 过滤)
 _last_frame_range: tuple = None
 
 
-def suppress(seconds: float) -> None:
-    """抑制接下来 seconds 秒内的自动推送（receiver apply 后调用防回推覆盖）。
+def ack_fingerprint() -> None:
+    """receiver apply 成功后调用：把当前场景指纹记为已确认。
 
-    保留 _dirty：窗口过后若还有未推送的变更自然补推；窗口内的手动编辑
-    会延迟到窗口结束（最多 seconds 秒），与静默窗口语义一致。
+    之后 watcher 检测到与 BB 推来内容相同的状态（回声）时不推；
+    BL 侧真实编辑使指纹变化时才推。成本 = 一次全量序列化
+    （操作完成粒度 apply 频率低，可接受）。
     """
-    global _suppress_until
-    _suppress_until = time.time() + seconds
+    global _last_acked_fp
+    scene = bpy.context.scene
+    if scene is None:
+        return
+    payload = _serialize(scene)
+    if payload is not None:
+        _last_acked_fp = payload_fingerprint(payload)
 
 
 def _prefs():
@@ -142,9 +148,6 @@ def _timer_callback():
         _dirty = False
         _timer = None
         return None
-    if time.time() < _suppress_until:
-        # 回声抑制窗口：保留 _dirty，短周期重查，窗口过后补推
-        return 0.2
     if not _dirty:
         _timer = None
         return None
@@ -158,6 +161,10 @@ def _timer_callback():
     if payload is None:
         _timer = None
         return None
+    # 方向感知：内容与最后确认（BB 推来并 apply 后）一致 = 回声 → 不推
+    if payload_fingerprint(payload) == _last_acked_fp:
+        _timer = None
+        return None
     # 动画域推送时清理插件管理的孤儿 action（无引用 + 有 blockblend_id）
     from .serializer import prune_orphan_actions
     try:
@@ -166,6 +173,7 @@ def _timer_callback():
         pass
     port = _port()
     _start_send(payload, port)
+    _outgoing_fp = payload_fingerprint(payload)
     # 短周期再跑一次，把期间产生的新变更吃掉
     return max(0.001, _debounce_ms() / 1000.0)
 
@@ -206,6 +214,9 @@ def _send(payload, port):
             s.blockblend_status = "已连接"
             s.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
             s.blockblend_last_error = ""
+            # 推送成功 → ack 基线前移（本内容已确认；失败重试基线不动，重发不丢）
+            global _last_acked_fp
+            _last_acked_fp = _outgoing_fp
             # BB 端应用时的非致命警告（动画引用不存在的 bone 等）追加到提示框
             if warnings:
                 base = s.blockblend_anim_warning

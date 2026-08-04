@@ -13,8 +13,10 @@
 Blender 单位换算：BB 像素 → Blender 米 = 除 scale（Blender 偏好换算系数，
 默认 16，1m = 16px）。正向（Blender → BB）为反向的精确对合，round-trip 恒等。
 """
+import hashlib
+import json
 import math
-from typing import Sequence, List
+from typing import Dict, Sequence, List
 
 Vec3 = Sequence[float]
 
@@ -126,3 +128,12 @@ def dims_from_bb_size(size_bb: Vec3, scale: float) -> List[float]:
 # 向后兼容旧名（测试与外部调用可能仍用）
 swizzle_xzy = to_bb_vec
 rotation_from_xzy_euler = rotation_from_blender_euler
+
+
+def payload_fingerprint(payload: Dict) -> str:
+    """序列化产物的内容指纹（json 稳定 hash）。纯函数，可单测。
+
+    watcher 方向感知（ack 基线）用：BL 端最后确认的序列化指纹。
+    """
+    return hashlib.md5(
+        json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()

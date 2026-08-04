@@ -1023,3 +1023,17 @@ def test_prune_orphan_actions_keeps_shared_action():
     data.objects.extend([o1, o2])
     assert prune_orphan_actions(data) == 0
     assert data.actions == [shared]
+
+
+def test_payload_fingerprint_stable_and_sensitive():
+    """payload 内容指纹：稳定、顺序无关、内容敏感（watcher ack 基线用）。"""
+    from blender_addon.coord import payload_fingerprint
+    p1 = {"bones": [{"id": "b1", "name": "B"}], "cubes": [], "animations": [],
+          "scene_id": "s"}
+    p2 = {"cubes": [], "animations": [], "bones": [{"id": "b1", "name": "B"}],
+          "scene_id": "s"}
+    p3 = {"bones": [{"id": "b1", "name": "B2"}], "cubes": [], "animations": [],
+          "scene_id": "s"}
+    assert payload_fingerprint(p1) == payload_fingerprint(p2), "键序无关"
+    assert payload_fingerprint(p1) != payload_fingerprint(p3), "内容敏感"
+    assert len(payload_fingerprint(p1)) == 32

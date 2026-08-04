@@ -106,10 +106,10 @@ def _tick():
                 from .importer import apply_snapshot
                 try:
                     stats, warnings = apply_snapshot(scene, payload, _scale())
-                    # 回声抑制：应用 BB 推送后抑制 watcher 自动回推 2s，
-                    # 防止 depsgraph 触发 → 推回全量 → 覆盖 BB（漂移缩小）
+                    # 方向感知：应用 BB 推送后刷新 ack 基线——
+                    # 本内容 = BB 推来内容，watcher 检测到相同指纹时不回声推送
                     from . import watcher
-                    watcher.suppress(2.0)
+                    watcher.ack_fingerprint()
                     scene.blockblend_status = "已连接"
                     scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
                     scene.blockblend_last_error = (
