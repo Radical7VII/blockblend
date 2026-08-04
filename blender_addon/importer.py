@@ -16,7 +16,7 @@
 import math
 from typing import Any, Dict, List, Tuple
 from . import coord
-from .serializer import BB_ROOT
+from .serializer import BB_ROOT, _apply_rot_inv
 
 # Blockbench 插值 → Blender fcurve 插值
 _BB_INTERP = {
@@ -207,7 +207,7 @@ def _delete_named_actions(data: Any, ids: set) -> int:
     """
     removed = 0
     for act in list(getattr(data, "actions", [])):
-        aid = getattr(act, "blockblend_id", "")
+        aid = _get_action_id(act)
         if aid and aid in ids:
             _remove_action(data, act)
             removed += 1
@@ -228,13 +228,15 @@ def _link_object(scene: Any, obj: Any) -> None:
 def _upsert_bone(scene: Any, data: Any, bone: Dict[str, Any], scale: float) -> Any:
     """按 payload bone 创建/更新 Empty（mcblend 风格：SPHERE 显示）。
 
-    位置 = BB 绝对 pivot 直接映射（mcblend 语义，location 存世界坐标）；
-    parent/keep-transform 由 _parent_bone 第二步处理。
+    新建：location = 绝对 pivot 直接映射（随后 parenting 阶段转父局部）；
+    rotation = 相对父局部（不变）。
 
-    增量对账（spec 2026-08-04）：已有 Empty 且 name/rest 与目标一致时跳过写入
-    ——rest 未变不写 transform 是动画不跳的前提（fcurve 值 = rest + delta）。
-    rest 实际变化且该对象有动画引用时，先平移 fcurve（_remap_rest_fcurves）
-    再改 rest，保持动画 delta 不变。
+    复用（增量对账，spec 2026-08-04）：已有 Empty 且 rotation rest 与目标一致
+    时跳过写入——rest 未变不写 transform 是动画不跳的前提（fcurve 值 =
+    rest + delta）。location rest 变化由 parenting 阶段统一处理（标准 parent
+    下 location 是父局部，upsert 阶段无刷新后的父矩阵可比）。
+    rotation rest 实际变化且该对象有动画引用时，先平移 fcurve
+    （_remap_rest_fcurves）再改 rest，保持动画 delta 不变。
     """
     bid = bone["id"]
     existing = _find_by_id(scene, bid)
@@ -249,20 +251,23 @@ def _upsert_bone(scene: Any, data: Any, bone: Dict[str, Any], scale: float) -> A
         empty.rotation_euler = coord.rotation_to_blender_euler(bone["rotation"])
         empty.location = coord.to_bl_vec(bone["pivot"], scale)
         empty.name = bone["name"]
+        # last-applied rest 记录（动画求值驱动 location/rotation_euler，
+        # 检测必须用记录值而非被驱动的属性）
+        empty["blockblend_rest_loc"] = tuple(empty.location)
+        empty["blockblend_rest_rot"] = tuple(empty.rotation_euler)
     else:
         empty = existing
-        new_loc = coord.to_bl_vec(bone["pivot"], scale)
         new_rot = coord.rotation_to_blender_euler(bone["rotation"])
-        rest_changed = (tuple(empty.location) != tuple(new_loc)
-                        or tuple(empty.rotation_euler) != tuple(new_rot))
+        old_rot = empty.get("blockblend_rest_rot")
+        old_rot = tuple(old_rot) if old_rot is not None else tuple(empty.rotation_euler)
+        rest_changed = not _dims_close(old_rot, tuple(new_rot))
         if rest_changed:
             # rest 变化 + 有动画引用 → 先平移 fcurve 保持 delta，再改 rest
             if _has_action(empty):
                 _remap_rest_fcurves(
-                    empty, tuple(empty.location), tuple(empty.rotation_euler),
-                    new_loc, new_rot)
+                    empty, None, old_rot, None, new_rot)
             empty.rotation_euler = new_rot
-            empty.location = new_loc
+            empty["blockblend_rest_rot"] = tuple(new_rot)
         if empty.name != bone["name"]:
             empty.name = bone["name"]
     # mcblend 风格：bone 用 SPHERE 空对象显示（球体，可见性直观）
@@ -288,6 +293,8 @@ def _remap_rest_fcurves(empty: Any, old_loc: Tuple, old_rot: Tuple,
     location/rotation_euler fcurve 整体平移 (新 rest − 旧 rest)（Blender 分量）；
     rotation 平移用欧拉分量差（delta 语义近似）；scale 乘性不动。仅作用于
     引用该 Empty 的 action 当前对象通道（_fcurves_for 按 slot 取）。
+    通道为 None 时跳过（rest 只改了一侧：upsert 阶段只处理 rotation，
+    parenting 阶段只处理 location）。
     """
     action = None
     ad = getattr(empty, "animation_data", None)
@@ -295,17 +302,19 @@ def _remap_rest_fcurves(empty: Any, old_loc: Tuple, old_rot: Tuple,
         action = getattr(ad, "action", None)
     if action is None:
         return
-    d_loc = tuple(new_loc[i] - old_loc[i] for i in range(3))
-    d_rot = tuple(new_rot[i] - old_rot[i] for i in range(3))
+    d_loc = (tuple(new_loc[i] - old_loc[i] for i in range(3))
+             if old_loc is not None and new_loc is not None else None)
+    d_rot = (tuple(new_rot[i] - old_rot[i] for i in range(3))
+             if old_rot is not None and new_rot is not None else None)
     fcs = _fcurves_for(action, empty)
     if fcs is None:
         return
     for fc in fcs:
         path = getattr(fc, "data_path", "")
         idx = getattr(fc, "array_index", 0)
-        if path == "location" and 0 <= idx < 3 and d_loc[idx]:
+        if path == "location" and d_loc is not None and 0 <= idx < 3 and d_loc[idx]:
             _shift_fcurve_points(fc, d_loc[idx])
-        elif path == "rotation_euler" and 0 <= idx < 3 and d_rot[idx]:
+        elif path == "rotation_euler" and d_rot is not None and 0 <= idx < 3 and d_rot[idx]:
             _shift_fcurve_points(fc, d_rot[idx])
 
 
@@ -322,15 +331,62 @@ def _shift_fcurve_points(fc: Any, delta: float) -> None:
             kp.co = (kp.co[0], kp.co[1] + delta)
 
 
-def _parent_bone(empty: Any, parent: Any) -> None:
-    """设置 parent + keep-transform（mcblend 语义）。
+def _parent_bone(obj: Any, parent: Any, abs_loc: Tuple) -> None:
+    """设置 parent + location rest（标准 Blender 语义：移动/旋转父时子跟随）。
 
-    matrix_parent_inverse = 父世界矩阵逆：抵消父变换，子世界位置保持 = 绝对
-    pivot；之后父旋转变化时子跟随（MC 渲染语义：子 pivot 绝对、随父旋转）。
+    abs_loc = 绝对 pivot（Blender 分量，已映射/缩放，来自 payload）。
+    顶层对象（parent=None）：location = abs_loc（绝对 = 局部）。
+    有父：location = R_parent⁻¹·(abs_loc − 父 pivot)（父局部），
+    world = 父变换 × 局部 = 绝对 pivot（与 BB 渲染公式同构）。
+
+    2026-08-05 从 mcblend keep-transform 改：keep-transform（matrix_parent_inverse
+    抵消父变换）下移动/旋转父时子世界位置不动，而 BB 端移动 group 时子绝对
+    位置跟随（child.origin.V3_add(diff)，BB 源码）→ 双向同步两端不一致
+    （用户实测：BL 移动 bone 后 BB 里 cube 被挪，世界移动变局部移动）。
+    标准 parent 下两端一致。
+
+    matrix_parent_inverse 显式重置为 identity：旧场景（keep-transform 导入）
+    残留的非单位 inverse 会继续抵消父变换，必须清掉（顺带迁移）。
     """
-    empty.parent = parent
-    if parent is not None:
-        empty.matrix_parent_inverse = parent.matrix_world.inverted()
+    if parent is None:
+        _set_rest_location(obj, abs_loc)
+        obj.parent = None
+        return
+    _refresh_matrices()
+    t_anc = parent.matrix_world.to_translation()
+    diff = (abs_loc[0] - t_anc[0], abs_loc[1] - t_anc[1], abs_loc[2] - t_anc[2])
+    new_loc = _apply_rot_inv(diff, parent.matrix_world)
+    _set_rest_location(obj, new_loc)
+    obj.parent = parent
+    try:
+        import mathutils
+        obj.matrix_parent_inverse = mathutils.Matrix.Identity(4)
+    except Exception:
+        pass
+
+
+def _set_rest_location(obj: Any, new_loc: Tuple) -> None:
+    """写 location rest；有动画引用且变化（容差）时先平移 fcurve 保持 delta。
+
+    rest 检测/remap 的 old 值用 `blockblend_rest_loc` 自定义属性（上次 apply 的
+    rest），**不读 obj.location**：挂 action 的对象被动画求值驱动（location =
+    rest + delta，view_layer.update 后覆盖手动赋值），读属性会把动画姿态当
+    rest → 每次同步都误判 rest 变化 → fcurve 每帧平移累积漂移。记录值不受
+    动画求值影响，手动编辑（用户移动 bone）时记录值保持旧 rest → 检测仍正确。
+    """
+    old = obj.get("blockblend_rest_loc")
+    if old is None:
+        # 旧对象/用户自建对象无记录：兜底用当前属性（动画驱动下首次会误判一次，
+        # 写入记录后自愈；无动画对象属性即真 rest，行为与旧版一致）
+        old = tuple(obj.location)
+    else:
+        old = tuple(old)
+    if _dims_close(old, tuple(new_loc)):
+        return
+    if _has_action(obj):
+        _remap_rest_fcurves(obj, old, None, tuple(new_loc), None)
+    obj.location = new_loc
+    obj["blockblend_rest_loc"] = tuple(new_loc)
 
 
 def _rebuild_mesh(mesh: Any, obj: Any, cube: Dict[str, Any], scale: float) -> None:
@@ -530,14 +586,14 @@ def _apply_material(data: Any, mesh: Any, cube: Dict[str, Any]) -> None:
 
 
 def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> Any:
-    """按 payload cube 创建/更新 Mesh（mcblend 风格：位置 = 绝对 pivot）。
-
-    parent/keep-transform 由 _parent_cube 第二步处理。网格顶点 = 角点 − pivot
+    """按 payload cube 创建/更新 Mesh（mcblend 风格：位置 = 绝对 pivot，
+    随后 parenting 阶段转父局部）。网格顶点 = 角点 − pivot
     （与 mcblend 的 ±size/2 + (origin−pivot+size/2) 数学等价）。
 
-    增量对账（spec 2026-08-04）：已有 Mesh 且 name/transform/dimensions 与目标
+    增量对账（spec 2026-08-04）：已有 Mesh 且 name/rotation/dimensions 与目标
     一致时跳过重建（模型跟随每 1s 触发，全量重建不可接受）。dimensions 依赖
     depsgraph 刷新，读不到时保守视为「已变」→ 重建（性能损失，方向安全）。
+    location rest 由 parenting 阶段统一处理（标准 parent 下是父局部）。
     """
     cid = cube["id"]
     existing = _find_by_id(scene, cid)
@@ -552,25 +608,23 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
         obj.rotation_mode = 'XZY'
         obj.rotation_euler = coord.rotation_to_blender_euler(cube["rotation"])
         obj.location = coord.to_bl_vec(cube["pivot"], scale)
+        obj["blockblend_rest_loc"] = tuple(obj.location)
         _rebuild_mesh(mesh, obj, cube, scale)
         _apply_material(data, mesh, cube)
         mesh.name = cube["name"]
     else:
         obj = existing
         mesh = obj.data
-        new_loc = coord.to_bl_vec(cube["pivot"], scale)
         new_rot = coord.rotation_to_blender_euler(cube["rotation"])
         new_dims = coord.dims_from_bb_size(cube["size"], scale)
         dims = getattr(obj, "dimensions", None)
         dims_same = dims is not None and _dims_close(tuple(dims), new_dims)
         geom_same = (obj.name == cube["name"]
-                     and tuple(obj.location) == tuple(new_loc)
                      and tuple(obj.rotation_euler) == tuple(new_rot)
                      and dims_same)
         if not geom_same:
             obj.name = cube["name"]
             obj.rotation_euler = new_rot
-            obj.location = new_loc
             mesh.name = cube["name"]
             _rebuild_mesh(mesh, obj, cube, scale)
             _apply_material(data, mesh, cube)
@@ -633,8 +687,8 @@ def _write_bone_channels(scene: Any, empty: Any, action: Any,
         for fc in list(fcs):
             fcs.remove(fc)
 
-    rest_rot = tuple(empty.rotation_euler)
-    rest_loc = tuple(empty.location)
+    rest_rot = tuple(empty.get("blockblend_rest_rot", empty.rotation_euler))
+    rest_loc = tuple(empty.get("blockblend_rest_loc", empty.location))
     rest_scl = tuple(empty.scale)
 
     for channel, path, rest in (
@@ -731,22 +785,29 @@ def _find_or_create_action(data: Any, anim: Dict[str, Any]) -> Any:
 
 
 def _apply_animations(scene: Any, data: Any, animations: List[Dict[str, Any]],
-                      bone_objs: Dict[str, Any], scale: float) -> Tuple[int, List[str]]:
-    """应用 animations → actions。返回 (应用数, warnings)。"""
+                      bone_objs: Dict[str, Any], scale: float,
+                      is_incremental: bool = False) -> Tuple[int, List[str]]:
+    """应用 animations → actions。返回 (应用数, warnings)。
+
+    is_incremental：增量模式不删除旧 action（删除走 payload.deleted →
+    _delete_named_actions）；全量模式才差集删除（BB 增量总是带 animations
+    字段，无动画变化时为空数组——若增量也删，一次几何推送就清掉全部动画）。
+    """
     fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
     time_mode = getattr(scene, "blockblend_time_mode", "frame")
     warnings: List[str] = []
 
-    new_ids = {a["id"] for a in animations}
-    # 删除旧 action：blockblend_id 不在新 payload
-    for action in list(getattr(data, "actions", [])):
-        aid = _get_action_id(action)
-        if aid and aid not in new_ids:
-            _unassign_action(scene, action)
-            try:
-                data.actions.remove(action)
-            except (TypeError, RuntimeError) as e:
-                warnings.append(f"删除旧动画 {aid} 失败: {e}")
+    if not is_incremental:
+        new_ids = {a["id"] for a in animations}
+        # 删除旧 action：blockblend_id 不在新 payload
+        for action in list(getattr(data, "actions", [])):
+            aid = _get_action_id(action)
+            if aid and aid not in new_ids:
+                _unassign_action(scene, action)
+                try:
+                    data.actions.remove(action)
+                except (TypeError, RuntimeError) as e:
+                    warnings.append(f"删除旧动画 {aid} 失败: {e}")
 
     applied = 0
     for anim in animations:
@@ -837,11 +898,12 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
         # 3. 刷新矩阵（真实 bpy 需要 depsgraph 更新后 matrix_world 才反映新位置）
         _refresh_matrices()
 
-        # 4. parenting（mcblend keep-transform：matrix_parent_inverse 抵消父变换，
-        #    子世界位置保持 = 绝对 pivot；顶层 bone/cube 无父）
+        # 4. parenting（标准 Blender parent：子跟随父移动/旋转，与 BB 一致；
+        #    location = 父局部 R_parent⁻¹·(绝对 pivot − 父 pivot)（顶层 = 绝对），
+        #    world = 绝对 pivot；matrix_parent_inverse 重置 identity 清
+        #    keep-transform 残留。location rest 变化时平移 fcurve 保持动画 delta）
         #    每步必须 view_layer.update()（与 mcblend build_with_empties 原版一致）：
-        #    嵌套时父的 matrix_world 要刷新后取逆，否则 parent_inverse 用旧矩阵，
-        #    子世界位置被拉回原点附近（用户实测：大量 cube 堆叠成点/空）。
+        #    嵌套时父的 matrix_world 要刷新，否则子位置算错。
         for b in bones:
             if b.get("id") == BB_ROOT:
                 continue
@@ -851,7 +913,7 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
                       if parent_id and parent_id != BB_ROOT else None)
             if empty is not None:
                 _refresh_matrices()
-                _parent_bone(empty, parent)
+                _parent_bone(empty, parent, coord.to_bl_vec(b["pivot"], scale))
         for c in cubes:
             obj = cube_objs.get(c["id"])
             bone_id = c.get("bone")
@@ -859,9 +921,7 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
                       if bone_id and bone_id != BB_ROOT else None)
             if obj is not None:
                 _refresh_matrices()
-                obj.parent = parent
-                if parent is not None:
-                    obj.matrix_parent_inverse = parent.matrix_world.inverted()
+                _parent_bone(obj, parent, coord.to_bl_vec(c["pivot"], scale))
 
         # 5. 删除：全量 = blockblend_id 非空且不在新 payload 的对象（子先于父）；
         #    增量 = 只删 deleted 显式列出的 id（不碰 payload 外的对象）
@@ -881,7 +941,8 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
                 bid = getattr(obj, "blockblend_id", "")
                 if bid:
                     bone_objs[bid] = obj
-        applied, warns = _apply_animations(scene, data, animations, bone_objs, scale)
+        applied, warns = _apply_animations(scene, data, animations, bone_objs,
+                                           scale, is_incremental)
         stats["animations"] = applied
         warnings.extend(warns)
 
