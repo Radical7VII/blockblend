@@ -143,7 +143,7 @@ export class BlockBlendServer {
     } else if (method === 'POST' && pathOnly === '/sync') {
       try {
         const p = JSON.parse(body) as SyncPayload;
-        if (p.protocol !== 'blockblend' || p.version !== 2) {
+        if (p.protocol !== 'blockblend' || p.version !== 3) {
           resp = respond(BAD, { ok: false, error: 'protocol mismatch' });
         } else {
           const effective = protectModelDomain(p, () => this.cb.onSnapshot());

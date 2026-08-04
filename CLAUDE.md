@@ -24,7 +24,8 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **同步发送链路（2026-08 优化）**：同刻至多 1 个发送线程（`_sending` in-flight 去重；`_timer_callback` 在途时保留 `_dirty`，由 `_update_ui` 清标志后补发，不丢变更）。client 经 `SyncClient.shared(port)` 单例复用连接（http.client + 锁；server 端 500 排查时回滚为 `Connection: close`，每次请求关闭——client 的 `will_close` 处理保证下次自动重建，连接失效重试一次）。几何序列化有指纹缓存（`serializer._geom_cache`，键含稳定 scene_id，覆盖矩阵/dims/name/id/父链/对象集合），动画另有 `_anim_cache`，两者解耦。
 - **双向同步（2026-08-04 四期 v2，见 `docs/specs/2026-08-04-blockblend-bidirectional-sync.md`，取代分域权威）**：
   - 触发粒度 = 操作完成：BL 侧 `watcher._debounce_ms` 默认 **500ms**（编辑中 depsgraph 持续置脏、timer 重注册，静默才推）；BB 侧 **事件驱动、无轮询**（`Blockbench.on('finished_edit')`——`Undo.finishEdit()` 派发，一次拖动/编辑 = 一次事件；源码 `js/undo.js` + 类型 `custom/misc.d.ts` 双验证 2026-08-04）→ `markDirty` 重置 500ms 静默窗口；打开/新建工程由 `load_project`/`new_project` 事件触发。`decidePush(fp, baseline, dirtySince, lastFp, now)` 仍复用（指纹持续变化重置计时，防误推）。**已知限制：不走 Undo 的修改（控制台/脚本直接改属性、纹理绘制位图）不触发 BB → BL 同步**。
-  - BB → BL 推送：`receiver.py` 本地 HTTP server **:32457**（固定端口），`POST /sync-reverse` 收全量快照入缓冲（接收线程），主线程 timer（200ms）消费 → `apply_snapshot`。接收线程**绝不碰 bpy 数据**（同 watcher 约束）。端口被占时 `receiver.start()` 返回 False 且 BB 推送静默失败（面板无提示，已知限制）。
+  - **BB → BL 推送**：`receiver.py` 本地 HTTP server **:32457**（固定端口），`POST /sync-reverse` 收快照入缓冲（接收线程），主线程 timer（200ms）消费 → `apply_snapshot`。接收线程**绝不碰 bpy 数据**（同 watcher 约束）。端口被占时 `receiver.start()` 返回 False 且 BB 推送静默失败（面板无提示，已知限制）。
+  - **BB → BL 增量同步（2026-08-04 增量 v3）**：协议 version 3，`SyncPayload.deleted` 字段存在（含空数组）= 增量快照（只 upsert payload 内对象 + 删 deleted 列表），缺失 = 全量（keep_ids 差集删除，旧行为）。`objectFingerprints()` 产出 per-object 指纹（bone/cube 含 parent id，动画含 keyframe 细节），`serializeIncremental(prevFps)` 对比上次成功推送的表（index.ts `sentFps`）只带变化对象；首推/重载（空表）→ 全量；BB apply 成功后 sentFps 重置。手动「同步到 Blender」仍全量。**旧端（v2）收到 v3 会 400 拒绝——增量不会被旧端当全量误删**。BL 端 `_delete_named_objects`（增量删除，子先于父）/`_delete_named_actions`（删动画 action，只碰有 blockblend_id 的）。
   - **回环终止**：BB 端 `onSync` apply 成功后 `pushBaseline = projectFingerprint()`（基线重置，不推自己 apply 的结果）；值相同 → 两端 diff 空。BL 端 apply 触发 depsgraph → 推回 BB 时 diff 空 → 终止。
   - 冲突仲裁 = **后改者赢**（last-write-wins）：接收端直接 apply 对方快照，无冲突检测/提示。
   - **receiver 随 addon register 启动**（`__init__.py`），与「开启」开关无关——BB 推送不需要 BL 开同步。
@@ -94,4 +95,4 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 二期：Empty 动画同步（action → Animation + Keyframe，采样式导出 + rest delta + 插值映射 + 时间模式 + 播放范围跟随）。
 三期：反向同步（Blockbench → Blender）：面板「同步到 Blender」拉取 BB 工程全量快照（bones/cubes/animations）按 id 合并进当前场景，BB 为权威源；动画 keyframe delta → fcurve（rest + delta），id 经 applier 反查双向一致；bone 组 → Empty（顶层无 parent）、cube 带纹理时还原每面 UV 层与材质名、跳过 enabled=false 面、负尺寸翻转面。见 `docs/specs/2026-08-01-blockblend-reverse-sync.md`。
 四期：双向同步 v2（BB ↔ Blender 双向、操作完成粒度、后改者赢）：BL 防抖 500ms 推 BB（watcher 全量序列化）；BB 变化检测（1s 轻量指纹 + 500ms 静默）POST /sync-reverse 到 BL receiver.py（:32457）；回环靠指纹基线重置 + diff 幂等终止。动画双向（id = action.blockblend_id 稳定，M2）。见 `docs/specs/2026-08-04-blockblend-bidirectional-sync.md`。
-未做：纹理位图随快照传输（材质名 + UV 已还原，贴图需用户手动指定）、增量协议、冲突提示、NLA 多轨道、多会话。改这些属于新一期。
+未做：纹理位图随快照传输（材质名 + UV 已还原，贴图需用户手动指定）、冲突提示、NLA 多轨道、多会话。改这些属于新一期。

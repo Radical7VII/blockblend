@@ -91,7 +91,7 @@ BL (add-on)                        BB (plugin)
 
 反向同步已在真实 Blender 5.1 冒烟验证（2026-08-01）：BB 快照 → Empty（含 XZY 旋转映射）/Mesh（含非居中枢轴）/action（rest + delta 的 fcurve 值、插值、帧号、循环）全部正确；幂等重放不重复建对象、fcurve 不叠加；stale 对象删除、无 id 对象不动。跨语言联调：Python client GET /snapshot 拉到 BB 快照通过。
 
-分域权威/双向同步已在真实 Blender 5.1 冒烟验证（2026-08-04）：M1 增量对账 + rest 重映射；M2 动画 id 稳定 + 孤儿清理；双向 v2 receiver 端到端（POST /sync-reverse → apply → 幂等重放不重复、非法 payload 400、receiver 随 addon 启动 /health 200、BL 全量推送 harness 确认）。自动化测试：Python 145 + TypeScript 52，全部通过（3 个 importer 用例需真实 Blender，离线跳过）。
+分域权威/双向同步已在真实 Blender 5.1 冒烟验证（2026-08-04）：M1 增量对账 + rest 重映射；M2 动画 id 稳定 + 孤儿清理；双向 v2 receiver 端到端（POST /sync-reverse → apply → 幂等重放不重复、非法 payload 400、receiver 随 addon 启动 /health 200、BL 全量推送 harness 确认）；增量 v3（协议 version 3 + deleted 字段：编辑一个 cube → 增量只含它，删除 → deleted 列表，真实 Blender 冒烟 + 事件链路模拟 6 场景）。自动化测试：Python 154 + TypeScript 58，全部通过（3 个 importer 用例需真实 Blender，离线跳过）。
 
 ## 已知限制
 
@@ -172,6 +172,6 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 ## 后续路线
 
 1. 纹理位图传输（材质名 + UV 已就绪，缺位图与 per-face 材质差异）
-2. 增量协议（两端指纹已落地，仅剩网络传输只传变化对象）
+2. 纹理位图传输（材质名 + UV 已就绪，缺位图与 per-face 材质差异）
 3. 冲突提示（当前后改者赢无提示；后续可加同对象冲突标记）
 4. 多会话（同时连多个 Blockbench 窗口）

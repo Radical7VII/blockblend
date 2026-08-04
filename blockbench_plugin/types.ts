@@ -34,13 +34,18 @@ export type Domain = 'model' | 'animation';
 
 export interface SyncPayload {
   protocol: 'blockblend';
-  version: 2;
+  /** v3（2026-08-04）：新增 deleted 字段（增量同步）。旧端（v2）会拒绝 v3。 */
+  version: 3;
   source: 'blender' | 'blockbench';
   scene_id: string;
   scale: number;
   bones: BonePayload[];
   cubes: CubePayload[];
   animations: AnimationPayload[];
+  /** 增量模式：已删除的对象 id（bone/cube/animation，接收端按 blockblend_id 删除）。
+   *  字段存在（含空数组）= 增量快照（只 upsert payload 内对象 + 删 deleted）；
+   *  字段缺失 = 全量快照（接收端按 keep_ids 差集删除，旧行为）。 */
+  deleted?: string[];
   /** 本快照携带的数据域；缺省 = 模型+动画（旧客户端向后兼容）。
    *  模型权威模式 Blender 只推 ['animation']；接收端据此保护非权威域。 */
   domains?: Domain[];

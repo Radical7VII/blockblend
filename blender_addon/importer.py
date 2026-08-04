@@ -92,6 +92,16 @@ def _topo_order(bones: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _remove_action(data: Any, act: Any) -> None:
+    """从 data.actions 移除 action（fake 兼容：无 actions 集合时忽略）。"""
+    actions = getattr(data, "actions", None)
+    if actions is not None and hasattr(actions, "remove"):
+        try:
+            actions.remove(act)
+        except (TypeError, RuntimeError):
+            pass
+
+
 def _remove_object(scene: Any, data: Any, obj: Any) -> None:
     """从场景与 data.objects 移除对象；孤立的 mesh 数据一并清理。
 
@@ -153,6 +163,54 @@ def _delete_stale_objects(scene: Any, data: Any, keep_ids: set) -> int:
                 other.parent = None
         _remove_object(scene, data, o)
         removed += 1
+    return removed
+
+
+def _delete_named_objects(scene: Any, data: Any, ids: set) -> int:
+    """增量模式：删除 blockblend_id 命中 ids 的对象（子先于父）。
+
+    与 _delete_stale_objects 同构（解父引用 + 深度排序），但只删显式列出的 id。
+    """
+    all_objs = list(getattr(scene, "objects", []))
+    targets = [o for o in all_objs
+               if getattr(o, "blockblend_id", "") and o.blockblend_id in ids]
+    if not targets:
+        return 0
+    target_ids = {id(o) for o in targets}
+
+    def _depth(o: Any) -> int:
+        d = 0
+        seen = set()
+        cur = getattr(o, "parent", None)
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if id(cur) in target_ids:
+                d += 1
+            cur = getattr(cur, "parent", None)
+        return d
+
+    targets.sort(key=_depth, reverse=True)
+    removed = 0
+    for o in targets:
+        for other in list(getattr(scene, "objects", [])):
+            if getattr(other, "parent", None) is o:
+                other.parent = None
+        _remove_object(scene, data, o)
+        removed += 1
+    return removed
+
+
+def _delete_named_actions(data: Any, ids: set) -> int:
+    """增量模式：删除 blockblend_id 命中 ids 的 action（BB 端删动画）。
+
+    只碰插件管理的 action（有 blockblend_id）；用户自建 action 不受影响。
+    """
+    removed = 0
+    for act in list(getattr(data, "actions", [])):
+        aid = getattr(act, "blockblend_id", "")
+        if aid and aid in ids:
+            _remove_action(data, act)
+            removed += 1
     return removed
 
 
@@ -743,6 +801,11 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
     want_model = 'model' in domains
     want_anim = 'animation' in domains
 
+    # 增量模式（v3）：payload.deleted 存在（含空数组）= 增量快照，只 upsert
+    # payload 内的对象 + 显式删除 deleted；缺失 = 全量快照（keep_ids 差集删除）。
+    deleted = payload.get("deleted")
+    is_incremental = deleted is not None
+
     bones = list(payload.get("bones") or []) if want_model else []
     cubes = list(payload.get("cubes") or []) if want_model else []
     animations = list(payload.get("animations") or []) if want_anim else []
@@ -800,8 +863,16 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
                 if parent is not None:
                     obj.matrix_parent_inverse = parent.matrix_world.inverted()
 
-        # 5. 删除：blockblend_id 非空且不在新 payload 的对象（子先于父）
-        stats["deleted"] = _delete_stale_objects(scene, data, keep_ids)
+        # 5. 删除：全量 = blockblend_id 非空且不在新 payload 的对象（子先于父）；
+        #    增量 = 只删 deleted 显式列出的 id（不碰 payload 外的对象）
+        if is_incremental:
+            stats["deleted"] = _delete_named_objects(scene, data, set(deleted or []))
+        else:
+            stats["deleted"] = _delete_stale_objects(scene, data, keep_ids)
+
+        # 增量：动画删除（全量对账时由 BB 端不再发送 + BL 端 prune 兜底，此处不处理）
+        if is_incremental:
+            stats["deleted"] += _delete_named_actions(data, set(deleted or []))
 
     if want_anim:
         # 6. animations → actions（需要 bone 映射；仅动画域时从场景现查）

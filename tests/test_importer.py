@@ -257,9 +257,9 @@ class FakeScene:
         self.blockblend_time_mode = 'frame'
 
 
-def _payload(bones=None, cubes=None, animations=None):
-    return {
-        "protocol": "blockblend", "version": 2, "source": "blockbench",
+def _payload(bones=None, cubes=None, animations=None, deleted=None):
+    p = {
+        "protocol": "blockblend", "version": 3, "source": "blockbench",
         "scene_id": "model", "scale": 1.0,
         "bones": bones if bones is not None else [
             {"id": "bb_root", "name": "bb_root", "parent": None,
@@ -267,6 +267,9 @@ def _payload(bones=None, cubes=None, animations=None):
         "cubes": cubes if cubes is not None else [],
         "animations": animations if animations is not None else [],
     }
+    if deleted is not None:
+        p["deleted"] = deleted
+    return p
 
 
 def _bone(bid, name=None, parent='bb_root', pivot=(0.0, 0.0, 0.0),
@@ -938,3 +941,105 @@ def test_upsert_cube_skips_rebuild_when_unchanged():
         cubes=[_cube("c1", size=(32.0, 16.0, 16.0), pivot=(8.0, 8.0, 8.0))])
     apply_snapshot(scene, payload2, 16.0, data=data)
     assert obj.data.vertices[0] != ("SENTINEL",), "几何变化应重建"
+
+
+# ── 增量同步（v3：deleted 字段存在 = 增量语义）──────────────────
+
+
+def test_incremental_deleted_field_marks_mode():
+    """deleted 缺失 = 全量（差集删除）；deleted 存在（含空） = 增量。"""
+    scene = FakeScene()
+    data = FakeData()
+    stale = FakeObj("s", otype='EMPTY', blockblend_id="x1")
+    keep = FakeObj("k", otype='EMPTY', blockblend_id="b1")
+    scene.objects += [stale, keep]
+
+    # 全量：不带 deleted → 差集删除（x1 不在 payload → 删）
+    stats, _ = apply_snapshot(
+        scene, _payload(bones=[_bone("bb_root"), _bone("b1")]), 16.0, data=data)
+    assert stats["deleted"] == 1
+    assert [o.blockblend_id for o in scene.objects] == ["b1"]
+
+    # 增量：deleted 存在但为空数组 → 不碰 payload 外的对象
+    scene2 = FakeScene()
+    stale2 = FakeObj("s", otype='EMPTY', blockblend_id="x1")
+    keep2 = FakeObj("k", otype='EMPTY', blockblend_id="b1")
+    scene2.objects += [stale2, keep2]
+    stats2, _ = apply_snapshot(
+        scene2, _payload(bones=[_bone("bb_root"), _bone("b1")], deleted=[]),
+        16.0, data=data)
+    assert stats2["deleted"] == 0
+    assert {o.blockblend_id for o in scene2.objects} == {"b1", "x1"}, \
+        "增量空删除列表不删 payload 外对象"
+
+
+def test_incremental_deletes_named_ids_only():
+    """增量：只删 deleted 列出的 id，payload 内对象 upsert 正常。"""
+    scene = FakeScene()
+    data = FakeData()
+    gone = FakeObj("g", otype='EMPTY', blockblend_id="gone1")
+    keep = FakeObj("k", otype='EMPTY', blockblend_id="keep1")
+    scene.objects += [gone, keep]
+
+    # 增量：只 upsert b1（新建）+ 删 gone1；keep1 不动
+    stats, _ = apply_snapshot(
+        scene,
+        _payload(bones=[_bone("bb_root"), _bone("b1")], deleted=["gone1"]),
+        16.0, data=data)
+    assert stats["deleted"] == 1
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    assert set(by_id) == {"b1", "keep1"}, by_id
+    assert "gone1" not in by_id
+
+
+def test_incremental_deletes_child_first():
+    """增量删除同样子先于父（复用深度排序）。"""
+    scene = FakeScene()
+    data = FakeData()
+    parent = FakeObj("p", otype='EMPTY', blockblend_id="x1")
+    child = FakeObj("c", otype='EMPTY', blockblend_id="x2")
+    child.parent = parent
+    scene.objects += [parent, child]
+    stats, _ = apply_snapshot(
+        scene, _payload(bones=[_bone("bb_root")], deleted=["x1", "x2"]),
+        16.0, data=data)
+    assert stats["deleted"] == 2
+    assert data.objects.removed == [child, parent], "子先于父"
+
+
+def test_incremental_deletes_actions():
+    """增量动画删除：deleted 里的 animation id → 删除对应 action（仅插件管理的）。"""
+    scene = FakeScene()
+    data = FakeData()
+    owned = data.actions.new("Act")
+    owned.blockblend_id = "anim1"
+    user = data.actions.new("UserAct")
+    user.blockblend_id = ""
+    stats, _ = apply_snapshot(
+        scene, _payload(bones=[_bone("bb_root")], deleted=["anim1"]),
+        16.0, data=data)
+    assert stats["deleted"] == 1
+    assert owned not in data.actions
+    assert user in data.actions, "用户自建 action 不碰"
+
+
+def test_incremental_animations_still_applied():
+    """增量动画照常应用（upsert），不受 deleted 影响。"""
+    scene = FakeScene()
+    data = FakeData()
+    g = FakeObj("bone", otype='EMPTY', blockblend_id="bone1")
+    scene.objects.append(g)
+    anim = {
+        "id": "anim1", "name": "Walk", "length": 2.0, "loop": "loop",
+        "fps": 24,
+        "bones": {"bone1": {"rotation": [
+            {"time": 0.0, "value": [0, 0, 0], "interpolation": "linear"}],
+            "position": [], "scale": []}},
+    }
+    stats, _ = apply_snapshot(
+        scene, _payload(bones=[_bone("bb_root"), _bone("bone1")],
+                        animations=[anim], deleted=[]),
+        16.0, data=data)
+    assert stats["animations"] == 1
+    assert any(getattr(a, "blockblend_id", "") == "anim1"
+               for a in data.actions)

@@ -267,7 +267,7 @@ def test_empty_scene_has_only_root_bone():
     scene = {"objects": [], "name": "untitled"}
     payload = serialize_scene(scene, scale=1.0)
     assert payload["protocol"] == "blockblend"
-    assert payload["version"] == 2
+    assert payload["version"] == 3
     assert payload["scene_id"] == "untitled"
     assert payload["bones"] == [{
         "id": "bb_root", "name": "bb_root", "parent": None,
@@ -425,7 +425,7 @@ def _fcurve(data_path, kfs, axis=0):
 def test_no_animation_means_empty_animations():
     scene = FakeScene([FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))])
     payload = serialize_scene(scene, scale=1.0)
-    assert payload["version"] == 2
+    assert payload["version"] == 3
     assert payload["animations"] == []
 
 

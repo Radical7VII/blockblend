@@ -1,7 +1,7 @@
 /// <reference types="blockbench-types" />
 import { BlockBlendServer } from './server.ts';
 import { applier } from './applier.ts';
-import { parseDomains, serializeProject, projectFingerprint, decidePush } from './snapshot.ts';
+import { parseDomains, serializeProject, objectFingerprints, serializeIncremental, projectFingerprint, decidePush } from './snapshot.ts';
 import type { SyncPayload } from './types.ts';
 
 let server: BlockBlendServer | null = null;
@@ -24,6 +24,8 @@ const BL_RECEIVER = 'http://127.0.0.1:32457/sync-reverse';
 let pushBaseline: string | null = null;
 // 指纹变化起始时间（毫秒）：markDirty（finished_edit 事件）设置，静默 QUIET_MS 后推送。
 let dirtySince = 0;
+// 上次成功推送的对象指纹表：增量同步 diff 基线（首推空表 → 全量）。
+let sentFps = new Map<string, string>();
 
 /** 编辑完成/工程切换事件 → 标记脏并安排 500ms 静默后检测。 */
 function markDirty() {
@@ -61,7 +63,8 @@ function detectAndPush() {
 }
 
 function pushSnapshot() {
-  const r = serializeProject();
+  // 增量：只带变化对象（自动同步）；手动「同步到 Blender」走 GET /snapshot 全量，不经过这里
+  const r = serializeIncremental(sentFps);
   if (!r.ok) return;
   const body = JSON.stringify(r.payload);
   fetch(BL_RECEIVER, {
@@ -70,10 +73,13 @@ function pushSnapshot() {
     body,
   })
     .then((res) => {
-      if (res.ok) pushBaseline = projectFingerprint(); // 推送成功 → 基线前移
+      if (res.ok) {
+        sentFps = r.nextFps;             // 增量基线前移
+        pushBaseline = projectFingerprint(); // 推送成功 → 基线前移
+      }
     })
     .catch(() => {
-      // Blender 接收端未起/端口冲突：静默跳过，下次指纹变化再试
+      // Blender 接收端未起/端口冲突：静默跳过，下次变化再试（sentFps 未更新 → 重发变化）
     });
 }
 
@@ -105,8 +111,10 @@ BBPlugin.register('blockblend', {
       onSync: (p: SyncPayload) => {
         const r = applier.apply(p);
         if (r.ok) {
-          // 基线重置：本次应用的内容视为已同步，不反向推送（防回环）
+          // 基线重置：本次应用的内容视为已同步，不反向推送（防回环）；
+          // 增量基线也重置为当前对象指纹——BL 应用后的内容不再当变化重发
           pushBaseline = projectFingerprint();
+          sentFps = objectFingerprints();
         }
         if (r.ok && r.warnings?.length) {
           const now = Date.now();

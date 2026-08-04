@@ -677,7 +677,7 @@ def serialize_scene(scene: Any, scale: float = 16.0,
         animations = []
     return {
         "protocol": "blockblend",
-        "version": 2,
+        "version": 3,
         "source": "blender",
         "scene_id": scene_id,
         "scale": float(scale),

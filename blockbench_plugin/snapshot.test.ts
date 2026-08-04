@@ -138,7 +138,7 @@ globalThis.Project = { name: 'TestProject' };
 globalThis.Format = { id: 'bedrock' };
 globalThis.AnimationItem = { all: [] as any[] };
 
-const { serializeProject, parseDomains, projectFingerprint, decidePush, QUIET_MS } = await import('./snapshot.ts');
+const { serializeProject, parseDomains, projectFingerprint, decidePush, objectFingerprints, serializeIncremental, QUIET_MS } = await import('./snapshot.ts');
 const { applier } = await import('./applier.ts');
 
 // 清理:每次测试前重置工程与 applier 反查映射(避免跨测试串扰)
@@ -163,7 +163,7 @@ test('根 cube 直接挂 bb_root,scene_id 取工程名', () => {
   assert.equal(p.scale, 1.0);
   assert.equal(p.source, 'blockbench');
   assert.equal(p.protocol, 'blockblend');
-  assert.equal(p.version, 2);
+  assert.equal(p.version, 3);
   // bones 首项恒为合成根
   assert.equal(p.bones.length, 1);
   assert.deepEqual(p.bones[0], { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] });
@@ -458,4 +458,123 @@ test('无 getGroup 的 animator(EffectAnimator 等)跳过,group 缺失跳过', (
   AnimationItem.all = [anim];
   const a = (serializeProject() as { ok: true; payload: any }).payload.animations[0];
   assert.deepEqual(a.bones, {}, 'effect/无 group 的 animator 不产生通道');
+});
+
+// ---- 增量同步（v3）：objectFingerprints / serializeIncremental ----
+
+test('objectFingerprints 稳定且随对象变化（移动/缩放/旋转/层级）', () => {
+  reset();
+  const g = new MockGroup({ name: 'Arm' });
+  const c = new MockCube({ name: 'Leg', from: [-2, -2, -2], to: [2, 2, 2] });
+  Outliner.root = [g, c];
+  const baseOverall = projectFingerprint();
+  const fp1 = objectFingerprints();
+  assert.equal(projectFingerprint(), projectFingerprint(), '无变化指纹稳定');
+
+  // 移动 cube（pivot）→ 该 cube 指纹变
+  c.origin = [2, 0, 0];
+  const fp2 = objectFingerprints();
+  assert.notEqual(fp2.get(`c:${c.uuid}`), fp1.get(`c:${c.uuid}`), 'cube 移动指纹变');
+  assert.equal(fp2.get(`b:${g.uuid}`), fp1.get(`b:${g.uuid}`), 'bone 不受影响');
+  assert.notEqual(projectFingerprint(), baseOverall, '整体指纹随变化');
+
+  // 缩放（from 变）→ cube 指纹变
+  c.from = [-3, -2, -2];
+  assert.notEqual(objectFingerprints().get(`c:${c.uuid}`), fp2.get(`c:${c.uuid}`), 'cube 缩放指纹变');
+
+  // 层级变化（cube 挂到 bone 下）→ cube 指纹变（父 bone id 进指纹）
+  c.origin = [0, 0, 0];
+  g.children = [c];
+  Outliner.root = [g];
+  const fp3 = objectFingerprints();
+  assert.notEqual(fp3.get(`c:${c.uuid}`), fp2.get(`c:${c.uuid}`), '层级变化 cube 指纹变');
+
+  // 旋转 bone → bone 指纹变
+  g.rotation = [0, 45, 0];
+  assert.notEqual(objectFingerprints().get(`b:${g.uuid}`), fp3.get(`b:${g.uuid}`), 'bone 旋转指纹变');
+});
+
+test('serializeIncremental 首推（空表）→ 全量且无 deleted', () => {
+  reset();
+  const c = new MockCube({ name: 'C' });
+  Outliner.root = [c];
+  const r = serializeIncremental(new Map());
+  assert.equal(r.ok, true);
+  const p = (r as { ok: true; payload: any }).payload;
+  assert.equal(p.version, 3);
+  assert.equal(p.deleted, undefined, '首推不带 deleted（全量语义）');
+  assert.equal(p.cubes.length, 1, '首推全量');
+  assert.equal((r as any).nextFps.size, 1);
+});
+
+test('serializeIncremental 编辑一个 cube → 增量只含它，deleted 空数组', () => {
+  reset();
+  const a = new MockCube({ name: 'A' });
+  const b = new MockCube({ name: 'B' });
+  Outliner.root = [a, b];
+  const first = serializeIncremental(new Map());
+  assert.equal(first.ok, true);
+  const fps = (first as any).nextFps as Map<string, string>;
+
+  // 编辑 B（移动）
+  b.origin = [5, 0, 0];
+  const r2 = serializeIncremental(fps);
+  assert.equal(r2.ok, true);
+  const p = (r2 as { ok: true; payload: any }).payload;
+  assert.deepEqual(p.deleted, [], '无删除 → 空数组（增量语义标记）');
+  assert.deepEqual(p.cubes.map((c: any) => c.name), ['B'], '只发变化的 cube');
+  assert.deepEqual(p.bones, [], '无 group 变化不发 bone（bb_root 合成根不进指纹表）');
+  assert.deepEqual(p.animations, []);
+});
+
+test('serializeIncremental 删除 cube → deleted 含其 id', () => {
+  reset();
+  const a = new MockCube({ name: 'A' });
+  const b = new MockCube({ name: 'B' });
+  Outliner.root = [a, b];
+  const first = serializeIncremental(new Map());
+  const fps = (first as any).nextFps as Map<string, string>;
+
+  Outliner.root = [a]; // 删掉 B
+  const r2 = serializeIncremental(fps);
+  assert.equal(r2.ok, true);
+  const p = (r2 as { ok: true; payload: any }).payload;
+  assert.deepEqual(p.deleted, [b.uuid], 'deleted 列出被删的 cube');
+  assert.deepEqual(p.cubes.map((c: any) => c.name), [], '无变化的 cube 不发');
+});
+
+test('serializeIncremental 动画 keyframe 变化 → 增量含动画', () => {
+  reset();
+  const g = new MockGroup({ name: 'Bone' });
+  Outliner.root = [g];
+  const anim = new MockAnimation({
+    name: 'Walk', length: 2, loop: 'loop',
+    animators: { a1: new MockBoneAnimator({
+      group: g,
+      rotations: [new MockKeyframe({ time: 0, interpolation: 'linear', values: [0, 0, 0] })],
+      position: [], scale: [],
+    }) },
+  });
+  AnimationItem.all = [anim];
+  const first = serializeIncremental(new Map());
+  const fps = (first as any).nextFps as Map<string, string>;
+
+  // 改动画 keyframe（对应 BL 端编辑动画）→ 增量只含动画
+  (anim.animators.a1.rotations[0] as any).values = [0, 0, 30];
+  const r2 = serializeIncremental(fps);
+  assert.equal(r2.ok, true);
+  const p = (r2 as { ok: true; payload: any }).payload;
+  assert.equal(p.animations.length, 1, '动画变化进增量');
+  assert.equal(p.animations[0].name, 'Walk');
+  assert.deepEqual(p.cubes, []);
+  assert.deepEqual(p.deleted, []);
+});
+
+test('serializeIncremental 失败时保留错误信息（非 bedrock 格式）', () => {
+  reset();
+  Format.id = 'java';
+  const r = serializeIncremental(new Map());
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.match(r.error, /Bedrock/);
+  Format.id = 'bedrock';
 });

@@ -34,10 +34,14 @@ def _scale() -> float:
 
 
 def validate_payload(payload):
-    """SyncPayload 协议校验。返回 None = 合法；否则返回错误描述。"""
+    """SyncPayload 协议校验。返回 None = 合法；否则返回错误描述。
+
+    v3（2026-08-04）：新增增量同步（deleted 字段）。旧端只认 v2，
+    收到 v3 会拒绝——保证增量快照不会被旧端当全量误删对象。
+    """
     if (not isinstance(payload, dict)
             or payload.get('protocol') != 'blockblend'
-            or payload.get('version') != 2):
+            or payload.get('version') != 3):
         return 'protocol mismatch'
     return None
 

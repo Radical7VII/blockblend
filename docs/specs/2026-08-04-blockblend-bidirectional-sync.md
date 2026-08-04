@@ -87,7 +87,16 @@ BL (add-on)                        BB (plugin)
 - 真实 Blender 冒烟：起 receiver → 模拟 BB POST /sync-reverse → 场景更新（增量、幂等）。
 - 跨语言联调：Node harness 模拟 BB 变化检测推送 → BL receiver 接收 → apply；BL 推送 → BB apply → BB 不反向自推（基线重置）。
 
-## 7. 已知限制
+## 7. 增量同步（2026-08-04 增量 v3）
+
+- **原则：自动同步只传变化的对象，手动按钮全量对齐**。BB → BL 自动推送（finished_edit 事件）走增量；「同步到 Blender」按钮（GET /snapshot）与 BL → BB 推送（watcher）仍全量（BL 端编辑频率低，动画全量体积可控）。
+- **协议 version 3**：`SyncPayload.deleted: string[]`——字段存在（含空数组）= 增量快照（接收端只 upsert payload 内对象 + 删 deleted 列表，**不做 keep_ids 差集删除**）；字段缺失 = 全量（旧行为）。旧端（v2）校验 version ≠ 2 → 400 拒绝 v3——增量绝不会被旧端当全量误删。
+- **per-object 指纹**（`objectFingerprints()`）：bone/cube 的 name/变换/尺寸/inflate/**parent id**（层级变化触发）+ 动画 name/length/loop/keyframe 细节；id 用 applier 持久 id（payload 同源）。bb_root 是合成根，不进指纹表、不参与增量。整体 `projectFingerprint()` = 所有 per-object 指纹拼接 hash（两者一致）。
+- **index.ts `sentFps`**：上次成功推送的对象指纹表。`serializeIncremental(prevFps)`：空表 → 全量（首推/插件重载）；否则只带指纹变化对象 + deleted（上次有、当前无的 id）。推送成功才更新 sentFps（失败重试会重发变化对象）；BB apply BL 推送成功后 sentFps 重置为当前（防把 BL 应用内容当变化重发）。
+- **BL 端**：`apply_snapshot` 增量模式删 `_delete_named_objects`（deleted id，子先于父）与 `_delete_named_actions`（deleted 里的动画 id → 删对应 action，只碰有 blockblend_id 的）。
+- 验证：TS 58 / Python 154 全过；真实 Blender 5.1 冒烟（v2 拒绝、增量删 b1 留 b2、空列表不碰）；事件链路模拟 6 场景（编辑一个 cube → 增量只含它；删除 → deleted 列表）。
+
+## 8. 已知限制
 
 - 已知限制：不走 Undo 的 BB 修改（控制台/脚本直接改属性、纹理绘制位图）不触发 BB → BL 同步；纹理位图本来就不在同步内容里，几何/动画全部编辑路径均经 Undo 已验证（拖动、旋转、缩放、属性面板、keyframe、动画增删改/重命名、节点增删、Outliner 操作）。
 - 后改者赢：极端并发编辑丢改动，无冲突提示。

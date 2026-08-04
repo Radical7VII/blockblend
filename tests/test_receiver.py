@@ -8,7 +8,7 @@ from blender_addon.receiver import validate_payload
 
 def _payload(**overrides):
     p = {
-        "protocol": "blockblend", "version": 2, "source": "blockbench",
+        "protocol": "blockblend", "version": 3, "source": "blockbench",
         "scene_id": "m", "scale": 1.0, "bones": [], "cubes": [],
         "animations": [],
     }
