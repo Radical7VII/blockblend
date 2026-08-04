@@ -389,14 +389,17 @@ def test_empty_blockblend_id_auto_generates_and_persists():
     assert payload2["cubes"][0]["id"] == cid
 
 
-def test_child_pivot_follows_parent_rotation():
+def test_child_pivot_model_coordinates_under_parent_rotation():
     """父 Empty 绕 Blender Z（上方）转 45°，子 cube 相对父局部位置 (1, 0, 0)。
 
-    BB/Bedrock 语义：pivot 绝对（世界）——父旋转带动子，子世界位置 =
-    R_parent·(1,0,0) = (cos45, sin45, 0)，payload pivot 应反映世界位置。
-    这是「pivot 绝对」与旧「局部 pivot」假设（父旋转时 pivot 不变）的本质区别。
+    BB/Bedrock 语义：cube.origin/group.origin 是**模型坐标**（未旋转绝对坐标，
+    相对模型根），显示时经父旋转应用（显示位置 = 父世界 + R_parent·(oc − oc_parent)）。
+    序列化 pivot 发模型坐标 → 父旋转**不**改变 pivot 存储值
+    （oc = (1,0,0) → 映射 [-x,z,y] = [-1, 0, 0]）。
+    发世界位置（旧实现）会让 BB 里对象沿 group 局部轴移动
+    （BL 世界移动 Δ → BB 显示移动 R·Δ）——用户实测「BL 世界轴移动，BB 沿局部移动」。
 
-    子世界位置 = (cos45, sin45, 0) → 轴映射 [-x,z,y] → [-cos45, 0, sin45]。
+    验证 BL 世界位置 = (cos45, sin45, 0)（父旋转后的渲染位置）→ 模型坐标逆映射回 (1,0,0)。
     """
     pa = math.radians(45.0)
     parent = FakeObj("Body", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0), eul_xyz=(0.0, 0.0, pa)))
@@ -405,10 +408,10 @@ def test_child_pivot_follows_parent_rotation():
     payload = serialize_scene({"objects": [parent, cube], "name": "x"}, scale=1.0)
 
     cp = payload["cubes"][0]
-    assert abs(cp["pivot"][0] - (-math.cos(pa))) < 1e-6, \
-        f"pivot[0] 应 {-math.cos(pa)}，实际 {cp['pivot'][0]}"
+    assert abs(cp["pivot"][0] - (-1.0)) < 1e-6, \
+        f"pivot[0] 应 -1.0（模型坐标），实际 {cp['pivot'][0]}"
     assert abs(cp["pivot"][1]) < 1e-6
-    assert abs(cp["pivot"][2] - math.sin(pa)) < 1e-6
+    assert abs(cp["pivot"][2]) < 1e-6
 
 
 def _fcurve(data_path, kfs, axis=0):

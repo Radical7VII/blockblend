@@ -4,7 +4,7 @@
 测试通过 fake 对象注入，无需真实 bpy。
 """
 import uuid
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Sequence, Tuple
 from . import coord
 
 BB_ROOT = "bb_root"
@@ -424,6 +424,39 @@ def _geom_fingerprint(objects: Any, scene_id: str, scale: float) -> tuple:
     )
 
 
+def _model_position(obj: Any, ancestor: Any, scale: float,
+                    _visiting: set = None) -> Tuple:
+    """BB 语义的模型坐标（未旋转绝对坐标，相对模型根）——pivot 字段的真实语义。
+
+    BB 渲染公式：子显示位置 = 父世界位置 + R_parent·(oc − oc_parent)——cube.origin/
+    group.origin 是**未旋转坐标系**的绝对坐标，显示时经父旋转应用。BL 端标准
+    parent 下 location = oc − oc_parent（模型坐标差），world = 父世界 + R·location。
+
+    因此序列化 pivot 必须是模型坐标 oc（递归）：oc = R⁻¹·(world − 父世界) + oc_父
+    = location + oc_父；顶层（无 Empty 祖先）oc = world（根无旋转）。
+    发 world（渲染位置）在父旋转下会让 BB 里对象沿 group 局部轴移动
+    （BL 世界移动 Δ → BB 显示移动 R·Δ）——用户实测「BL 世界轴移动，BB 沿局部移动」。
+
+    递归深度 = 父链长度（层级浅，无需缓存）；parent 成环时（_visiting 命中）
+    回退世界位置（与旧行为一致，仅防崩溃）。
+    """
+    if ancestor is None:
+        t, _, _ = _matrix_parts(obj)
+        return t
+    visiting = _visiting if _visiting is not None else set()
+    if id(obj) in visiting:
+        t, _, _ = _matrix_parts(obj)
+        return t
+    visiting.add(id(obj))
+    try:
+        local_t, _, _ = _local_matrix_parts(obj, ancestor)
+        anc_t = _model_position(
+            ancestor, _find_empty_ancestor(ancestor), scale, visiting)
+        return tuple(local_t[i] + anc_t[i] for i in range(3))
+    finally:
+        visiting.discard(id(obj))
+
+
 def _serialize_bones_cubes(objects: Any, scale: float):
     """序列化几何部分(bones + cubes),与动画解耦。"""
     bones: List[Dict[str, Any]] = [{
@@ -437,9 +470,8 @@ def _serialize_bones_cubes(objects: Any, scale: float):
         if not _is_empty(obj):
             continue
         parent_empty = _find_empty_ancestor(obj)
-        # pivot 绝对(相对模型根,BB/Bedrock 语义:group.origin 就是绝对坐标);
-        # rotation 相对父(局部)
-        wt, _, _ = _matrix_parts(obj)
+        # pivot 模型坐标(相对模型根、未旋转,BB/Bedrock 语义);rotation 相对父(局部)
+        wt = _model_position(obj, parent_empty, scale)
         pivot = coord.pivot_from_translation(wt, scale)
         _, e, _ = _local_matrix_parts(obj, parent_empty)
         rot = coord.rotation_from_xzy_euler(e)
@@ -454,9 +486,10 @@ def _serialize_bones_cubes(objects: Any, scale: float):
         if not _is_mesh(obj):
             continue
         bone_empty = _find_empty_ancestor(obj)
-        # pivot/origin 绝对(相对模型根);rotation 相对父(局部)
-        wt, _, d = _matrix_parts(obj)
+        # pivot/origin 模型坐标(相对模型根、未旋转);rotation 相对父(局部)
+        wt = _model_position(obj, bone_empty, scale)
         pivot = coord.pivot_from_translation(wt, scale)
+        d = tuple(obj.dimensions)
         _, e, _ = _local_matrix_parts(obj, bone_empty)
         rot = coord.rotation_from_xzy_euler(e)
         size = coord.cube_size_from_dims(d, scale)

@@ -90,7 +90,7 @@ scale S = Blender 偏好 `blockblend_scale`（默认 16，1m=16px）。BB (x,y,z
 
 **pivot 绝对 + 标准 parent（2026-08-05 从 keep-transform 改，mcblend 构建方式）**：BB 的 `group.origin`/`cube.origin` 是绝对坐标（bedrock.js `parseBone` 直接赋值、addTo 不换算）。Blender 端存储：location = 父局部 `R_parent⁻¹·(绝对 pivot − 父 pivot)`（顶层 = 绝对），`matrix_parent_inverse` 显式重置 identity，world = 父变换 × 局部 = 绝对 pivot。**移动/旋转父时子世界跟随**——与 BB 端（移动 group 子 origin 同步 +diff）一致，双向同步两端行为对齐。keep-transform（inverse 抵消）下子世界不动 → 与 BB 冲突（用户实测 BL 移动 bone 后 BB 里 cube 被挪）。rest 变化检测/remap 用 `blockblend_rest_loc/rot` 记录（动画求值驱动属性，读属性必误判）。
 
-- round-trip 验证点：forward 由 `origin = pivot − size/2` 假设 cube 以枢轴居中；反向如实还原 BB 的 from/to/枢轴偏移（含非居中 cube），故 Blender 网格局部顶点 = 精确逆。**forward 的 pivot 同样发世界位置**（`matrix_world.to_translation()` 轴映射），两端一致，diff 才稳定。
+- round-trip 验证点：forward 由 `origin = pivot − size/2` 假设 cube 以枢轴居中；反向如实还原 BB 的 from/to/枢轴偏移（含非居中 cube），故 Blender 网格局部顶点 = 精确逆。**forward 的 pivot 发模型坐标**（未旋转绝对、相对模型根；无旋转父时 = 世界位置），两端一致，diff 才稳定。
 - `rotation_mode='XZY'` 与 fcurve 值解释一致：Blender 按对象 rotation mode 组合欧拉，forward 读 `matrix_world.to_euler('XZY')` 与其一致。
 
 ### 5.2 动画（rest pose delta，已对 BB 源码验证）
@@ -189,7 +189,7 @@ scale S = Blender 偏好 `blockblend_scale`（默认 16，1m=16px）。BB (x,y,z
 8. **UV 按 BB 渲染语义还原**（参考 mcblend `CubePolygons`/`set_uv` 思路，映射推导自 Blockbench `CubeFace.UVToLocal`）：每面 4 loop 的 UV 角查表 `_FACE_UV_CORNERS`（north/south/down/up/west/east ↔ 网格面索引一一对应，经坐标映射 `[-x,z,y]` 后与 mcblend 的 FACE_PATTERNS 交叉验证一致）；BB v 向下 → Blender v 向上翻转；face.rotation 按 `(a,b)→(1−b,a)` 每 90° 应用（等价 UVToLocal 的 lerp 交换）。纹理位图不随快照传输（体积/URL 不可靠），材质名保留 + UV 精确还原，用户自行指定图像。
 9. **enabled=false 面跳过 / 负尺寸面翻转**：与 BB 预览一致（BB 渲染不显示禁用面；负 size 是镜像，面法线反向，UV 角同步反序）。无纹理 cube 不建 UV 层（用户自行 unwrap）。
 10. **per-face 纹理差异暂不支持**（已知限制）：材质/纹理尺寸按 cube 主纹理（`cube.texture`）统一；BB 高级用法（每面不同材质）的 UV 归一化会基于主纹理尺寸，贴图对位可能有偏差。
-11. **pivot 绝对、位置在两端各转一次**：BB 的 group.origin/cube.origin 是绝对坐标（bedrock.js `parseBone` 证实）。Blender 端序列化发世界位置、拉取时经父世界旋转逆（`R=Euler('XZY')=Ry@Rz@Rx`，headless 实测）转成局部 location——两端对称，round-trip 闭合。旧实现把绝对当局部 → 嵌套逐层累加偏移（用户实测 kipfel 模型深层偏移大）。
+11. **pivot 模型坐标、位置在两端各转一次**：BB 的 group.origin/cube.origin 是**未旋转绝对坐标（相对模型根）**（bedrock.js `parseBone` 证实；显示 = 父世界 + R_parent·(oc − oc_parent)）。Blender 端序列化发**模型坐标**（递归 oc = 父旋转逆·(世界 − 父世界) + 父模型坐标，`serializer._model_position`）、拉取时 location = 模型坐标差（oc − oc_parent，标准 parent，`importer._parent_bone`）——两端对称，round-trip 闭合。发世界位置（旧实现）在父旋转下会让 BB 里对象沿 group 局部轴移动（BL 世界移动 Δ → BB 显示移动 R·Δ，用户实测 2026-08-05）。旧实现把绝对当局部 → 嵌套逐层累加偏移（用户实测 kipfel 模型深层偏移大）。
 12. **导入/同步算法与 mcblend 完全同步（用户 2026-08-01 决策，2026-08-04 部分回退）**：
     - 2026-08-01：坐标映射改为 mcblend 的 `[x,z,y]` swap + 旋转翻 Y（废弃旧 `[-x,z,y]` 翻 X 预览一致方案，接受引擎镜像语义）；位置存储改用 mcblend keep-transform（location = 绝对 pivot + `matrix_parent_inverse` 抵消父变换——两者视觉等价）。
     - 2026-08-04：**用户实测 Blockbench 里模型左右颠倒后，坐标映射切回翻 X**（位置 `[-x,z,y]`、旋转 `(-rad(rx),rad(rz),rad(ry))`、尺寸不翻号），keep-transform 位置存储保留（与坐标无关）。`coord.py`/`mcimport.py` 已同步，round-trip 恒等保持。

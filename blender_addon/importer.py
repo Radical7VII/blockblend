@@ -331,19 +331,20 @@ def _shift_fcurve_points(fc: Any, delta: float) -> None:
             kp.co = (kp.co[0], kp.co[1] + delta)
 
 
-def _parent_bone(obj: Any, parent: Any, abs_loc: Tuple) -> None:
+def _parent_bone(obj: Any, parent: Any, abs_loc: Tuple,
+                 parent_abs_loc: Tuple = (0.0, 0.0, 0.0)) -> None:
     """设置 parent + location rest（标准 Blender 语义：移动/旋转父时子跟随）。
 
-    abs_loc = 绝对 pivot（Blender 分量，已映射/缩放，来自 payload）。
-    顶层对象（parent=None）：location = abs_loc（绝对 = 局部）。
-    有父：location = R_parent⁻¹·(abs_loc − 父 pivot)（父局部），
-    world = 父变换 × 局部 = 绝对 pivot（与 BB 渲染公式同构）。
+    abs_loc / parent_abs_loc = 模型坐标（BB 语义未旋转绝对，Blender 分量、
+    已映射/缩放，来自 payload pivot）。location = abs_loc − parent_abs_loc
+    （模型坐标差）：BB 渲染公式（子显示 = 父世界 + R_parent·(oc − oc_parent)）
+    与 Blender 标准 parent（world = 父矩阵 × 局部）同构，R⁻¹ 已在模型坐标
+    定义中消掉。顶层对象（parent=None）：location = abs_loc（根无旋转，
+    模型坐标 = 世界）。
 
-    2026-08-05 从 mcblend keep-transform 改：keep-transform（matrix_parent_inverse
-    抵消父变换）下移动/旋转父时子世界位置不动，而 BB 端移动 group 时子绝对
-    位置跟随（child.origin.V3_add(diff)，BB 源码）→ 双向同步两端不一致
-    （用户实测：BL 移动 bone 后 BB 里 cube 被挪，世界移动变局部移动）。
-    标准 parent 下两端一致。
+    2026-08-05 从 mcblend keep-transform 改（详见 337e516 前注释）：
+    keep-transform（matrix_parent_inverse 抵消）下移动/旋转父时子世界位置
+    不动，而 BB 端移动 group 时子绝对位置跟随 → 双向同步两端不一致。
 
     matrix_parent_inverse 显式重置为 identity：旧场景（keep-transform 导入）
     残留的非单位 inverse 会继续抵消父变换，必须清掉（顺带迁移）。
@@ -352,10 +353,7 @@ def _parent_bone(obj: Any, parent: Any, abs_loc: Tuple) -> None:
         _set_rest_location(obj, abs_loc)
         obj.parent = None
         return
-    _refresh_matrices()
-    t_anc = parent.matrix_world.to_translation()
-    diff = (abs_loc[0] - t_anc[0], abs_loc[1] - t_anc[1], abs_loc[2] - t_anc[2])
-    new_loc = _apply_rot_inv(diff, parent.matrix_world)
+    new_loc = tuple(abs_loc[i] - parent_abs_loc[i] for i in range(3))
     _set_rest_location(obj, new_loc)
     obj.parent = parent
     try:
@@ -899,11 +897,14 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
         _refresh_matrices()
 
         # 4. parenting（标准 Blender parent：子跟随父移动/旋转，与 BB 一致；
-        #    location = 父局部 R_parent⁻¹·(绝对 pivot − 父 pivot)（顶层 = 绝对），
-        #    world = 绝对 pivot；matrix_parent_inverse 重置 identity 清
-        #    keep-transform 残留。location rest 变化时平移 fcurve 保持动画 delta）
-        #    每步必须 view_layer.update()（与 mcblend build_with_empties 原版一致）：
-        #    嵌套时父的 matrix_world 要刷新，否则子位置算错。
+        #    location = 模型坐标差（payload pivot 直算，不依赖当前世界矩阵）；
+        #    matrix_parent_inverse 重置 identity 清 keep-transform 残留。
+        #    location rest 变化时平移 fcurve 保持动画 delta）
+        pivots = {BB_ROOT: (0.0, 0.0, 0.0)}
+        for b in bones:
+            pivots[b["id"]] = coord.to_bl_vec(b["pivot"], scale)
+        for c in cubes:
+            pivots[c["id"]] = coord.to_bl_vec(c["pivot"], scale)
         for b in bones:
             if b.get("id") == BB_ROOT:
                 continue
@@ -912,16 +913,16 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
             parent = (bone_objs.get(parent_id)
                       if parent_id and parent_id != BB_ROOT else None)
             if empty is not None:
-                _refresh_matrices()
-                _parent_bone(empty, parent, coord.to_bl_vec(b["pivot"], scale))
+                _parent_bone(empty, parent, pivots[b["id"]],
+                             pivots.get(parent_id, (0.0, 0.0, 0.0)))
         for c in cubes:
             obj = cube_objs.get(c["id"])
             bone_id = c.get("bone")
             parent = (bone_objs.get(bone_id)
                       if bone_id and bone_id != BB_ROOT else None)
             if obj is not None:
-                _refresh_matrices()
-                _parent_bone(obj, parent, coord.to_bl_vec(c["pivot"], scale))
+                _parent_bone(obj, parent, pivots[c["id"]],
+                             pivots.get(bone_id, (0.0, 0.0, 0.0)))
 
         # 5. 删除：全量 = blockblend_id 非空且不在新 payload 的对象（子先于父）；
         #    增量 = 只删 deleted 显式列出的 id（不碰 payload 外的对象）
