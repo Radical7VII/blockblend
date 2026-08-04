@@ -136,7 +136,7 @@ class SyncClient:
             return None, "响应解析失败"
         if not isinstance(payload, dict) or \
                 payload.get("protocol") != "blockblend" or \
-                payload.get("version") != 2:
+                payload.get("version") != 3:
             return None, "协议不匹配"
         return payload, ""
 

@@ -30,7 +30,7 @@ const server = new BlockBlendServer(mockNet, {
     ok: true,
     payload: {
       protocol: 'blockblend',
-      version: 2,
+      version: 3,
       source: 'blockbench',
       scene_id: 'harness-example',
       scale: 1.0,

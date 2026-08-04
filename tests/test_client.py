@@ -161,7 +161,7 @@ def test_health_false_when_down():
 
 def _snapshot_payload():
     return {
-        "protocol": "blockblend", "version": 2, "source": "blockbench",
+        "protocol": "blockblend", "version": 3, "source": "blockbench",
         "scene_id": "model", "scale": 1.0,
         "bones": [{"id": "bb_root", "name": "bb_root", "parent": None,
                     "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0]}],
