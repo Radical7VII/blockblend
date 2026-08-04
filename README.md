@@ -7,7 +7,7 @@ Blender → Blockbench 的实时几何同步。在 Blender 中建模（mesh/empt
 ## 架构
 
 ```
-Blender (add-on)  ──HTTP keep-alive POST──►  Blockbench (plugin)
+Blender (add-on)  ──HTTP POST──►  Blockbench (plugin)
   depsgraph 监听                    net server :32456
   防抖 80ms + in-flight 去重         按 id diff
   几何/动画指纹缓存                  增删改 Group/Cube/Animation
@@ -78,11 +78,13 @@ Blender (add-on)  ──HTTP keep-alive POST──►  Blockbench (plugin)
 *5. 暂停——点「暂停」后操作不影响 Blockbench，点「继续」恢复
 6. 多 cube——不同位置/尺寸都正确
 
+删除同步（2026-08-04 补验）：删 cube → BB 对应 cube 消失；删 Empty（bone）但其下 cube 保留 → BB Group 消失、cube 重挂 outliner 根不丢失；删 bone + 其下 cube 一起删 → BB 两者都消失。
+
 动画同步已在真实 Blender 5.1 冒烟验证（2026-08-01）：Empty 关键帧动画 → Blockbench Animation 创建/更新/删除、时间模式切换、播放范围变更触发重新同步（length 跟随）。
 
 反向同步已在真实 Blender 5.1 冒烟验证（2026-08-01）：BB 快照 → Empty（含 XZY 旋转映射）/Mesh（含非居中枢轴）/action（rest + delta 的 fcurve 值、插值、帧号、循环）全部正确；幂等重放不重复建对象、fcurve 不叠加；stale 对象删除、无 id 对象不动。跨语言联调：Python client GET /snapshot 拉到 BB 快照通过。
 
-自动化测试：Python 132 + TypeScript 35，全部通过（3 个 importer 用例需真实 Blender，离线跳过）。
+自动化测试：Python 132 + TypeScript 42，全部通过（3 个 importer 用例需真实 Blender，离线跳过）。
 
 ## 已知限制
 
