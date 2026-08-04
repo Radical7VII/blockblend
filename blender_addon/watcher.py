@@ -6,6 +6,7 @@
 """
 import bpy
 import threading
+import time
 import traceback
 from datetime import datetime
 from .serializer import serialize_scene
@@ -18,9 +19,24 @@ _retry_timer = None
 # 是否有发送线程在途（主线程读写；子线程不碰）。全量快照幂等，
 # 在途时跳过新发送不会丢数据：期间变更置 _dirty 后由 depsgraph 重新注册 timer 补发
 _sending = False
+# 回声抑制（双向同步）：receiver apply 后短窗口内抑制自动回推，
+# 防止「BL 应用 BB 推送 → depsgraph 触发 → 推回全量 → 覆盖 BB」的回环。
+# BL 应用后的数据 = BB 数据（幂等），但 GUI 里 matrix_world/dimensions
+# 存在刷新时序窗口，推回可能带误差 → BB 端漂移缩小（用户实测 2026-08-04）。
+_suppress_until = 0.0
 # 上次同步时的播放范围;变化时强制触发(改 frame_start/end 的 depsgraph 事件
 # 里 id 是 scene 本身,不是 MESH/EMPTY,会被 _has_relevant_change 过滤)
 _last_frame_range: tuple = None
+
+
+def suppress(seconds: float) -> None:
+    """抑制接下来 seconds 秒内的自动推送（receiver apply 后调用防回推覆盖）。
+
+    保留 _dirty：窗口过后若还有未推送的变更自然补推；窗口内的手动编辑
+    会延迟到窗口结束（最多 seconds 秒），与静默窗口语义一致。
+    """
+    global _suppress_until
+    _suppress_until = time.time() + seconds
 
 
 def _prefs():
@@ -126,6 +142,9 @@ def _timer_callback():
         _dirty = False
         _timer = None
         return None
+    if time.time() < _suppress_until:
+        # 回声抑制窗口：保留 _dirty，短周期重查，窗口过后补推
+        return 0.2
     if not _dirty:
         _timer = None
         return None
