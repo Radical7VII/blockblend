@@ -8,6 +8,7 @@ interface NetServer {
 interface NetSocket {
   on(event: 'data', cb: (data: Buffer) => void): void;
   on(event: 'error', cb: (err: Error) => void): void;
+  on(event: 'close', cb: () => void): void;
   end(data: string, cb?: () => void): void;
   destroy(): void;
 }
@@ -16,7 +17,7 @@ interface NetModule {
 }
 
 export interface ServerCallbacks {
-  onSync: (payload: SyncPayload) => { ok: boolean; error?: string; applied?: { bones: number; cubes: number } };
+  onSync: (payload: SyncPayload) => { ok: boolean; error?: string; applied?: { bones: number; cubes: number }; warnings?: string[] };
   onHealth: () => boolean;
   onSnapshot: () => { ok: boolean; payload?: SyncPayload; error?: string };
 }
@@ -35,21 +36,32 @@ export class BlockBlendServer {
   private server: NetServer | null = null;
   private net: NetModule;
   private cb: ServerCallbacks;
+  private sockets = new Set<NetSocket>();
   constructor(net: NetModule, cb: ServerCallbacks) { this.net = net; this.cb = cb; }
 
   start(port: number, host = '127.0.0.1'): Promise<void> {
-    return new Promise((resolve, reject) => {
-      try {
-        this.server = this.net.createServer((socket) => this.handle(socket));
-        this.server.listen(port, host, () => resolve());
-      } catch (e) { reject(e); }
-    });
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    try {
+      this.server = this.net.createServer((socket) => {
+        this.sockets.add(socket);
+        socket.on('close', () => this.sockets.delete(socket));
+        this.handle(socket);
+      });
+      this.server.listen(port, host, () => resolve());
+    } catch (e) { reject(e); }
+    return promise;
   }
 
   stop(): Promise<void> {
-    return new Promise((resolve) => {
-      if (this.server) this.server.close(() => resolve()); else resolve();
-    });
+    const { promise, resolve } = Promise.withResolvers<void>();
+    if (this.server) {
+      // 主动关闭在途连接，否则 server.close() 会等待空闲
+      for (const s of [...this.sockets]) s.destroy();
+      this.server.close(() => resolve());
+    } else {
+      resolve();
+    }
+    return promise;
   }
 
   private handle(socket: NetSocket) {

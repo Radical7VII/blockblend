@@ -36,8 +36,20 @@ function diffSet<T extends { id: string }>(
   return { added, removed, updated };
 }
 
+// FNV-1a 32 位哈希：动画签名避免全量 JSON 字符串参与比较（大动画时
+// stringify 产物只用于算 hash，不驻留内存）。碰撞概率 2^-32，最坏后果是
+// 动画被误判 updated 重建一次，无害。
+function fnv1a(str: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
+
 export function animationSig(a: AnimationPayload): string {
-  return JSON.stringify(a);
+  return fnv1a(JSON.stringify(a));
 }
 
 export function computeDiff(prevPayload: SyncPayload | null, next: SyncPayload): Diff {

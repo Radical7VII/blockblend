@@ -44,7 +44,7 @@ class MockGroup {
 
 globalThis.Cube = MockCube;
 globalThis.Group = MockGroup;
-globalThis.Outliner = { root: [], nodes: [] };
+globalThis.Outliner = { root: [], nodes: [], add() {} };
 globalThis.Format = { id: 'bedrock' };
 globalThis.Undo = {
   initEdit() {}, finishEdit() {}, cancelEdit() {},
@@ -265,4 +265,44 @@ test('动画 removed 删除 Animation', () => {
   p2.animations = [];
   applier.apply(p2);
   assert.equal(animations.size, 0, 'removed 应删除 Animation');
+});
+
+test('Outliner 未就绪时 apply 返回清晰错误而非崩溃', () => {
+  resetAnimMocks();
+  const saved = globalThis.Outliner;
+  try {
+    globalThis.Outliner = undefined;
+    const p = cubeAt(0);
+    p.version = 2;
+    const r = applier.apply(p);
+    assert.equal(r.ok, false);
+    assert.match(r.error, /工程未就绪/);
+  } finally {
+    globalThis.Outliner = saved;
+  }
+});
+
+test('动画引用不存在的 bone → apply 返回 warnings 且下次清空', () => {
+  resetAnimMocks();
+  const p = cubeAt(0);
+  p.version = 2;
+  p.animations = [{
+    id: 'Ghost', name: 'Ghost', length: 1, loop: 'once', fps: 24,
+    bones: {
+      missingBone: {
+        rotation: [{ time: 0, value: [0, 0, 0], interpolation: 'linear' }],
+        position: [], scale: [],
+      },
+    },
+  }];
+  const r = applier.apply(p);
+  assert.equal(r.ok, true);
+  assert.equal(r.warnings.length, 1, '应返回一条跳过警告');
+  assert.match(r.warnings[0], /missingBone/);
+  // 下次 apply 无跳过 → warnings 清空（不跨测试残留）
+  const p2 = cubeAt(0);
+  p2.version = 2;
+  p2.animations = [];
+  const r2 = applier.apply(p2);
+  assert.deepEqual(r2.warnings, []);
 });

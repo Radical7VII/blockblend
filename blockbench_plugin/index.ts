@@ -6,6 +6,10 @@ import type { SyncPayload } from './types.ts';
 
 let server: BlockBlendServer | null = null;
 
+// BB 端动画通道跳过警告的展示节流（80ms 防抖同步会高频触发，避免刷屏）
+let lastWarningAt = 0;
+const WARNING_THROTTLE_MS = 3000;
+
 BBPlugin.register('blockblend', {
   title: 'BlockBlend',
   author: 'blockblend',
@@ -27,7 +31,21 @@ BBPlugin.register('blockblend', {
     const portRaw = Settings.get('blockblend_port');
     const port = Number(portRaw ?? 32456);
     server = new BlockBlendServer(net as any, {
-      onSync: (p: SyncPayload) => applier.apply(p),
+      onSync: (p: SyncPayload) => {
+        const r = applier.apply(p);
+        if (r.ok && r.warnings?.length) {
+          const now = Date.now();
+          if (now - lastWarningAt > WARNING_THROTTLE_MS) {
+            lastWarningAt = now;
+            const first = r.warnings[0];
+            const msg = r.warnings.length > 1
+              ? `${first}（另有 ${r.warnings.length - 1} 条）`
+              : first;
+            Blockbench.showQuickMessage(`BlockBlend: ${msg}`, 3000);
+          }
+        }
+        return r;
+      },
       onHealth: () => true,
       onSnapshot: () => serializeProject(),
     });

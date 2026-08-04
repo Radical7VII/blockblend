@@ -30,19 +30,20 @@ def _geometry(bones, identifier="geometry.test", tex=(64, 32)):
 # ── 坐标纯函数（mcblend 映射） ────────────────────────────────────
 
 
-def test_mc_vec_swap_no_flip():
-    assert mc_vec([1, 2, 3]) == (1.0, 3.0, 2.0)
-    assert mc_vec([-4, 16, 8]) == (-4.0, 8.0, 16.0)
+def test_mc_vec_swap_flip_x():
+    # BB → Blender：[-x, z, y]（X 翻号 + swap，用户决策 2026-08-04）
+    assert mc_vec([1, 2, 3]) == (-1.0, 3.0, 2.0)
+    assert mc_vec([-4, 16, 8]) == (4.0, 8.0, 16.0)
     assert mc_vec([0, 0, 0]) == (0.0, 0.0, 0.0)
 
 
-def test_mc_rotation_components_swap_and_flip_y():
-    # (rx, ry, rz) 度 → (rad(rx), rad(rz), -rad(ry))
+def test_mc_rotation_components_swap_flip_x():
+    # (rx, ry, rz) 度 → (-rad(rx), rad(rz), rad(ry))（X 翻号，用户决策 2026-08-04）
     r = mc_rotation_components([0, 45, 0])
     assert abs(r[0]) < 1e-12 and abs(r[1]) < 1e-12
-    assert abs(r[2] + math.radians(45)) < 1e-12, "Y 翻号"
+    assert abs(r[2] - math.radians(45)) < 1e-12, "X 翻号后 Y 分量落到 Z 位"
     r2 = mc_rotation_components([30, 0, -20])
-    assert abs(r2[0] - math.radians(30)) < 1e-12
+    assert abs(r2[0] + math.radians(30)) < 1e-12, "X 翻号"
     assert abs(r2[1] - math.radians(-20)) < 1e-12
     assert abs(r2[2]) < 1e-12
 

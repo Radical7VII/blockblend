@@ -18,8 +18,8 @@ operator_func/common.py、operator_func/uv.py（保留原版权，仅裁剪无�
   poly_mesh / locator 支持，parenting 用 keep-transform
   （`matrix_parent_inverse = parent.matrix_world.inverted()`），最后统一应用旋转。
   根为 mcblend 原版的空 armature 容器（骨骼本身全部是 Empty）。
-- 坐标映射与 mcblend 原版相同：位置 `[x, z, y] / 16`（swap 不翻号），
-  旋转 Euler `(rad(rx), rad(rz), -rad(ry))` order='XZY'（swap + 翻 Y）。
+- 坐标映射（用户决策 2026-08-04 切回翻 X 预览一致）：位置 `[-x, z, y] / 16`
+  （翻 X + swap），旋转 Euler `(-rad(rx), rad(rz), rad(ry))` order='XZY'（翻 X + swap）。
 - UV：`CubePolygonsSolver` 从 bound_box 求解面朝向 + `MC_MAPPING_UV_ORDERS` 循环序 +
   `CoordinatesConverter`（MC 像素 → 0..1，V 翻转）。
 
@@ -102,14 +102,20 @@ class CoordinatesConverter:
 
 
 def mc_vec(v: Collection[float]) -> Tuple[float, float, float]:
-    """MC 坐标 → Blender 位置向量：`[x, z, y]` swap，不翻号，不缩放。"""
-    arr = np.array(v)[[0, 2, 1]]
+    """MC 坐标 → Blender 位置向量：`[-x, z, y]`（X 翻号 + swap），不缩放。
+
+    与 coord.to_bl_vec 同步（用户决策 2026-08-04：切回翻 X 预览一致）。
+    """
+    arr = np.array(v)[[0, 2, 1]] * np.array([-1, 1, 1])
     return cast(Tuple[float, float, float], tuple(float(a) for a in arr))
 
 
 def mc_rotation_components(r: Collection[float]) -> Tuple[float, float, float]:
-    """MC 旋转（度）→ Blender Euler('XZY') 分量（弧度）：(rx, rz, -ry)。"""
-    arr = np.array(r)[[0, 2, 1]] * np.array([1, 1, -1])
+    """MC 旋转（度）→ Blender Euler('XZY') 分量（弧度）：(-rx, rz, ry)。
+
+    与 coord.rotation_to_blender_euler 同步（2026-08-04 翻 X）。
+    """
+    arr = np.array(r)[[0, 2, 1]] * np.array([-1, 1, 1])
     return cast(Tuple[float, float, float],
                 tuple(float(a) * math.pi / 180.0 for a in arr))
 
@@ -1502,14 +1508,14 @@ class ImportGeometry:
                 _mc_translate(cube_obj, cube.origin, cube.size, cube.pivot)
 
             if bone.poly_mesh is not None:
-                # 顶点/法线/UV 数据整理（顶点 swap、法线翻 Y——mcblend 原版）
+                # 顶点/法线/UV 数据整理（顶点/法线翻 X + swap——与坐标映射同步）
                 blender_polygons: List[List[int]] = []
                 blender_normals: List[Any] = []
                 blender_uvs: List[Vector2d] = []
                 blender_vertices: List[Vector3d] = []
                 for vertex in bone.poly_mesh.positions:
                     blender_vertices.append((
-                        vertex[0] / MINECRAFT_SCALE_FACTOR,
+                        -vertex[0] / MINECRAFT_SCALE_FACTOR,
                         vertex[2] / MINECRAFT_SCALE_FACTOR,
                         vertex[1] / MINECRAFT_SCALE_FACTOR))
                 for poly in bone.poly_mesh.polys:
@@ -1522,9 +1528,9 @@ class ImportGeometry:
                         curr_normal = bone.poly_mesh.normals[normal_id]
                         blender_normals.append(
                             bpy.mathutils.Vector((
-                                curr_normal[0],
-                                -curr_normal[1],
-                                curr_normal[2])).normalized())
+                                -curr_normal[0],
+                                curr_normal[2],
+                                curr_normal[1])).normalized())
                         blender_uvs.append(bone.poly_mesh.uvs[uv_id])
                     blender_polygons.append(curr_polygon)
 

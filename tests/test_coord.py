@@ -7,37 +7,37 @@ from blender_addon.coord import (
 
 
 def test_to_bb_vec_maps_xyz_to_x_z_y():
-    # (1,2,3) → [1, 3, 2]（mcblend 纯 swap，不翻号）
-    assert to_bb_vec((1.0, 2.0, 3.0)) == [1.0, 3.0, 2.0]
+    # (1,2,3) → [-1, 3, 2]（翻 X + swap：[-x, z, y]，保定向）
+    assert to_bb_vec((1.0, 2.0, 3.0)) == [-1.0, 3.0, 2.0]
 
 
 def test_pivot_from_translation():
-    # scale 默认 1.0：位置向量同 to_bb_vec
-    assert pivot_from_translation((1.0, 2.0, 3.0)) == [1.0, 3.0, 2.0]
+    # scale 默认 1.0：位置向量同 to_bb_vec（翻 X）
+    assert pivot_from_translation((1.0, 2.0, 3.0)) == [-1.0, 3.0, 2.0]
 
 
 def test_pivot_from_translation_applies_scale():
-    # 1m=16px：先轴映射 [1,3,2] 再乘 16
-    assert pivot_from_translation((1.0, 2.0, 3.0), scale=16.0) == [16.0, 48.0, 32.0]
+    # 1m=16px：先轴映射 [-1,3,2] 再乘 16
+    assert pivot_from_translation((1.0, 2.0, 3.0), scale=16.0) == [-16.0, 48.0, 32.0]
 
 
 def test_rotation_identity_is_zero():
     assert rotation_from_blender_euler((0.0, 0.0, 0.0)) == [0.0, 0.0, 0.0]
 
 
-def test_rotation_x_90_maps_to_positive_rx():
-    # 绕 Blender X 转 +90° → BB rx = +90（mcblend 语义：swap 无翻号）
+def test_rotation_x_90_maps_to_neg_rx():
+    # 绕 Blender X 转 +90° → BB rx = -90（翻 X：-deg(X)）
     r = rotation_from_blender_euler((math.pi / 2, 0.0, 0.0))
-    assert abs(r[0] - 90.0) < 1e-6
+    assert abs(r[0] + 90.0) < 1e-6
     assert abs(r[1]) < 1e-6
     assert abs(r[2]) < 1e-6
 
 
-def test_rotation_blender_z_maps_to_neg_bb_y():
-    # 绕 Blender Z（上方）转 +90° → BB ry = -90（mcblend：-deg(Z)）
+def test_rotation_blender_z_maps_to_bb_y():
+    # 绕 Blender Z（上方）转 +90° → BB ry = +90（翻 X：deg(Z) 保号到 BB Y）
     r = rotation_from_blender_euler((0.0, 0.0, math.pi / 2))
     assert abs(r[0]) < 1e-6
-    assert abs(r[1] + 90.0) < 1e-6
+    assert abs(r[1] - 90.0) < 1e-6
     assert abs(r[2]) < 1e-6
 
 
@@ -107,8 +107,8 @@ def test_to_bl_vec_is_inverse_of_to_bb_vec():
 
 
 def test_to_bl_vec_applies_scale_division():
-    # BB 像素 (16, 32, 8) @ 16px/m → [1, 0.5, 2] 米
-    assert to_bl_vec((16.0, 32.0, 8.0), scale=16.0) == [1.0, 0.5, 2.0]
+    # BB 像素 (16, 32, 8) @ 16px/m → [-1, 0.5, 2] 米（翻 X：[-x, z, y]/scale）
+    assert to_bl_vec((16.0, 32.0, 8.0), scale=16.0) == [-1.0, 0.5, 2.0]
 
 
 def test_to_bl_vec_roundtrips_pivot_from_translation():
@@ -119,7 +119,8 @@ def test_to_bl_vec_roundtrips_pivot_from_translation():
 
 
 def test_to_bl_vec_default_scale_is_one():
-    assert to_bl_vec((-3.0, 4.0, 5.0)) == [-3.0, 5.0, 4.0]
+    # scale 默认 1.0：[-x, z, y]，(-3,4,5) → [3, 5, 4]（X 翻号）
+    assert to_bl_vec((-3.0, 4.0, 5.0)) == [3.0, 5.0, 4.0]
 
 
 def test_rotation_to_blender_euler_is_inverse_of_forward():
@@ -130,9 +131,9 @@ def test_rotation_to_blender_euler_is_inverse_of_forward():
 
 
 def test_rotation_to_blender_euler_maps_axes():
-    # BB (rx, ry, rz) = (30, 0, 45) → Blender (rad(30), rad(45), 0)
+    # BB (rx, ry, rz) = (30, 0, 45) → Blender (-rad(30), rad(45), 0)（反向：(-rad(rx), rad(rz), rad(ry))）
     r = rotation_to_blender_euler((30.0, 0.0, 45.0))
-    assert abs(r[0] - math.radians(30)) < 1e-9
+    assert abs(r[0] + math.radians(30)) < 1e-9
     assert abs(r[1] - math.radians(45)) < 1e-9
     assert abs(r[2]) < 1e-9
 

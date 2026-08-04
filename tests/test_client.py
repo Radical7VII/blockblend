@@ -1,6 +1,6 @@
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from blender_addon.client import SyncClient, next_retry_delay
 
 
@@ -38,17 +38,71 @@ def test_post_payload_reaches_server():
     port = srv.server_address[1]
     client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
     payload = {"protocol": "blockblend", "hello": "world"}
-    ok, error = client.post_sync(payload)
+    ok, error, warnings = client.post_sync(payload)
     assert ok is True
     assert error == ""
+    assert warnings == []
     assert json.loads(captured['body'])["hello"] == "world"
     assert captured['path'] == '/sync'
     srv.shutdown()
 
 
+def test_post_sync_surfaces_bb_warnings():
+    # BB 端 apply 返回的非致命警告（动画引用不存在的 bone）应透传给面板
+    srv = _start_server({}, resp_body=json.dumps({
+        "ok": True, "applied": {"bones": 1, "cubes": 0},
+        "warnings": ["动画 Walk: bone uE 不存在,跳过通道"],
+    }))
+    port = srv.server_address[1]
+    client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
+    ok, error, warnings = client.post_sync({"x": 1})
+    assert ok is True
+    assert error == ""
+    assert warnings == ["动画 Walk: bone uE 不存在,跳过通道"]
+    srv.shutdown()
+
+
+def test_keepalive_reuses_connection():
+    """HTTP/1.1 server + 同一 SyncClient → 连续请求复用同一 TCP 连接。"""
+    conn_count = {'n': 0}
+
+    class KeepAliveHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def __init__(self, *a, **kw):
+            conn_count['n'] += 1  # Handler 实例 = TCP 连接
+            super().__init__(*a, **kw)
+
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            self.rfile.read(n)
+            body = json.dumps({"ok": True}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), KeepAliveHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    port = srv.server_address[1]
+    client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
+    ok1, _, _ = client.post_sync({"a": 1})
+    ok2, _, _ = client.post_sync({"b": 2})
+    assert ok1 is True and ok2 is True
+    assert conn_count['n'] == 1, 'keep-alive 应复用同一连接（只建立一次）'
+    # 关闭客户端连接，让 keep-alive 循环读到 EOF 退出
+    client._close()
+    srv.shutdown()
+
+
 def test_connection_failure_returns_error_message():
     client = SyncClient(host='127.0.0.1', port=1, timeout=0.5)
-    ok, error = client.post_sync({"x": 1})
+    ok, error, _ = client.post_sync({"x": 1})
     assert ok is False
     assert error, "连接失败应返回可读错误信息"
 
@@ -57,7 +111,7 @@ def test_http_400_error_body_surfaced():
     srv = _start_server({}, status=400, resp_body=json.dumps({"ok": False, "error": "protocol version mismatch"}))
     port = srv.server_address[1]
     client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
-    ok, error = client.post_sync({"x": 1})
+    ok, error, _ = client.post_sync({"x": 1})
     assert ok is False
     assert "400" in error
     assert "protocol version mismatch" in error
@@ -68,7 +122,7 @@ def test_http_500_without_error_body_still_reports_status():
     srv = _start_server({}, status=500, resp_body=json.dumps({"ok": False}))
     port = srv.server_address[1]
     client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
-    ok, error = client.post_sync({"x": 1})
+    ok, error, _ = client.post_sync({"x": 1})
     assert ok is False
     assert "500" in error
     srv.shutdown()

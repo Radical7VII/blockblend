@@ -74,6 +74,12 @@ def register():
         name="BlockBlend ID", default="",
         description="跨会话稳定标识；无需手动设置，插件自动生成",
     )
+    # 场景级稳定标识：随 .blend 保存；重命名场景不改变 id，
+    # 避免 BB 端 sceneChanged 触发全清重建
+    bpy.types.Scene.blockblend_id = bpy.props.StringProperty(
+        name="BlockBlend Scene ID", default="",
+        description="场景稳定标识；无需手动设置，插件自动生成",
+    )
 
 
 def unregister():
@@ -86,6 +92,8 @@ def unregister():
             delattr(bpy.types.Scene, prop)
     if hasattr(bpy.types.Object, "blockblend_id"):
         delattr(bpy.types.Object, "blockblend_id")
+    if hasattr(bpy.types.Scene, "blockblend_id"):
+        delattr(bpy.types.Scene, "blockblend_id")
     try:
         bpy.utils.unregister_class(BlockBlendPreferences)
     except RuntimeError:

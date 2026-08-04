@@ -1,6 +1,6 @@
 bl_info = {
     "name": "BlockBlend",
-    "author": "blockblend",
+    "author": "Radical7VII",
     "version": (0, 1, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > BlockBlend",

@@ -21,13 +21,21 @@ class Applier {
   getCubeId(c: Cube): string | undefined { return this.cubeIds.get(c); }
   getAnimId(a: Animation): string | undefined { return this.animIds.get(a); }
 
-  private ensureBedrock(): boolean {
-    if (typeof Format === 'undefined') return false;
+  private ensureBedrock(): string {
+    // 返回空串 = 就绪；否则返回给用户看的错误提示
+    if (typeof Format === 'undefined') return 'Blockbench 未就绪'; // 应在 onload 后才有
     if (Format.id !== 'bedrock') {
       Blockbench.showQuickMessage('BlockBlend: 请切换到 Bedrock 格式', 2500);
-      return false;
+      return '当前项目格式不是 Bedrock，请在 Blockbench 切换到 Bedrock 格式';
     }
-    return true;
+    // Outliner 未初始化（未打开/未新建 Bedrock 工程）时拒绝并给清晰提示。
+    // 注意：Outliner 没有 add 方法（blockbench-types 实证，只有 root/nodes/...），
+    // 就绪标志用 root 数组而非 add
+    if (typeof Outliner === 'undefined' || !Array.isArray(Outliner.root)) {
+      // 诊断信息带 Outliner 实际状态，便于远程定位（面板可见）
+      return `Blockbench 工程未就绪（Outliner: ${typeof Outliner}, root: ${typeof (typeof Outliner === 'undefined' ? undefined : Outliner.root)}），请打开/新建一个 Bedrock 工程后再同步`;
+    }
+    return '';
   }
 
   private clearAll() {
@@ -41,12 +49,15 @@ class Applier {
     this.animWarnings = [];
   }
 
-  apply(payload: SyncPayload): { ok: boolean; error?: string; applied: { bones: number; cubes: number } } {
-    if (!this.ensureBedrock()) {
+  apply(payload: SyncPayload): { ok: boolean; error?: string; applied: { bones: number; cubes: number }; warnings: string[] } {
+    this.animWarnings = [];
+    const readyErr = this.ensureBedrock();
+    if (readyErr) {
       return {
         ok: false,
-        error: '当前项目格式不是 Bedrock，请在 Blockbench 切换到 Bedrock 格式',
+        error: readyErr,
         applied: { bones: 0, cubes: 0 },
+        warnings: [],
       };
     }
     const diff = computeDiff(this.lastPayload, payload);
@@ -67,11 +78,14 @@ class Applier {
           bones: diff.bones.added.length + diff.bones.updated.length,
           cubes: diff.cubes.added.length + diff.cubes.updated.length,
         },
+        warnings: this.animWarnings,
       };
     } catch (e) {
       Undo.cancelEdit();
+      // 完整堆栈进 BB DevTools console，便于远程定位（面板只显示 message）
+      console.error('[blockblend] apply error:', e);
       const msg = e instanceof Error ? e.message : String(e);
-      return { ok: false, error: msg, applied: { bones: 0, cubes: 0 } };
+      return { ok: false, error: msg, applied: { bones: 0, cubes: 0 }, warnings: [] };
     }
   }
 
@@ -146,7 +160,8 @@ class Applier {
           rotation: [...b.rotation] as [number, number, number],
         });
         const parent = b.parent ? this.boneNodes[b.parent] : this.rootGroup();
-        g.addTo(parent, 0);
+        // parent 可能为 undefined（顶层 bone 无父 Group）：显式 'root' 走 BB 标准路径
+        g.addTo(parent ?? 'root', 0);
         g.init();
       } else {
         g.name = b.name;
@@ -258,7 +273,7 @@ class Applier {
       rotation: [...c.rotation] as [number, number, number],
     });
     const parent = this.boneNodes[c.bone] ?? this.rootGroup();
-    cube.addTo(parent, 0);
+    cube.addTo(parent ?? 'root', 0);
     cube.init();
     this.cubeNodes[c.id] = cube;
     this.cubeIds.set(cube, c.id);

@@ -9,7 +9,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **Blender add-on `__init__.py` 子模块 import 必须延迟到 `register()` 内部**。顶层 `from . import props` 会拉入 `bpy`，破坏离线 pytest。
 - **Blockbench Cube 更新必须用 `cube.extend({...})` + `Canvas.updateAll()`**。逐属性赋值不触发 mesh 重建。
 - **AddonPreferences 属性必须类内注解声明**（`port: bpy.props.IntProperty(...)`）。运行时赋值不生效，读回 `_PropertyDeferred`。低频设置（端口/缩放/防抖）在 Preferences > Add-ons 操作，面板只留高频控件。
-- **坐标映射与 mcblend 同步（用户决策）**：位置/向量 `[x, z, y]` 纯 swap **不翻号**；旋转 Blender 分量 = `(rad(rx), rad(rz), -rad(ry))`（swap + 翻 Y），rotation_mode='XZY'；size 不翻号（长度）。见 `coord.py`。⚠️ 该组合在 Blender 预览中是引擎镜像（mcblend 同款：写文件给引擎解析）；旧版曾用 `[-x,z,y]` 翻 X 追求预览一致，用户明确废弃。
+- **坐标映射（用户决策 2026-08-04 切回翻 X）**：位置/向量 `[-x, z, y]`（X 翻号 + swap，保定向行列式 +1，Blender/Blockbench 预览方向一致）；旋转 Blender 分量 = `(-rad(rx), rad(rz), rad(ry))`，rotation_mode='XZY'；size 不翻号（长度）。见 `coord.py`。⚠️ 2026-08-01 曾改用 mcblend 语义 `[x,z,y]` 不翻号（其 swap 是镜像变换，Blockbench 里模型左右颠倒），2026-08-04 用户实测确认后切回翻 X，偏离 mcblend 导出算法。
 - **pivot 恒为绝对坐标（相对模型根）**——BB/Bedrock 语义（group.origin/cube.origin 直接是绝对值）。Blender 端位置存储也用 mcblend keep-transform：location = 绝对 pivot，parent 时 `matrix_parent_inverse = parent.matrix_world.inverted()` 抵消父变换（子世界 = 绝对 pivot，父旋转变化时子跟随）。见 `importer.py:_parent_bone`。
 - **Blockbench 端格式必须是 Bedrock**（`Format.id === 'bedrock'`）。否则跳过应用。
 - **`requireNativeModule('net')` 仅 desktop 版可用**。加载时检测，web 版提示。
@@ -21,23 +21,27 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **mesh.from_pydata 是追加语义**：重建 cube 网格前必须 `mesh.clear_geometry()`，否则顶点叠加。
 - **BB 端 snapshot id 优先 applier 反查**（Blender 上次推送的 payload id），回退 Group/Cube/Animation 的 uuid——否则经 Blender 推送过的工程拉回再推送会在 BB 端产生重复节点。**applier 应用 payload 时同样有 uuid 回退**（`indexUuidBones/indexUuidCubes` 全树索引，查找顺序「本会话表 → uuid 索引 → 新建」）：BB 原生工程 / 插件重启后推送，按 uuid 复用既有节点，不会复制一份（否则每次同步都重复）。
 - **反向拉取的模型结构**：bb_root 合成根不建对象（Blender 侧顶层 bone/cube 无 parent，直接是场景级对象）；cube 带纹理时重建网格只保留 BB enabled 面，并写 UV 层（角映射查表 `_FACE_UV_CORNERS`，推导自 Blockbench `CubeFace.UVToLocal` 渲染语义，BB v 向下 → Blender v 向上翻转；face.rotation 应用角旋转）+ 材质（名保留，不含位图）。size 有负分量（BB 镜像）时面翻转。见 `importer.py`。
+- **同步发送链路（2026-08 优化）**：同刻至多 1 个发送线程（`_sending` in-flight 去重；`_timer_callback` 在途时保留 `_dirty`，由 `_update_ui` 清标志后补发，不丢变更）。连接经 `SyncClient.shared(port)` 复用 keep-alive（server 端 `Connection: keep-alive` + 30s 空闲超时，stop 时销毁连接；连接失效自动重建重试一次）。几何序列化有指纹缓存（`serializer._geom_cache`，键含稳定 scene_id，覆盖矩阵/dims/name/id/父链/对象集合），动画另有 `_anim_cache`，两者解耦。
+- **scene_id 是稳定 id**（`Scene.blockblend_id`，随 .blend 保存，空时自动生成写回）而非场景名：重命名场景不触发 BB 端 sceneChanged 全清重建。改 scene_id 语义或几何指纹键时两者必须同步。
 
 ## 坐标系（最容易改错的地方）
 
-Blender 右手系 Z-up → Blockbench 右手系 Y-up。映射与 mcblend 同步（swap + 旋转翻 Y）：
+Blender 右手系 Z-up → Blockbench 右手系 Y-up。映射（用户决策 2026-08-04 切回翻 X，预览一致）：
 
 | Blender (x, y, z) | Blockbench |
 |---|---|
-| 位置/方向向量 | `[x, z, y]`（swap，不翻号） |
-| rotation（XYZ 欧拉弧度）| `[deg(bx), -deg(bz), deg(by)]` |
+| 位置/方向向量 | `[-x, z, y]`（X 翻号 + swap） |
+| rotation（XYZ 欧拉弧度）| `[-deg(bx), deg(bz), deg(by)]` |
 | size（dimensions）| `[dx, dz, dy]` 不翻号 |
 
-映射与 mcblend 完全同步（含其引擎镜像语义）：mcblend 写文件给引擎解析（引擎自带补偿），我们导入/同步也照 mcblend，用户明确要求。详见 spec §5。
+翻 X 是保定向变换（行列式 +1）：Blender 右/前/上 → BB 右/前/上，预览不镜像。
+2026-08-01 曾用 mcblend 语义 `[x,z,y]` 不翻号（swap 行列式 −1，BB 预览左右颠倒），
+2026-08-04 用户实测后切回。mcimport/coord 均已同步，round-trip 恒等保持。
 
 ## 常用命令
 
 ```bash
-# Python 测试（128 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
+# Python 测试（132 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
 .venv/bin/python -m pytest tests/
 
 # TS 测试（34 个，无需 Blockbench）

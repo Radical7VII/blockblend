@@ -71,18 +71,22 @@
 
 ## 5. 坐标与变换规则（反向）
 
+> **2026-08-04 坐标语义更正（用户决策切回翻 X）**：本文档 2026-08-01 定稿时采用
+> mcblend 语义（`[x,z,y]` 不翻号 + 旋转翻 Y），实测在 Blockbench 里模型左右颠倒。
+> 2026-08-04 用户要求切回一期（07-30 spec §5）的翻 X 语义：位置 `[-x,z,y]`、
+> 旋转 `(-rad(rx), rad(rz), rad(ry))`（rotation_mode='XZY'）、尺寸不翻号。
+> 下表已按新语义更新；实现见 `coord.py`/`mcimport.py`（两者已同步）。
+
 ### 5.1 几何
 
 scale S = Blender 偏好 `blockblend_scale`（默认 16，1m=16px）。BB (x,y,z) 右手系 Y-up → Blender Z-up：
 
 | 量 | 转换 |
 |---|---|
-| 位置/向量 | `[x, z, y] / S`（纯 swap 不翻号，mcblend `np.array(v)[[0,2,1]]` 同款；forward 的对合） |
-| 旋转（度→弧度） | `(rad(rx), rad(rz), -rad(ry))`，对象 `rotation_mode='XZY'`（mcblend `_mc_rotate` 同款：swap + 翻 Y） |
+| 位置/向量 | `[-x, z, y] / S`（X 翻号 + swap，保定向；forward 的对合） |
+| 旋转（度→弧度） | `(-rad(rx), rad(rz), rad(ry))`，对象 `rotation_mode='XZY'`（X 分量翻号） |
 | 尺寸 | `(x, z, y) / S`，不翻号 |
-| cube 网格顶点 | 本地坐标（相对对象原点=枢轴）= `[dx, dz, dy]/S`，`d = 角点(origin..origin+size) − pivot`（与 mcblend `±size/2 + (origin−pivot+size/2)` 数学等价）；对象 location = 枢轴映射，父 = bone Empty（bb_root → 无父） |
-
-**⚠️ 引擎镜像语义（mcblend 同款）**：swap 不翻号 + 旋转翻 Y 在 Blender 预览中是镜像的（右手性破坏），mcblend 写文件给引擎解析（引擎补偿）。旧版 blockblend 用 `[-x,z,y]` 翻 X 追求预览一致，用户 2026-08-01 明确废弃，要求导入算法与 mcblend 同步。
+| cube 网格顶点 | 本地坐标（相对对象原点=枢轴）= `[-dx, dz, dy]/S`，`d = 角点(origin..origin+size) − pivot`；对象 location = 枢轴映射，父 = bone Empty（bb_root → 无父） |
 
 **pivot 绝对 + keep-transform（mcblend 构建方式）**：BB 的 `group.origin`/`cube.origin` 是绝对坐标（bedrock.js `parseBone` 直接赋值、addTo 不换算）。Blender 端位置存储 = mcblend 技术：**location 存绝对 pivot**，parent 时 `matrix_parent_inverse = parent.matrix_world.inverted()` 抵消父变换——子世界位置恒 = 绝对 pivot（父初始变换被抵消），父之后旋转变化时子跟随（MC 渲染语义：子 pivot 绝对、随父旋转）。
 
@@ -186,7 +190,10 @@ scale S = Blender 偏好 `blockblend_scale`（默认 16，1m=16px）。BB (x,y,z
 9. **enabled=false 面跳过 / 负尺寸面翻转**：与 BB 预览一致（BB 渲染不显示禁用面；负 size 是镜像，面法线反向，UV 角同步反序）。无纹理 cube 不建 UV 层（用户自行 unwrap）。
 10. **per-face 纹理差异暂不支持**（已知限制）：材质/纹理尺寸按 cube 主纹理（`cube.texture`）统一；BB 高级用法（每面不同材质）的 UV 归一化会基于主纹理尺寸，贴图对位可能有偏差。
 11. **pivot 绝对、位置在两端各转一次**：BB 的 group.origin/cube.origin 是绝对坐标（bedrock.js `parseBone` 证实）。Blender 端序列化发世界位置、拉取时经父世界旋转逆（`R=Euler('XZY')=Ry@Rz@Rx`，headless 实测）转成局部 location——两端对称，round-trip 闭合。旧实现把绝对当局部 → 嵌套逐层累加偏移（用户实测 kipfel 模型深层偏移大）。
-12. **导入/同步算法与 mcblend 完全同步（用户 2026-08-01 决策）**：坐标映射改为 mcblend 的 `[x,z,y]` swap + 旋转翻 Y（废弃旧 `[-x,z,y]` 翻 X 预览一致方案，接受引擎镜像语义）；位置存储改用 mcblend keep-transform（location = 绝对 pivot + `matrix_parent_inverse` 抵消父变换，替代局部坐标 + 父旋转逆映射——两者视觉等价，mcblend 方案与用户观察/导出链路一致）；不用 armature 根（用户否决），bone 组用 Empty 层级 + SPHERE 显示。
+12. **导入/同步算法与 mcblend 完全同步（用户 2026-08-01 决策，2026-08-04 部分回退）**：
+    - 2026-08-01：坐标映射改为 mcblend 的 `[x,z,y]` swap + 旋转翻 Y（废弃旧 `[-x,z,y]` 翻 X 预览一致方案，接受引擎镜像语义）；位置存储改用 mcblend keep-transform（location = 绝对 pivot + `matrix_parent_inverse` 抵消父变换——两者视觉等价）。
+    - 2026-08-04：**用户实测 Blockbench 里模型左右颠倒后，坐标映射切回翻 X**（位置 `[-x,z,y]`、旋转 `(-rad(rx),rad(rz),rad(ry))`、尺寸不翻号），keep-transform 位置存储保留（与坐标无关）。`coord.py`/`mcimport.py` 已同步，round-trip 恒等保持。
+    - 不用 armature 根（用户否决），bone 组用 Empty 层级 + SPHERE 显示（一直未变）。
 
 ## 11. 文件变更
 

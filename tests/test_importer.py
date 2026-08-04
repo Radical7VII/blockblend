@@ -4,7 +4,17 @@
 通过 apply_snapshot(scene, payload, scale, data=fake_data) 注入。
 """
 import math
+import pytest
 from blender_addon.importer import apply_snapshot, _topo_order
+
+try:
+    import bpy  # noqa: F401  （UV 用例走 mcblend 原版 CubePolygons.build，需真实 bpy）
+    _HAS_BPY = True
+except ImportError:
+    _HAS_BPY = False
+
+_REQUIRES_BPY = pytest.mark.skipif(
+    not _HAS_BPY, reason="需要真实 Blender (bpy)，离线跳过")
 
 
 class FakeFCurves:
@@ -363,15 +373,15 @@ def test_cube_creates_mesh_with_mapped_vertices():
     obj = by_id["c1"]
     assert obj.type == 'MESH'
     assert obj.blockblend_id == "c1"
-    # pivot [8,8,8] → 对象原点 [0.5, 0.5, 0.5]（mcblend swap [x,z,y]/16）
+    # pivot [8,8,8] → 对象原点 [-0.5, 0.5, 0.5]（[-x,z,y]/16，X 翻号）
     assert [abs(obj.location[i] - e) < 1e-9
-            for i, e in enumerate((0.5, 0.5, 0.5))] == [True] * 3
+            for i, e in enumerate((-0.5, 0.5, 0.5))] == [True] * 3
     mesh = obj.data
     assert len(mesh.vertices) == 8
     assert len(mesh.faces) == 6
-    # 角点 (0,0,0) 的顶点 = (-8,-8,-8) 映射 = [-0.5, -0.5, -0.5]（swap）
+    # 角点 (0,0,0) 的顶点 = pivot 偏移 (-8,-8,-8) 映射 = [0.5, -0.5, -0.5]（[-x,z,y]/16）
     assert [abs(mesh.vertices[0][i] - e) < 1e-9
-            for i, e in enumerate((-0.5, -0.5, -0.5))] == [True] * 3
+            for i, e in enumerate((0.5, -0.5, -0.5))] == [True] * 3
 
 
 def test_cube_world_corners_match_bb_corners():
@@ -384,7 +394,8 @@ def test_cube_world_corners_match_bb_corners():
     origin, size, pivot = (0.0, 0.0, 0.0), (8.0, 16.0, 32.0), (8.0, 8.0, 8.0)
     for i in range(8):
         corner = [origin[j] + (size[j] if i & (1 << j) else 0.0) for j in range(3)]
-        expected = [corner[0] / 16.0, corner[2] / 16.0, corner[1] / 16.0]
+        # BB 角点 c → Blender 世界 = to_bl_vec(c,16) = [-x,z,y]/16（X 翻号）
+        expected = [-corner[0] / 16.0, corner[2] / 16.0, corner[1] / 16.0]
         world = [obj.location[k] + obj.data.vertices[i][k] for k in range(3)]
         assert all(abs(world[k] - expected[k]) < 1e-9 for k in range(3)), i
 
@@ -423,9 +434,9 @@ def test_cube_update_rebuilds_mesh():
     assert next(o for o in scene.objects if o.blockblend_id == "c1") is obj
     assert obj.data is mesh  # 复用同一 mesh，原地重建
     assert len(mesh.vertices) == 8
-    # 角点 (32,0,0)：d=(24,-8,-8) → swap → [1.5, -0.5, -0.5]
+    # 角点 (32,0,0)：d=(24,-8,-8) → [-x,z,y]/16 → [-1.5, -0.5, -0.5]
     assert [abs(mesh.vertices[1][i] - e) < 1e-9
-            for i, e in enumerate((1.5, -0.5, -0.5))] == [True] * 3
+            for i, e in enumerate((-1.5, -0.5, -0.5))] == [True] * 3
 
 
 def _uv_cube(cid, **kw):
@@ -451,6 +462,7 @@ def _uvs(mesh):
     return [c.uv for c in mesh.uv_layers.active.data]
 
 
+@_REQUIRES_BPY
 def test_cube_with_texture_writes_uv_layer_and_material():
     scene = FakeScene()
     data = FakeData()
@@ -470,6 +482,7 @@ def test_cube_with_texture_writes_uv_layer_and_material():
     assert data.materials.get('skin') is mesh.materials[0]
 
 
+@_REQUIRES_BPY
 def test_uv_skips_disabled_faces():
     scene = FakeScene()
     data = FakeData()
@@ -519,7 +532,7 @@ def test_nested_bones_absolute_pivot_and_keep_transform():
                     origin=(0.0, 48.0, 0.0))])
     apply_snapshot(scene, payload, 16.0, data=data)
     by_id = {o.blockblend_id: o for o in scene.objects}
-    # location 存绝对 pivot（swap [x,z,y]/16）
+    # location 存绝对 pivot（[-x,z,y]/16，X 翻号）
     assert abs(by_id["b1"].location[2] - 1.0) < 1e-9
     assert abs(by_id["b2"].location[2] - 2.0) < 1e-9
     assert abs(by_id["b3"].location[2] - 3.0) < 1e-9
@@ -544,14 +557,14 @@ def test_nested_bone_under_rotated_parent_keep_transform():
     apply_snapshot(scene, payload, 16.0, data=data)
     by_id = {o.blockblend_id: o for o in scene.objects}
     b1, b2 = by_id["b1"], by_id["b2"]
-    # BB rz=90 → Blender Y = +90°（mcblend 映射：rad(rx), rad(rz), -rad(ry)）
+    # BB rz=90 → Blender Y = +90°（映射：(-rad(rx), rad(rz), rad(ry))）
     assert abs(b1.rotation_euler[1] - math.pi / 2) < 1e-9
-    # location = 绝对 pivot（不随父旋转逆映射）
+    # location = 绝对 pivot（[-x,z,y]/16，不随父旋转逆映射）
     assert [abs(b2.location[i] - e) < 1e-9
-            for i, e in enumerate((1.0, 0.0, 1.0))] == [True] * 3, str(b2.location)
+            for i, e in enumerate((-1.0, 0.0, 1.0))] == [True] * 3, str(b2.location)
     # 世界位置 = 绝对 pivot（parent_inverse 抵消父初始变换）
     t = b2.matrix_world.to_translation()
-    assert [abs(t[i] - e) < 1e-9 for i, e in enumerate((1.0, 0.0, 1.0))] == [True] * 3, str(t)
+    assert [abs(t[i] - e) < 1e-9 for i, e in enumerate((-1.0, 0.0, 1.0))] == [True] * 3, str(t)
 
 
 def test_negative_size_flips_faces():
@@ -565,6 +578,7 @@ def test_negative_size_flips_faces():
     assert mesh.faces[0] == (0, 2, 3, 1)
 
 
+@_REQUIRES_BPY
 def test_uv_idempotent_replay_single_layer():
     scene = FakeScene()
     data = FakeData()
@@ -669,13 +683,13 @@ def test_animation_creates_action_with_mapped_keyframes():
     assert action.use_cyclic is False
     empty = next(o for o in scene.objects if o.blockblend_id == "b1")
     assert empty.animation_data.action is action
-    # rotation: frame 1+0*24=1，值 = rest(0) + (rad(90), 0, 0)（mcblend 映射）
+    # rotation: frame 1+0*24=1，值 = rest(0) + (-rad(90), 0, 0)（映射 (-rad(rx), rad(rz), rad(ry))）
     rot = _fcurve(action, "rotation_euler", 0)
-    assert rot.keyframe_points[0].co == (1.0, math.pi / 2)
+    assert rot.keyframe_points[0].co == (1.0, -math.pi / 2)
     assert rot.keyframe_points[0].interpolation == "LINEAR"
-    # position: frame 1+24=25，值 = rest(0) + to_bl_vec([16,0,0],16) = (1,0,0)
+    # position: frame 1+24=25，值 = rest(0) + to_bl_vec([16,0,0],16) = (-1,0,0)
     loc = _fcurve(action, "location", 0)
-    assert loc.keyframe_points[0].co == (25.0, 1.0)
+    assert loc.keyframe_points[0].co == (25.0, -1.0)
     assert loc.keyframe_points[0].interpolation == "CONSTANT"
     # scale: frame 1+12=13，值 = rest(1,1,1)×(2,1,1)
     scl = _fcurve(action, "scale", 0)
@@ -695,8 +709,8 @@ def test_animation_position_offsets_from_bone_rest():
     apply_snapshot(scene, payload, 16.0, data=data)
     empty = next(o for o in scene.objects if o.blockblend_id == "b1")
     action = empty.animation_data.action
-    # rest loc = [0,0,1]；delta = [1,0,0]（swap 不翻号）→ 值 (1, 0, 1)，按轴分 fcurve
-    for idx, expected in enumerate((1.0, 0.0, 1.0)):
+    # rest loc = [0,0,1]；delta = [-1,0,0]（[-x,z,y]/16）→ 值 (-1, 0, 1)，按轴分 fcurve
+    for idx, expected in enumerate((-1.0, 0.0, 1.0)):
         loc = _fcurve(action, "location", idx)
         assert loc.keyframe_points[0].co == (1.0, expected)
 

@@ -350,8 +350,8 @@ def test_child_cube_rotation_is_local_not_world():
     bones = {b["id"]: b for b in payload["bones"]}
     cube_payload = payload["cubes"][0]
 
-    # 父 bone 携带 -45°（绕 BB Y；mcblend 映射：Blender Z → BB ry = -deg(Z)）
-    assert abs(bones["uE"]["rotation"][1] - (-45.0)) < 1e-6
+    # 父 bone 携带 +45°（绕 BB Y；翻 X 映射：Blender Z → BB ry = +deg(Z)）
+    assert abs(bones["uE"]["rotation"][1] - 45.0) < 1e-6
     # 子 cube 旋转必须为 0（局部），而非 45°（世界）—— 这是回归保护
     for i in range(3):
         assert abs(cube_payload["rotation"][i]) < 1e-6, \
@@ -405,8 +405,8 @@ def test_child_pivot_follows_parent_rotation():
     payload = serialize_scene({"objects": [parent, cube], "name": "x"}, scale=1.0)
 
     cp = payload["cubes"][0]
-    assert abs(cp["pivot"][0] - math.cos(pa)) < 1e-6, \
-        f"pivot[0] 应 {math.cos(pa)}，实际 {cp['pivot'][0]}"
+    assert abs(cp["pivot"][0] - (-math.cos(pa))) < 1e-6, \
+        f"pivot[0] 应 {-math.cos(pa)}，实际 {cp['pivot'][0]}"
     assert abs(cp["pivot"][1]) < 1e-6
     assert abs(cp["pivot"][2] - math.sin(pa)) < 1e-6
 
@@ -468,8 +468,8 @@ def test_position_animation_delta_and_axis_mapping():
     assert len(ch) == 2
     # time 相对播放范围起点(默认 frame_start=1):帧 10 → (10−1)/24
     assert abs(ch[1]["time"] - 9.0 / 24.0) < 1e-3
-    # 帧 10 位置 (2,0,0) → [x, z, y] → [2, 0, 0];rest 为 0（mcblend swap 不翻号）
-    assert abs(ch[1]["value"][0] - 2.0) < 1e-6
+    # 帧 10 位置 (2,0,0) → 轴映射 [-x,z,y] → [-2, 0, 0];rest 为 0（翻 X 语义）
+    assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
     assert abs(ch[1]["value"][1]) < 1e-6
     assert abs(ch[1]["value"][2]) < 1e-6
     # 帧 1(keyframe 帧)也输出,值为 rest delta = 0
@@ -477,7 +477,7 @@ def test_position_animation_delta_and_axis_mapping():
 
 
 def test_rotation_animation_bezier_maps_to_catmullrom():
-    """BEZIER 插值 → catmullrom;旋转经 [-x,z,y] 映射与 rest delta。"""
+    """BEZIER 插值 → catmullrom;旋转经 [-deg(X),deg(Z),deg(Y)] 映射与 rest delta。"""
     import math
     e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
     e.animation_data = FakeAnimationData(FakeAction(
@@ -494,8 +494,8 @@ def test_rotation_animation_bezier_maps_to_catmullrom():
     assert len(ch) == 2
     assert ch[0]["interpolation"] == "catmullrom"
     assert ch[1]["interpolation"] == "catmullrom"
-    # 帧 20 旋转 90°(绕 Blender Z)→ BB [0, -90, 0](Z→Y 映射取负)
-    assert abs(ch[1]["value"][1] - (-90.0)) < 1e-6
+    # 帧 20 旋转 90°(绕 Blender Z)→ BB [0, 90, 0](Z→Y 映射,翻 X 语义)
+    assert abs(ch[1]["value"][1] - 90.0) < 1e-6
 
 
 def test_constant_interpolation_maps_to_step():
@@ -605,9 +605,9 @@ def test_nonzero_rest_position_delta():
     scene = FakeScene([e])
     payload = serialize_scene(scene, scale=1.0)
     ch = payload["animations"][0]["bones"]["uE"]["position"]
-    # 采样帧 = {1, 10};rest=帧 0(值为 3);帧 10 的 delta = 5−3 = 2 → 轴映射 [2, 0, 0]
+    # 采样帧 = {1, 10};rest=帧 0(值为 3);帧 10 的 delta = 5−3 = 2 → 轴映射 [-2, 0, 0]
     assert len(ch) == 2
-    assert abs(ch[1]["value"][0] - 2.0) < 1e-6
+    assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
     assert abs(ch[1]["value"][1]) < 1e-6
     assert abs(ch[1]["value"][2]) < 1e-6
 
@@ -627,8 +627,8 @@ def test_nonzero_rest_rotation_delta():
     payload = serialize_scene(scene, scale=1.0)
     ch = payload["animations"][0]["bones"]["uE"]["rotation"]
     assert len(ch) == 2
-    # 帧 20:100°−30°=70°,绕 Blender Z → BB Y 轴 +70°
-    assert abs(ch[1]["value"][1] - (-70.0)) < 1e-6
+    # 帧 20:100°−30°=70°,绕 Blender Z → BB Y 轴 +70°（翻 X 语义）
+    assert abs(ch[1]["value"][1] - 70.0) < 1e-6
 
 
 def test_scale_animation_delta():
@@ -724,10 +724,10 @@ def test_rest_frame_before_first_keyframe():
     payload = serialize_scene(scene, scale=1.0)
     ch = payload["animations"][0]["bones"]["uE"]["position"]
     # keyframe 5 和 30 都保留(不再按 scene.frame range 裁剪);
-    # rest=帧 4(值 5)→ 帧 5 delta 0,帧 30 delta = 7−5 = 2 → [-2,0,0]
+    # rest=帧 4(值 5)→ 帧 5 delta 0,帧 30 delta = 7−5 = 2 → 轴映射 [-2,0,0]（翻 X 语义）
     assert len(ch) == 2
     assert abs(ch[0]["value"][0]) < 1e-9
-    assert abs(ch[1]["value"][0] - 2.0) < 1e-6
+    assert abs(ch[1]["value"][0] - (-2.0)) < 1e-6
 
 
 def test_animation_cache_hit_avoids_resampling():
@@ -776,7 +776,7 @@ def test_animation_cache_invalidated_on_keyframe_change():
     p2 = serialize_scene(scene, scale=1.0)
     anim2 = p2["animations"][0]["bones"]["uE"]["position"]
     assert anim2 != anim1, "keyframe 变更应重新采样"
-    assert abs(anim2[1]["value"][0] - 3.0) < 1e-6, "新采样值应为 3（mcblend swap 不翻号）"
+    assert abs(anim2[1]["value"][0] - (-3.0)) < 1e-6, "新采样值应为 -3（翻 X 语义）"
 
 
 def test_animation_cache_invalidated_on_frame_range_change():
@@ -859,3 +859,57 @@ def test_time_mode_change_invalidates_cache():
     assert abs(t1 - 9.0 / 24.0) < 1e-3  # frame 模式:(10−1)/24
     assert abs(t2) < 1e-6
     assert len(_anim_cache) == 2, "两种模式各占一个缓存条目"
+
+
+def test_geom_cache_reuses_when_unchanged():
+    """相同输入两次序列化 → 几何输出一致（命中缓存）。"""
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((1.0, 2.0, 3.0)))
+    c = FakeObj("C", "uC", 'MESH', FakeMatrix((5.0, 0.0, 0.0)), dims=(2.0, 2.0, 2.0))
+    scene = FakeScene([e, c], name='s1')
+    p1 = serialize_scene(scene, scale=1.0)
+    p2 = serialize_scene(scene, scale=1.0)
+    assert p1["bones"] == p2["bones"]
+    assert p1["cubes"] == p2["cubes"]
+
+
+def test_geom_cache_invalidates_on_transform_change():
+    """变换变化 → 缓存失效，pivot 更新。"""
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((1.0, 2.0, 3.0)))
+    scene = FakeScene([e], name='s1')
+    p1 = serialize_scene(scene, scale=1.0)
+    e.matrix_world = FakeMatrix((9.0, 2.0, 3.0))
+    p2 = serialize_scene(scene, scale=1.0)
+    assert p1["bones"][1]["pivot"] != p2["bones"][1]["pivot"], \
+        "变换变化应失效几何缓存"
+
+
+def test_geom_cache_invalidates_on_rename():
+    """对象重命名 → 缓存失效，name 更新。"""
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((1.0, 2.0, 3.0)))
+    scene = FakeScene([e], name='s1')
+    p1 = serialize_scene(scene, scale=1.0)
+    e.name = "E2"
+    p2 = serialize_scene(scene, scale=1.0)
+    assert p1["bones"][1]["name"] != p2["bones"][1]["name"], \
+        "重命名应失效几何缓存"
+
+
+def test_scene_rename_keeps_stable_scene_id():
+    """场景重命名 → scene_id 不变（稳定 id），几何缓存命中不触发全清。"""
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((1.0, 2.0, 3.0)))
+    scene = FakeScene([e], name='s1')
+    p1 = serialize_scene(scene, scale=1.0)
+    assert p1["scene_id"] == scene.blockblend_id, "首次序列化应自动生成稳定 id"
+    scene.name = 's2'
+    p2 = serialize_scene(scene, scale=1.0)
+    assert p1["scene_id"] == p2["scene_id"], "重命名不改变 scene_id"
+    assert p1["bones"] == p2["bones"], "重命名不应失效几何缓存"
+
+
+def test_dict_scene_without_id_falls_back_to_name():
+    """dict 形式场景（无 blockblend_id）→ scene_id 回退场景名。"""
+    scene = {"objects": [], "name": "mymodel"}
+    p1 = serialize_scene(scene, scale=1.0)
+    assert p1["scene_id"] == "mymodel"
+    p2 = serialize_scene(scene, scale=1.0)
+    assert p2["scene_id"] == "mymodel", "dict 形式无写回，保持稳定"

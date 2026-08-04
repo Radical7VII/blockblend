@@ -14,6 +14,9 @@ _timer = None
 _dirty = False
 _retry_attempt = 0
 _retry_timer = None
+# 是否有发送线程在途（主线程读写；子线程不碰）。全量快照幂等，
+# 在途时跳过新发送不会丢数据：期间变更置 _dirty 后由 depsgraph 重新注册 timer 补发
+_sending = False
 # 上次同步时的播放范围;变化时强制触发(改 frame_start/end 的 depsgraph 事件
 # 里 id 是 scene 本身,不是 MESH/EMPTY,会被 _has_relevant_change 过滤)
 _last_frame_range: tuple = None
@@ -120,31 +123,63 @@ def _timer_callback():
     if not _dirty:
         _timer = None
         return None
+    if _sending:
+        # 上一次发送仍在途：保留 _dirty、停掉本 timer；
+        # _update_ui 清 _sending 后检测到 _dirty 会补发，不会丢
+        _timer = None
+        return None
     _dirty = False
     payload = _serialize(scene)
     if payload is None:
         _timer = None
         return None
     port = _port()
-    threading.Thread(target=_send, args=(payload, port), daemon=True).start()
+    _start_send(payload, port)
     # 短周期再跑一次，把期间产生的新变更吃掉
     return max(0.001, _debounce_ms() / 1000.0)
 
 
+def _start_send(payload, port) -> bool:
+    """起一个发送线程；已有在途发送时返回 False。
+
+    全量快照幂等，跳过不会丢数据：被跳过的变更已在 _dirty 里，
+    depsgraph 事件会重新注册 timer 补发。避免快速编辑时多个全量
+    快照并发 POST（独立连接不保序，旧快照后到会在 BB 端闪回）。
+    """
+    global _sending
+    if _sending:
+        return False
+    _sending = True
+    threading.Thread(target=_send, args=(payload, port), daemon=True).start()
+    return True
+
+
 def _send(payload, port):
-    client = SyncClient(port=port)
-    ok, error = client.post_sync(payload)
+    # shared 实例：跨发送复用 keep-alive 连接（实例内锁串行化）
+    client = SyncClient.shared(port)
+    ok, error, warnings = client.post_sync(payload)
 
     def _update_ui():
-        global _retry_attempt, _retry_timer
+        global _retry_attempt, _retry_timer, _sending, _timer
         s = bpy.context.scene
-        # 已停止：丢弃飞行中线程的结果，不覆盖「已停止」状态
+        # 已停止：丢弃飞行中线程的结果，不覆盖「已停止」状态；
+        # 仍清 in-flight 标志，避免停止后同步被永久跳过
         if s is None or not s.blockblend_enabled:
+            _sending = False
             return None
+        _sending = False
+        # 在途期间产生了新变更（_dirty 被 _timer_callback 保留）：补发一次
+        if _dirty and _timer is None:
+            _timer = bpy.app.timers.register(_timer_callback, first_interval=0)
         if ok:
             s.blockblend_status = "已连接"
             s.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
             s.blockblend_last_error = ""
+            # BB 端应用时的非致命警告（动画引用不存在的 bone 等）追加到提示框
+            if warnings:
+                base = s.blockblend_anim_warning
+                extra = "；".join(str(w) for w in warnings)[:200]
+                s.blockblend_anim_warning = f"{base}；{extra}" if base else extra
             _retry_attempt = 0
             _retry_timer = None
         else:
@@ -181,7 +216,10 @@ def _retry_callback():
     if payload is None:
         return None
     port = _port()
-    threading.Thread(target=_send, args=(payload, port), daemon=True).start()
+    if not _start_send(payload, port):
+        # 有在途发送：放弃本次重试。在途发送失败时 _update_ui 会重新
+        # 排重试，成功则无需重试
+        return None
     return None
 
 
@@ -191,7 +229,7 @@ def stop():
     由「停止」按钮调用。飞行中的发送线程不会回写状态（_update_ui 有
     enabled 守卫）；depsgraph 监听保持挂载，但 enabled=False 时直接短路。
     """
-    global _timer, _dirty, _retry_timer, _retry_attempt
+    global _timer, _dirty, _retry_timer, _retry_attempt, _sending
     for t in (_timer, _retry_timer):
         if t is not None:
             try:
@@ -201,6 +239,7 @@ def stop():
     _timer = None
     _retry_timer = None
     _dirty = False
+    _sending = False
     _retry_attempt = 0
     scene = bpy.context.scene
     if scene is not None:
@@ -216,7 +255,8 @@ def sync_now():
     if payload is None:
         return
     port = _port()
-    threading.Thread(target=_send, args=(payload, port), daemon=True).start()
+    # 手动对齐：在途时静默跳过（在途快照即对齐快照，幂等）
+    _start_send(payload, port)
 
 
 _HANDLER_ATTR = "_blockblend_depsgraph_handler"
@@ -242,7 +282,7 @@ def unregister():
             bpy.app.handlers.depsgraph_update_post.remove(h)
         except ValueError:
             pass
-    global _timer, _retry_timer
+    global _timer, _retry_timer, _sending
     for t in (_timer, _retry_timer):
         if t is not None:
             try:
@@ -251,3 +291,4 @@ def unregister():
                 pass
     _timer = None
     _retry_timer = None
+    _sending = False

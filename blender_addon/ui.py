@@ -111,7 +111,7 @@ class BlockBlendPullOperator(bpy.types.Operator):
         port = prefs.blockblend_port if prefs is not None else 32456
         scale = prefs.blockblend_scale if prefs is not None else 16.0
 
-        client = SyncClient(port=port)
+        client = SyncClient.shared(port)
         payload, error = client.get_snapshot()
         if payload is None:
             scene.blockblend_status = "未连接"

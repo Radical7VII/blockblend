@@ -1,18 +1,17 @@
 """坐标转换纯函数：Blender 坐标 ↔ Blockbench/Bedrock 坐标。
 
-坐标映射与 mcblend 完全同步（用户决策 2026-08-01：json 导入算法跟 mcblend
-同步，但不用 armature 根、bone 组用 Empty 表示）：
-- 位置/向量：`[x, z, y]` 纯 swap，**不翻号**（mcblend `np.array(v)[[0, 2, 1]]`）
-- 旋转：Blender 分量 = `(rad(rx), rad(rz), -rad(ry))`，rotation_mode='XZY'
-  （mcblend `_mc_rotate`：swap + 翻 Y）
-- 尺寸：`[x, z, y]` swap 不翻号
+坐标映射（用户决策 2026-08-04：切回翻 X，追求 Blender/Blockbench 预览一致）：
+- 位置/向量：`[-x, z, y]`（X 翻号 + swap），保定向（行列式 +1）
+- 旋转：Blender 分量 = `(-rad(rx), rad(rz), rad(ry))`，rotation_mode='XZY'
+  （即正向 `[-deg(bx), deg(bz), deg(by)]`）
+- 尺寸：`[x, z, y]` swap 不翻号（长度无方向）
+
+2026-08-01 曾改为 mcblend 语义（`[x,z,y]` 不翻号 + 旋转翻 Y）以与 mcblend
+导出算法同步，但其 swap 是镜像变换（行列式 −1），在 Blockbench 里模型
+左右颠倒（绕垂直轴旋转方向相反）。2026-08-04 用户实测确认后切回翻 X。
 
 Blender 单位换算：BB 像素 → Blender 米 = 除 scale（Blender 偏好换算系数，
 默认 16，1m = 16px）。正向（Blender → BB）为反向的精确对合，round-trip 恒等。
-
-注：swap 无翻号 + 旋转翻 Y 的组合在 Blender 预览中是引擎镜像（mcblend 同款）；
-mcblend 写文件给引擎解析（引擎补偿）。旧版 blockblend 曾用 [-x,z,y] 翻 X
-追求预览一致，用户明确要求改为 mcblend 算法后废弃。
 """
 import math
 from typing import Sequence, List
@@ -24,17 +23,18 @@ Vec3 = Sequence[float]
 
 
 def to_bb_vec(v: Vec3) -> List[float]:
-    """方向/位置向量 Blender → Blockbench：[x, z, y] 纯 swap（不含单位换算）。
+    """方向/位置向量 Blender → Blockbench：[-x, z, y]（X 翻号 + swap）。
 
-    mcblend 语义：`np.array(v)[[0, 2, 1]]`，不翻号。
+    X 翻号补偿 swap 的旋向反转（行列式 +1，保定向），Blender 与
+    Blockbench 预览方向一致（用户决策 2026-08-04）。
     """
-    return [float(v[0]), float(v[2]), float(v[1])]
+    return [-float(v[0]), float(v[2]), float(v[1])]
 
 
 def pivot_from_translation(t: Vec3, scale: float = 1.0) -> List[float]:
     """对象世界位置 → Blockbench pivot。
 
-    先做轴映射 [x, z, y]，再乘 scale（Blender 米 → BB 像素，1m=16px）。
+    先做轴映射 [-x, z, y]，再乘 scale（Blender 米 → BB 像素，1m=16px）。
     scale=1.0 时等价于纯 to_bb_vec。
     """
     s = float(scale)
@@ -45,14 +45,13 @@ def pivot_from_translation(t: Vec3, scale: float = 1.0) -> List[float]:
 def rotation_from_blender_euler(euler_xyz: Vec3) -> List[float]:
     """Blender 世界旋转（XYZ 轴欧拉弧度）→ Blockbench 旋转角度 [rx, ry, rz]。
 
-    mcblend 语义（_mc_rotate 的逆）：Blender 分量 [X, Y, Z]（rotation_mode
-    'XZY'）→ BB = [deg(X), -deg(Z), deg(Y)]。mathutils Euler 对象索引固定为
-    [X轴, Y轴, Z轴]，与旋转 mode 无关。
+    用户决策 2026-08-04（切回翻 X）：BB = [-deg(X), deg(Z), deg(Y)]。
+    与位置映射 [-x,z,y] 同为保定向（行列式 +1），预览方向一致。
     """
     bx, by, bz = float(euler_xyz[0]), float(euler_xyz[1]), float(euler_xyz[2])
     deg = math.degrees
     # + 0.0 规整 -0.0 → 0.0
-    return [deg(bx) + 0.0, -deg(bz) + 0.0, deg(by) + 0.0]
+    return [-deg(bx) + 0.0, deg(bz) + 0.0, deg(by) + 0.0]
 
 
 def cube_size_from_dims(dims: Vec3, scale: float) -> List[float]:
@@ -90,32 +89,31 @@ def rotation_delta_near(pose_deg: Vec3, rest_deg: Vec3) -> List[float]:
 # 以下函数与上方 forward 互为对合（单位换算除外）：同轴映射 + 乘/除 scale，
 # round-trip 恒等。反向坐标契约（BB 像素 → Blender 米，scale = Blender 偏好
 # 换算系数，默认 16）：
-#   位置/向量: bl = [x, z, y] / scale          （to_bb_vec 的对合 + 除 scale）
-#   旋转: bl = (rad(rx), rad(rz), -rad(ry))，对象 rotation_mode 设 'XZY'
+#   位置/向量: bl = [-x, z, y] / scale      （to_bb_vec 的对合 + 除 scale）
+#   旋转: bl = (-rad(rx), rad(rz), rad(ry))，对象 rotation_mode 设 'XZY'
 #   尺寸: bl = (x, z, y) / scale（不翻号）
 
 
 def to_bl_vec(v: Vec3, scale: float = 1.0) -> List[float]:
-    """Blockbench 位置/向量 → Blender：[x, z, y] 纯 swap，各分量再除 scale。
+    """Blockbench 位置/向量 → Blender：[-x, z, y]（X 翻号 + swap），各分量再除 scale。
 
-    mcblend 语义（_mc_pivot/_mc_translate）：`np.array(v)[[0, 2, 1]] / S`，
-    不翻号。与 forward 互为对合。
+    与 forward（to_bb_vec）互为对合，round-trip 恒等。
     """
     s = float(scale)
-    return [float(v[0]) / s, float(v[2]) / s, float(v[1]) / s]
+    return [-float(v[0]) / s, float(v[2]) / s, float(v[1]) / s]
 
 
 def rotation_to_blender_euler(deg_xyz: Vec3) -> List[float]:
     """Blockbench 旋转（度）→ Blender 欧拉（弧度，rotation_mode='XZY'）。
 
-    mcblend 语义（_mc_rotate）：Blender 分量 [X, Y, Z] = (rad(rx), rad(rz),
-    -rad(ry))。与 forward 互为对合。
+    用户决策 2026-08-04（切回翻 X）：Blender 分量 [X, Y, Z] = (-rad(rx),
+    rad(rz), rad(ry))。与 forward 互为对合。
     """
     rad = math.radians
     return [
-        rad(float(deg_xyz[0])) + 0.0,
+        -rad(float(deg_xyz[0])) + 0.0,
         rad(float(deg_xyz[2])) + 0.0,
-        -rad(float(deg_xyz[1])) + 0.0,
+        rad(float(deg_xyz[1])) + 0.0,
     ]
 
 
