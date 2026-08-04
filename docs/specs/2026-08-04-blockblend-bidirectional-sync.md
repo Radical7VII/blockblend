@@ -40,8 +40,8 @@ BL (add-on)                        BB (plugin)
 ```
 
 - BL 侧新增 `receiver.py`：threading `http.server` 监听 `:32457`，`POST /sync-reverse` 收全量快照入缓冲；主线程 timer 消费 → `apply_snapshot`（增量对账，不动用户自建无 id 对象）。
-- BB 侧新增变化检测：1s 轻量工程指纹（节点 key 值 hash，不做完整序列化）→ 变化后静默 500ms → `serializeProject()` 全量 POST 到 BL。**收到 BL 推送 apply 成功后重置指纹基线**（不推自己 apply 的结果，防回环）。
-- 回环终止：两端都靠「值相同 → diff 空 → 不动作」幂等终止；BB 端额外靠基线重置。
+- BB 侧变化检测：**事件驱动**（`finished_edit`——`Undo.finishEdit()` 派发，一次拖动/编辑 = 一次事件；`load_project`/`new_project` 覆盖打开/新建工程；源码 `js/undo.js` + 类型 `custom/misc.d.ts` 双验证）→ `markDirty` 重置 500ms 静默窗口 → `serializeIncremental()` 只带变化对象 POST 到 BL（首推/手动 = 全量）。**收到 BL 推送 apply 成功后重置指纹基线**（不推自己 apply 的结果，防回环）。
+- 回环终止（方向感知，2026-08-05 定稿）：两端各自只在自己侧真实编辑时推。BB 端靠 apply 后基线重置；BL 端靠 **ack 基线**（`watcher._last_acked_fp` = 最后确认的序列化指纹，`coord.payload_fingerprint`；`_timer_callback` 序列化后对比，相同 = 内容与 BB 推来一致 → 不推，不同 = BL 编辑 → 推；推送成功才前移基线）。无定时抑制窗口。
 
 ## 3. 触发粒度（静默窗口）
 
@@ -72,7 +72,7 @@ BL (add-on)                        BB (plugin)
 | 文件 | 改动 |
 |---|---|
 | `snapshot.ts` | 新增轻量 `projectFingerprint()`（节点 key 值 hash，不含动画 keyframe 细节） |
-| `index.ts` | `finished_edit` 事件驱动（无轮询）+ 500ms 静默窗口 + `serializeProject()` POST 到 BL :32457；`onSync` apply 成功后重置指纹基线 |
+| `index.ts` | `finished_edit`/`load_project`/`new_project` 事件驱动（无轮询）+ 500ms 静默窗口 + `serializeIncremental()`（sentFps 增量，首推全量）POST 到 BL :32457；`onSync` apply 成功后重置指纹基线 |
 | `server.ts` | `protectModelDomain` 保留（旧 BL 客户端兼容，新客户端不裁剪不触发） |
 
 ### 协议
@@ -94,7 +94,7 @@ BL (add-on)                        BB (plugin)
 - **per-object 指纹**（`objectFingerprints()`）：bone/cube 的 name/变换/尺寸/inflate/**parent id**（层级变化触发）+ 动画 name/length/loop/keyframe 细节；id 用 applier 持久 id（payload 同源）。bb_root 是合成根，不进指纹表、不参与增量。整体 `projectFingerprint()` = 所有 per-object 指纹拼接 hash（两者一致）。
 - **index.ts `sentFps`**：上次成功推送的对象指纹表。`serializeIncremental(prevFps)`：空表 → 全量（首推/插件重载）；否则只带指纹变化对象 + deleted（上次有、当前无的 id）。推送成功才更新 sentFps（失败重试会重发变化对象）；BB apply BL 推送成功后 sentFps 重置为当前（防把 BL 应用内容当变化重发）。
 - **BL 端**：`apply_snapshot` 增量模式删 `_delete_named_objects`（deleted id，子先于父）与 `_delete_named_actions`（deleted 里的动画 id → 删对应 action，只碰有 blockblend_id 的）。
-- 验证：TS 58 / Python 154 全过；真实 Blender 5.1 冒烟（v2 拒绝、增量删 b1 留 b2、空列表不碰）；事件链路模拟 6 场景（编辑一个 cube → 增量只含它；删除 → deleted 列表）。
+- 验证：TS 58 / Python 155 全过；真实 Blender 5.1 冒烟（v2 拒绝、增量删 b1 留 b2、空列表不碰）；事件链路模拟 6 场景（编辑一个 cube → 增量只含它；删除 → deleted 列表）。方向感知 ack 基线真实 Blender 冒烟（回声不推、BL 编辑推）。
 
 ## 8. 已知限制
 
