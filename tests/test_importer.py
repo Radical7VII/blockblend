@@ -882,27 +882,6 @@ def test_animation_extends_frame_end_not_shrinks():
 # ── 分域权威（spec 2026-08-04）：domains 裁剪 / 增量对账 / rest 重映射 ──
 
 
-def test_apply_snapshot_model_domain_skips_animations():
-    """模型跟随传 domains=('model',)：只应用几何，不创建/删除 action，播放范围不动。"""
-    scene = FakeScene(fps=24, frame_start=1)
-    data = FakeData()
-    payload = _payload(
-        bones=[_bone("bb_root"), _bone("b1", pivot=(0.0, 16.0, 0.0))],
-        cubes=[_cube("c1")],
-        animations=[_animation("A1", bones={
-            "b1": {"rotation": [{"time": 0.0, "value": [90.0, 0.0, 0.0],
-                                   "interpolation": "linear"}],
-                   "position": [], "scale": []}})],
-    )
-    stats, warnings = apply_snapshot(scene, payload, 16.0, data=data,
-                                     domains=("model",))
-    assert stats == {"bones": 1, "cubes": 1, "animations": 0, "deleted": 0}
-    assert warnings == []
-    assert len(data.actions) == 0, "模型域不应用动画 → 不创建 action"
-    empties = [o for o in scene.objects if o.blockblend_id == "b1"]
-    assert len(empties) == 1 and empties[0].animation_data is None
-    assert scene.frame_end == 250, "播放范围调整属动画域，模型域不动"
-
 
 def test_rest_remap_preserves_animation_delta():
     """BB 改 bone pivot 且 bone 有动画：rest 更新时 fcurve 平移，动画 delta 保持。
@@ -933,8 +912,7 @@ def test_rest_remap_preserves_animation_delta():
     # BB 改 pivot → 模型域跟随（不应用动画域）：rest (0,0,2)，fcurve 平移 (0,0,+1)
     payload2 = _payload(
         bones=[_bone("bb_root"), _bone("b1", pivot=(0.0, 32.0, 0.0))])
-    stats, warnings = apply_snapshot(scene, payload2, 16.0, data=data,
-                                     domains=("model",))
+    stats, warnings = apply_snapshot(scene, payload2, 16.0, data=data)
     assert stats["animations"] == 0
     assert tuple(empty.location) == (0.0, 0.0, 2.0)
     assert loc_z.keyframe_points[0].co == (1.0, 2.0), "fcurve 随 rest 平移，delta 保持"

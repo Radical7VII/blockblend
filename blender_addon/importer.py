@@ -276,6 +276,13 @@ def _upsert_bone(scene: Any, data: Any, bone: Dict[str, Any], scale: float) -> A
         empty.empty_display_size = 0.2
     except Exception:
         pass
+    # 强制 scale=1：BB bone 无 scale 字段（payload 仅 pivot/rotation）。
+    # 非 1 scale 会污染子 cube 的世界 dimensions（序列化 size 与 apply 比较都偏），
+    # 与 _upsert_cube 的 scale 重置配套，消除 BL 里 S 缩放 bone 的脏状态。
+    try:
+        empty.scale = (1.0, 1.0, 1.0)
+    except Exception:
+        pass
     empty.rotation_mode = 'XZY'
     return empty
 
@@ -613,10 +620,27 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
     else:
         obj = existing
         mesh = obj.data
+        # 强制 scale=1：BB cube 无 scale 概念，尺寸全由 mesh 顶点表达。
+        # 用户在 BL 用 S 缩放留下非 1 scale → obj.dimensions（世界，含 scale）
+        # 与 payload size 不自洽，每次 apply 触发重建并在非 1 scale 上叠加 →
+        # 移动后视觉「又缩放一次」（2026-08-05）。
+        try:
+            obj.scale = (1.0, 1.0, 1.0)
+        except Exception:
+            pass
         new_rot = coord.rotation_to_blender_euler(cube["rotation"])
         new_dims = coord.dims_from_bb_size(cube["size"], scale)
-        dims = getattr(obj, "dimensions", None)
-        dims_same = dims is not None and _dims_close(tuple(dims), new_dims)
+        # mesh 本地尺寸比较：obj.dimensions 受 obj.scale 与 depsgraph 刷新
+        # 双重污染；优先 mesh.dimensions（本地，不受 scale 影响），fake mesh
+        # 无此属性时回退 obj.dimensions，并保留 None 守卫（空元组的 _dims_close
+        # 恒真，会误判「未变」跳过重建）
+        mesh_dims = getattr(mesh, "dimensions", None)
+        cur_dims = tuple(mesh_dims) if mesh_dims is not None else None
+        if cur_dims is None:
+            obj_dims = getattr(obj, "dimensions", None)
+            cur_dims = tuple(obj_dims) if obj_dims is not None else None
+        dims_same = (cur_dims is not None
+                     and _dims_close(cur_dims, new_dims))
         geom_same = (obj.name == cube["name"]
                      and tuple(obj.rotation_euler) == tuple(new_rot)
                      and dims_same)
@@ -836,17 +860,11 @@ def _apply_animations(scene: Any, data: Any, animations: List[Dict[str, Any]],
 
 
 def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
-                   data: Any = None,
-                   domains: Tuple[str, ...] = ('model', 'animation')) -> Tuple[Dict[str, int], List[str]]:
+                   data: Any = None) -> Tuple[Dict[str, int], List[str]]:
     """把 Blockbench 全量快照合并进 Blender 场景（Blockbench 为权威源）。
 
     scale 为 Blender 偏好换算系数（BB 像素 → Blender 米 = 除 scale）。
     data 默认懒加载 bpy.data；测试注入 fake data。
-
-    domains 裁剪（spec 2026-08-04 分域权威）：模型跟随传 ('model',) —— 只
-    应用几何域（bones/cubes/层级/删除），**不应用动画域**（动画域归 Blender，
-    BB 快照里的动画是 Blender 推过去的旧数据，应用会覆盖正在编辑的动画）。
-    全量（缺省）保持现状。
 
     返回 (stats, warnings)：
     - stats: {"bones": 处理的 bone 数, "cubes": 处理的 cube 数,
@@ -857,17 +875,14 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
         import bpy
         data = bpy.data
 
-    want_model = 'model' in domains
-    want_anim = 'animation' in domains
-
     # 增量模式（v3）：payload.deleted 存在（含空数组）= 增量快照，只 upsert
     # payload 内的对象 + 显式删除 deleted；缺失 = 全量快照（keep_ids 差集删除）。
     deleted = payload.get("deleted")
     is_incremental = deleted is not None
 
-    bones = list(payload.get("bones") or []) if want_model else []
-    cubes = list(payload.get("cubes") or []) if want_model else []
-    animations = list(payload.get("animations") or []) if want_anim else []
+    bones = list(payload.get("bones") or [])
+    cubes = list(payload.get("cubes") or [])
+    animations = list(payload.get("animations") or [])
 
     keep_ids = set()
     for b in bones:
@@ -880,83 +895,76 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
     warnings: List[str] = []
     bone_objs: Dict[str, Any] = {}
 
-    if want_model:
-        # 1. bones → Empty（父先于子拓扑序；bb_root 不建对象；位置 = 绝对 pivot）
-        for b in _topo_order(bones):
-            empty = _upsert_bone(scene, data, b, scale)
-            bone_objs[b["id"]] = empty
-            stats["bones"] += 1
+    # 1. bones → Empty（父先于子拓扑序；bb_root 不建对象；位置 = 绝对 pivot）
+    for b in _topo_order(bones):
+        empty = _upsert_bone(scene, data, b, scale)
+        bone_objs[b["id"]] = empty
+        stats["bones"] += 1
 
-        # 2. cubes → Mesh
-        cube_objs: Dict[str, Any] = {}
-        for c in cubes:
-            cube_objs[c["id"]] = _upsert_cube(scene, data, c, scale)
-            stats["cubes"] += 1
+    # 2. cubes → Mesh
+    cube_objs: Dict[str, Any] = {}
+    for c in cubes:
+        cube_objs[c["id"]] = _upsert_cube(scene, data, c, scale)
+        stats["cubes"] += 1
 
-        # 3. 刷新矩阵（真实 bpy 需要 depsgraph 更新后 matrix_world 才反映新位置）
-        _refresh_matrices()
+    # 3. 刷新矩阵（真实 bpy 需要 depsgraph 更新后 matrix_world 才反映新位置）
+    _refresh_matrices()
 
-        # 4. parenting（标准 Blender parent：子跟随父移动/旋转，与 BB 一致；
-        #    location = 模型坐标差（payload pivot 直算，不依赖当前世界矩阵）；
-        #    matrix_parent_inverse 重置 identity 清 keep-transform 残留。
-        #    location rest 变化时平移 fcurve 保持动画 delta）
-        pivots = {BB_ROOT: (0.0, 0.0, 0.0)}
-        for b in bones:
-            pivots[b["id"]] = coord.to_bl_vec(b["pivot"], scale)
-        for c in cubes:
-            pivots[c["id"]] = coord.to_bl_vec(c["pivot"], scale)
-        for b in bones:
-            if b.get("id") == BB_ROOT:
-                continue
-            empty = bone_objs.get(b["id"])
-            parent_id = b.get("parent")
-            parent = (bone_objs.get(parent_id)
-                      if parent_id and parent_id != BB_ROOT else None)
-            if empty is not None:
-                _parent_bone(empty, parent, pivots[b["id"]],
-                             pivots.get(parent_id, (0.0, 0.0, 0.0)))
-        for c in cubes:
-            obj = cube_objs.get(c["id"])
-            bone_id = c.get("bone")
-            parent = (bone_objs.get(bone_id)
-                      if bone_id and bone_id != BB_ROOT else None)
-            if obj is not None:
-                _parent_bone(obj, parent, pivots[c["id"]],
-                             pivots.get(bone_id, (0.0, 0.0, 0.0)))
+    # 4. parenting（标准 Blender parent：子跟随父移动/旋转，与 BB 一致；
+    #    location = 模型坐标差（payload pivot 直算，不依赖当前世界矩阵）；
+    #    matrix_parent_inverse 重置 identity 清 keep-transform 残留。
+    #    location rest 变化时平移 fcurve 保持动画 delta）
+    pivots = {BB_ROOT: (0.0, 0.0, 0.0)}
+    for b in bones:
+        pivots[b["id"]] = coord.to_bl_vec(b["pivot"], scale)
+    for c in cubes:
+        pivots[c["id"]] = coord.to_bl_vec(c["pivot"], scale)
+    for b in bones:
+        if b.get("id") == BB_ROOT:
+            continue
+        empty = bone_objs.get(b["id"])
+        parent_id = b.get("parent")
+        parent = (bone_objs.get(parent_id)
+                  if parent_id and parent_id != BB_ROOT else None)
+        if empty is not None:
+            _parent_bone(empty, parent, pivots[b["id"]],
+                         pivots.get(parent_id, (0.0, 0.0, 0.0)))
+    for c in cubes:
+        obj = cube_objs.get(c["id"])
+        bone_id = c.get("bone")
+        parent = (bone_objs.get(bone_id)
+                  if bone_id and bone_id != BB_ROOT else None)
+        if obj is not None:
+            _parent_bone(obj, parent, pivots[c["id"]],
+                         pivots.get(bone_id, (0.0, 0.0, 0.0)))
 
-        # 5. 删除：全量 = blockblend_id 非空且不在新 payload 的对象（子先于父）；
-        #    增量 = 只删 deleted 显式列出的 id（不碰 payload 外的对象）
-        if is_incremental:
-            stats["deleted"] = _delete_named_objects(scene, data, set(deleted or []))
-        else:
-            stats["deleted"] = _delete_stale_objects(scene, data, keep_ids)
+    # 5. 删除：全量 = blockblend_id 非空且不在新 payload 的对象（子先于父）；
+    #    增量 = 只删 deleted 显式列出的 id（不碰 payload 外的对象）
+    if is_incremental:
+        stats["deleted"] = _delete_named_objects(scene, data, set(deleted or []))
+    else:
+        stats["deleted"] = _delete_stale_objects(scene, data, keep_ids)
 
-        # 增量：动画删除（全量对账时由 BB 端不再发送 + BL 端 prune 兜底，此处不处理）
-        if is_incremental:
-            stats["deleted"] += _delete_named_actions(data, set(deleted or []))
+    # 增量：动画删除（全量对账时由 BB 端不再发送 + BL 端 prune 兜底，此处不处理）
+    if is_incremental:
+        stats["deleted"] += _delete_named_actions(data, set(deleted or []))
 
-    if want_anim:
-        # 6. animations → actions（需要 bone 映射；仅动画域时从场景现查）
-        if not want_model:
-            for obj in getattr(scene, "objects", []):
-                bid = getattr(obj, "blockblend_id", "")
-                if bid:
-                    bone_objs[bid] = obj
-        applied, warns = _apply_animations(scene, data, animations, bone_objs,
-                                           scale, is_incremental)
-        stats["animations"] = applied
-        warnings.extend(warns)
+    # 6. animations → actions
+    applied, warns = _apply_animations(scene, data, animations, bone_objs,
+                                       scale, is_incremental)
+    stats["animations"] = applied
+    warnings.extend(warns)
 
-        # 7. 播放范围只扩不缩：保证拉取的动画可完整播放（frame 模式首帧=frame_start）
-        if animations:
-            import math
-            fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
-            max_len = max((float(a.get("length") or 0.0) for a in animations), default=0.0)
-            if max_len > 0:
-                lo = float(getattr(scene, "frame_start", 1) or 1)
-                need = lo + max_len * fps
-                cur = float(getattr(scene, "frame_end", 250) or 250)
-                if need > cur:
-                    scene.frame_end = math.ceil(need)
+    # 7. 播放范围只扩不缩：保证拉取的动画可完整播放（frame 模式首帧=frame_start）
+    if animations:
+        import math
+        fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
+        max_len = max((float(a.get("length") or 0.0) for a in animations), default=0.0)
+        if max_len > 0:
+            lo = float(getattr(scene, "frame_start", 1) or 1)
+            need = lo + max_len * fps
+            cur = float(getattr(scene, "frame_end", 250) or 250)
+            if need > cur:
+                scene.frame_end = math.ceil(need)
 
     return stats, warnings
