@@ -243,6 +243,9 @@ def _upsert_bone(scene: Any, data: Any, bone: Dict[str, Any], scale: float) -> A
     if existing is not None and existing.type != 'EMPTY':
         _remove_object(scene, data, existing)
         existing = None
+    # rotation_mode 必须 XZY（在 rotation_euler 赋值/比较之前设）：rotation_euler
+    # 分量是 XZY 语义（映射 (-rad(rx), rad(rz), rad(ry))）。用户自建 Empty 默认
+    # 'XYZ'，赋值后切 mode 虽碰巧生效但脆弱，统一先设 mode（2026-08-06）。
     if existing is None:
         empty = data.objects.new(bone["name"], None)  # None 数据 → EMPTY
         empty.blockblend_id = bid
@@ -257,6 +260,7 @@ def _upsert_bone(scene: Any, data: Any, bone: Dict[str, Any], scale: float) -> A
         empty["blockblend_rest_rot"] = tuple(empty.rotation_euler)
     else:
         empty = existing
+        empty.rotation_mode = 'XZY'
         new_rot = coord.rotation_to_blender_euler(bone["rotation"])
         old_rot = empty.get("blockblend_rest_rot")
         old_rot = tuple(old_rot) if old_rot is not None else tuple(empty.rotation_euler)
@@ -283,7 +287,6 @@ def _upsert_bone(scene: Any, data: Any, bone: Dict[str, Any], scale: float) -> A
         empty.scale = (1.0, 1.0, 1.0)
     except Exception:
         pass
-    empty.rotation_mode = 'XZY'
     return empty
 
 
@@ -628,6 +631,11 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
             obj.scale = (1.0, 1.0, 1.0)
         except Exception:
             pass
+        # rotation_mode 必须 XZY：rotation_euler 分量是 XZY 语义（映射
+        # (-rad(rx), rad(rz), rad(ry))）。用户自建对象默认 'XYZ'，直接赋值
+        # 会被 Blender 按 XYZ 合成 → 角度错乱（2026-08-06 实测：分量对、
+        # mode 错）。先设 mode 再赋值/比较，与 _upsert_bone 一致。
+        obj.rotation_mode = 'XZY'
         new_rot = coord.rotation_to_blender_euler(cube["rotation"])
         new_dims = coord.dims_from_bb_size(cube["size"], scale)
         # mesh 本地尺寸比较：obj.dimensions 受 obj.scale 与 depsgraph 刷新
