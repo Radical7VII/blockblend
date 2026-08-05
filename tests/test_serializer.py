@@ -140,30 +140,32 @@ class FakeMatrix:
         sz = math.sqrt(m[0][2] ** 2 + m[1][2] ** 2 + m[2][2] ** 2)
         return (sx, sy, sz)
     def to_euler(self, order):
-        # 仅支持无歧义场景：取旋转部分，反解各轴角度。
-        # 绕单轴或零旋转时，XZY 与 XYZ 分量一致。
+        """mathutils 兼容 XZY 分解（实测校准 2026-08-05）。
+
+        Blender 'XZY' 矩阵 = RY·RZ·RX，反解（mat3_normalized_to_eul2）：
+          M10 = sz。|M10| < 1 时两个候选：
+            eul1 = (atan2(-M12, M11), atan2(-M20, M00), asin(M10))
+            eul2 = (atan2( M12,-M11), atan2( M20,-M00), π-asin(M10))
+          选重建误差小者（绕 Z 100° 时 eul2 胜出 → rz=100° 而非 80°）；
+        万向锁（|M10| == 1）：rz = ±90°、rx = 0、ry = atan2(-M20, M00)。
+        测试场景避开有歧义的中间态；与真实 Blender 输出逐例核对过。
+        """
         assert order == 'XZY'
         m = self._m
-        # 用 ZYX 反解（等价于先提取 Z）。对单轴旋转足够。
-        # 这里用通用：ry = -asin(m[0][2]) 等，但为稳健只取单轴分量。
-        # 简化：检测哪个轴在转。
         r00, r01, r02 = m[0][0], m[0][1], m[0][2]
         r10, r11, r12 = m[1][0], m[1][1], m[1][2]
         r20, r21, r22 = m[2][0], m[2][1], m[2][2]
-        # Z 轴旋转：r00=r11=cos, r01=-sin, r10=sin
-        if abs(r02) < 1e-9 and abs(r20) < 1e-9 and abs(r12) < 1e-9 and abs(r21) < 1e-9:
-            rz = math.atan2(r10, r00)
-            return (0.0, 0.0, rz)
-        # X 轴旋转：r11=r22=cos, r12=-sin, r21=sin
-        if abs(r00) < 1e-9 and abs(r20) < 1e-9 and abs(r01) < 1e-9 and abs(r02) < 1e-9:
-            rx = math.atan2(r21, r11)
-            return (rx, 0.0, 0.0)
-        # Y 轴旋转：r00=r22=cos, r02=sin, r20=-sin
-        if abs(r01) < 1e-9 and abs(r10) < 1e-9 and abs(r12) < 1e-9 and abs(r21) < 1e-9:
-            ry = math.atan2(-r20, r00)
-            return (0.0, ry, 0.0)
-        # 兜底：返回近似（多轴旋转测试不使用）
-        return (math.atan2(-r12, r22), math.asin(max(-1.0, min(1.0, r02))), math.atan2(-r10, r00))
+        s = r10
+        if -1.0 < s < 1.0:
+            def _recon_err(e):
+                rx, ry, rz = e
+                m2 = _matmul(_rot_z(rz), _matmul(_rot_y(ry), _rot_x(rx)))
+                return sum((m2[i][j] - m[i][j]) ** 2 for i in range(3) for j in range(3))
+            eul1 = (math.atan2(-r12, r11), math.atan2(-r20, r00), math.asin(max(-1.0, min(1.0, s))))
+            eul2 = (math.atan2(r12, -r11), math.atan2(r20, -r00), math.pi - math.asin(max(-1.0, min(1.0, s))))
+            return eul1 if _recon_err(eul1) <= _recon_err(eul2) else eul2
+        rz = math.pi / 2.0 * (1.0 if s >= 1.0 else -1.0)
+        return (0.0, math.atan2(-r20, r00), rz)
 
 
 class FakeObj:
@@ -356,6 +358,32 @@ def test_child_cube_rotation_is_local_not_world():
     for i in range(3):
         assert abs(cube_payload["rotation"][i]) < 1e-6, \
             f"子 cube rotation[{i}] 应为局部 0°，实际 {cube_payload['rotation'][i]}"
+
+
+def test_child_rotation_world_axis_under_rotated_parent():
+    """父绕 Z 45° + 子世界旋转 = 绕世界 X 90°（非对易轴，回归 2026-08-05）。
+
+    局部旋转必须**左乘**（R_parent⁻¹·R_child）：rel = Rz(-45°)·Rx(90°)，
+    Blender 'XZY' 分解 → euler (90°, 0°, -45°)。旧实现右乘（R_child·R_parent⁻¹，
+    世界旋转差）在非对易轴下给出共轭旋转，BB 端显示 = 父 × 共轭 = 沿父局部轴转
+    （用户实测「旋转不按世界」）。BB 端 Three 'ZYX' 合成 + 轴映射 [-bx,bz,by]
+    验证过显示 = 绕 BB X -90°（= BL 世界 Rx+90° 映射）。
+    """
+    angle = math.radians(45.0)
+    parent_rot = FakeMatrix((0.0, 0.0, 0.0), eul_xyz=(0.0, 0.0, angle))
+    empty = FakeObj("Body", "uE", 'EMPTY', parent_rot)
+    # 子世界旋转 = 绕 X 90°（BL 轴），相对父的局部 = Rz(-45°)·Rx(90°)
+    cube = FakeObj("Head", "uC", 'MESH', FakeMatrix((0.0, 0.0, 0.0), eul_xyz=(math.radians(90), 0.0, 0.0)), parent=empty)
+    scene = {"objects": [empty, cube], "name": "x"}
+    payload = serialize_scene(scene, scale=1.0)
+
+    bones = {b["id"]: b for b in payload["bones"]}
+    cube_payload = payload["cubes"][0]
+    assert abs(bones["uE"]["rotation"][1] - 45.0) < 1e-6  # 父绕 BB Y 45°
+    # 子：rx=-90°（绕 BB X -90 = BL 世界 X +90 映射）、ry=-45°（BL 绕 Z -45 → BB Y）
+    assert abs(cube_payload["rotation"][0] - (-90.0)) < 1e-6
+    assert abs(cube_payload["rotation"][1] - (-45.0)) < 1e-6
+    assert abs(cube_payload["rotation"][2]) < 1e-6
 
 
 def test_child_cube_pivot_is_world_absolute():

@@ -214,8 +214,13 @@ def _local_matrix_parts(obj: Any, ancestor: Any):
         return _matrix_parts(obj)
     obj_mw = obj.matrix_world
     anc_mw = ancestor.matrix_world
-    # 局部旋转
-    rel = obj_mw @ anc_mw.inverted()
+    # 局部旋转 = 父旋转逆·子旋转（**左乘**）。
+    # rel = obj_mw @ anc_mw.inverted()（右乘）得到的是「世界旋转差」R_c·R_a⁻¹，
+    # 只有绕同轴时才等于局部旋转——父旋转时 BB 端显示 = R_a·(R_c·R_a⁻¹) = 共轭，
+    # 绕父局部轴转（用户实测「旋转不按世界，沿局部轴」）。
+    # 正确：rel = anc⁻¹ @ obj = R_a⁻¹·R_c（父旋转后应用子自身旋转）→
+    # BB 显示 = R_a·(R_a⁻¹·R_c) = R_c（世界旋转）✓
+    rel = anc_mw.inverted() @ obj_mw
     e = rel.to_euler('XZY')
     try:
         e_tuple = (e[0], e[1], e[2])
