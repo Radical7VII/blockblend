@@ -1,7 +1,7 @@
 /// <reference types="blockbench-types" />
 import { BlockBlendServer } from './server.ts';
 import { applier } from './applier.ts';
-import { parseDomains, serializeProject, objectFingerprints, serializeIncremental, projectFingerprint, decidePush } from './snapshot.ts';
+import { serializeProject, objectFingerprints, serializeIncremental, projectFingerprint, decidePush } from './snapshot.ts';
 import type { SyncPayload } from './types.ts';
 
 let server: BlockBlendServer | null = null;
@@ -130,7 +130,7 @@ BBPlugin.register('blockblend', {
         return r;
       },
       onHealth: () => true,
-      onSnapshot: (domains?: string) => serializeProject(parseDomains(domains)),
+      onSnapshot: () => serializeProject(),
     });
     server.start(port).then(() => {
       Blockbench.showQuickMessage(`BlockBlend 监听 :${port}`, 2000);

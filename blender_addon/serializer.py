@@ -667,18 +667,13 @@ def serialize_animations(scene: Any, scale: float = 16.0,
 
 
 def serialize_scene(scene: Any, scale: float = 16.0,
-                    time_mode: str = 'frame',
-                    domains: Sequence[str] = ('model', 'animation')) -> Dict[str, Any]:
-    """序列化一个 Blender 场景为 BlockBlend payload。
+                    time_mode: str = 'frame') -> Dict[str, Any]:
+    """序列化一个 Blender 场景为 BlockBlend payload（全量：几何 + 动画）。
 
     scale 为 Blender 米 → Blockbench 像素的换算系数，默认 16（1m=16px=1 格）。
     所有坐标（pivot、size、origin）在序列化时统一乘入 scale，接收端无需再乘。
 
     time_mode 见 serialize_animations：'frame'(帧号直映,默认) / 'normalized'(归一化)。
-
-    domains 裁剪（分域权威，spec 2026-08-04）：模型权威模式下 Blender 只推
-    动画域，传 ('animation',) —— bones/cubes 发空（BB 端 server 会用 BB 自身
-    工程快照填充几何，保证几何 diff 恒空、模型不被覆盖）。缺省全量。
 
     scene 预期有 .objects（可迭代）与 .name；兼容 dict 形式 {"objects":[...], "name":...}。
     """
@@ -691,28 +686,19 @@ def serialize_scene(scene: Any, scale: float = 16.0,
         scene_name = getattr(scene, "name", "untitled")
         scene_id = _scene_id(scene, scene_name)
 
-    want_model = 'model' in domains
-    want_anim = 'animation' in domains
-
-    if want_model:
-        # 几何指纹缓存:未变化时复用上次 bones/cubes,跳过矩阵/逆矩阵重算。
-        # 键含稳定 scene_id 而非场景名:重命名不失效缓存、不触发 BB 全清重建
-        fp = _geom_fingerprint(objects, scene_id, scale)
-        cached = _geom_cache.get(fp)
-        if cached is not None:
-            bones, cubes = (list(x) for x in cached)
-        else:
-            bones, cubes = _serialize_bones_cubes(objects, scale)
-            if len(_geom_cache) >= _GEOM_CACHE_LIMIT:
-                _geom_cache.clear()
-            _geom_cache[fp] = (bones, cubes)
+    # 几何指纹缓存：未变化时复用上次 bones/cubes，跳过矩阵/逆矩阵重算。
+    # 键含稳定 scene_id 而非场景名：重命名不失效缓存、不触发 BB 全清重建
+    fp = _geom_fingerprint(objects, scene_id, scale)
+    cached = _geom_cache.get(fp)
+    if cached is not None:
+        bones, cubes = (list(x) for x in cached)
     else:
-        bones, cubes = [], []
+        bones, cubes = _serialize_bones_cubes(objects, scale)
+        if len(_geom_cache) >= _GEOM_CACHE_LIMIT:
+            _geom_cache.clear()
+        _geom_cache[fp] = (bones, cubes)
 
-    if want_anim:
-        animations, _ = serialize_animations(scene, scale, time_mode)
-    else:
-        animations = []
+    animations, _ = serialize_animations(scene, scale, time_mode)
     return {
         "protocol": "blockblend",
         "version": 3,
@@ -722,5 +708,4 @@ def serialize_scene(scene: Any, scale: float = 16.0,
         "bones": bones,
         "cubes": cubes,
         "animations": animations,
-        "domains": list(domains),
     }

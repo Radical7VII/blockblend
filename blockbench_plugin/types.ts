@@ -30,7 +30,6 @@ export interface CubePayload {
   texture_size: [number, number] | null;
 }
 
-export type Domain = 'model' | 'animation';
 
 export interface SyncPayload {
   protocol: 'blockblend';
@@ -46,9 +45,6 @@ export interface SyncPayload {
    *  字段存在（含空数组）= 增量快照（只 upsert payload 内对象 + 删 deleted）；
    *  字段缺失 = 全量快照（接收端按 keep_ids 差集删除，旧行为）。 */
   deleted?: string[];
-  /** 本快照携带的数据域；缺省 = 模型+动画（旧客户端向后兼容）。
-   *  模型权威模式 Blender 只推 ['animation']；接收端据此保护非权威域。 */
-  domains?: Domain[];
 }
 
 export interface BoneDiff {

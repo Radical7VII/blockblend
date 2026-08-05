@@ -1,6 +1,6 @@
 /// <reference types="blockbench-types" />
 import { applier } from './applier.ts';
-import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, BoneChannel, KeyframePayload, Domain } from './types.ts';
+import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, BoneChannel, KeyframePayload } from './types.ts';
 import { fnv1a } from './diff.ts';
 
 // 双向同步 v2 变化检测：静默窗口（编辑停止多久后推送）。与 index.ts 共用。
@@ -99,19 +99,6 @@ function extractChannel(kfs: _Keyframe[]): KeyframePayload[] {
   return out;
 }
 
-/** 解析 GET /snapshot?domains=... 的 query 值：'model'|'animation'|'model,animation'。
- *  空串/非法值 → undefined（全量，向后兼容）。 */
-export function parseDomains(raw: string | undefined | null): Domain[] | undefined {
-  if (!raw) return undefined;
-  const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
-  if (!parts.length) return undefined;
-  const out: Domain[] = [];
-  for (const p of parts) {
-    if (p === 'model' || p === 'animation') out.push(p);
-  }
-  return out.length ? out : undefined;
-}
-
 /** 轻量工程指纹（双向同步 v2 变化检测用）：per-object 指纹拼接 hash。
  *  与 serializeIncremental 的 per-object 指纹同一来源（objectFingerprints），
  *  保证「整体指纹变化 ⇔ 至少一个对象指纹变化」一致。
@@ -178,9 +165,8 @@ export type IncrementalResult =
  *  - 手动按钮（serializeProject）仍走全量，本函数不参与 */
 export function serializeIncremental(
   prevFps: Map<string, string>,
-  domains?: Domain[],
 ): IncrementalResult {
-  const all = serializeAll(domains);
+  const all = serializeAll();
   if ('error' in all) return { ok: false, error: all.error };
   const currFps = objectFingerprints();
 
@@ -221,7 +207,7 @@ export function serializeIncremental(
 }
 
 /** 当前全量序列化（bones/cubes/animations），serializeProject 与 serializeIncremental 共用。 */
-function serializeAll(domains?: Domain[]):
+function serializeAll():
   | { bones: BonePayload[]; cubes: CubePayload[]; animations: AnimationPayload[] }
   | { error: string } {
   if (typeof Format === 'undefined' || Format.id !== 'bedrock') {
@@ -291,39 +277,36 @@ function serializeAll(domains?: Domain[]):
   walk(Outliner.root, ROOT_ID);
 
   const animations: AnimationPayload[] = [];
-  // domains 裁剪：不含 'animation' 时跳过逐 keyframe 序列化（模型跟随场景只关心几何）
-  if (domains === undefined || domains.includes('animation')) {
-    for (const anim of AnimationItem.all) {
-      const bonesByAnim: Record<string, BoneChannel> = {};
-      for (const animatorId of Object.keys(anim.animators)) {
-        const animator = anim.animators[animatorId];
-        // 仅 BoneAnimator(有 getGroup)参与;EffectAnimator/NullObjectAnimator 等跳过
-        if (typeof (animator as Partial<BoneAnimator>).getGroup !== 'function') continue;
-        const group = (animator as BoneAnimator).getGroup();
-        if (!group) continue;
-        const boneId = applier.getBoneId(group) ?? group.uuid;
-        bonesByAnim[boneId] = {
-          rotation: extractChannel(animator.rotations),
-          position: extractChannel(animator.position),
-          scale: extractChannel(animator.scale),
-        };
-      }
-      animations.push({
-        id: applier.getAnimId(anim) ?? anim.uuid,
-        name: anim.name,
-        length: anim.length,
-        loop: anim.loop === 'loop' ? 'loop' : 'once',
-        fps: 24, // 仅供参考,Blender 端以本地 fps 换算帧号
-        bones: bonesByAnim,
-      });
+  for (const anim of AnimationItem.all) {
+    const bonesByAnim: Record<string, BoneChannel> = {};
+    for (const animatorId of Object.keys(anim.animators)) {
+      const animator = anim.animators[animatorId];
+      // 仅 BoneAnimator(有 getGroup)参与;EffectAnimator/NullObjectAnimator 等跳过
+      if (typeof (animator as Partial<BoneAnimator>).getGroup !== 'function') continue;
+      const group = (animator as BoneAnimator).getGroup();
+      if (!group) continue;
+      const boneId = applier.getBoneId(group) ?? group.uuid;
+      bonesByAnim[boneId] = {
+        rotation: extractChannel(animator.rotations),
+        position: extractChannel(animator.position),
+        scale: extractChannel(animator.scale),
+      };
     }
+    animations.push({
+      id: applier.getAnimId(anim) ?? anim.uuid,
+      name: anim.name,
+      length: anim.length,
+      loop: anim.loop === 'loop' ? 'loop' : 'once',
+      fps: 24, // 仅供参考,Blender 端以本地 fps 换算帧号
+      bones: bonesByAnim,
+    });
   }
 
   return { bones, cubes, animations };
 }
 
-export function serializeProject(domains?: Domain[]): SnapshotResult {
-  const all = serializeAll(domains);
+export function serializeProject(): SnapshotResult {
+  const all = serializeAll();
   if ('error' in all) return { ok: false, error: all.error };
   const payload: SyncPayload = {
     protocol: 'blockblend',

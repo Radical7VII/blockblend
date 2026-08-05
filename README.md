@@ -85,8 +85,7 @@ BL (add-on)                        BB (plugin)
 2. 删除 cube——Blockbench 对应 cube 消失
 3. 重命名——cube 名同步
 4. 旋转——方向一致（含 X 翻号补偿）
-*5. 暂停——点「暂停」后操作不影响 Blockbench，点「继续」恢复
-6. 多 cube——不同位置/尺寸都正确
+5. 多 cube——不同位置/尺寸都正确
 
 删除同步（2026-08-04 补验）：删 cube → BB 对应 cube 消失；删 Empty（bone）但其下 cube 保留 → BB Group 消失、cube 重挂 outliner 根不丢失；删 bone + 其下 cube 一起删 → BB 两者都消失。
 
