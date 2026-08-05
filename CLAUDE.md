@@ -11,6 +11,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **AddonPreferences 属性必须类内注解声明**（`port: bpy.props.IntProperty(...)`）。运行时赋值不生效，读回 `_PropertyDeferred`。低频设置（端口/缩放/防抖）在 Preferences > Add-ons 操作，面板只留高频控件。
 - **坐标映射（用户决策 2026-08-04 切回翻 X）**：位置/向量 `[-x, z, y]`（X 翻号 + swap，保定向行列式 +1，Blender/Blockbench 预览方向一致）；旋转 Blender 分量 = `(-rad(rx), rad(rz), rad(ry))`，rotation_mode='XZY'；size 不翻号（长度）。见 `coord.py`。⚠️ 2026-08-01 曾改用 mcblend 语义 `[x,z,y]` 不翻号（其 swap 是镜像变换，Blockbench 里模型左右颠倒），2026-08-04 用户实测确认后切回翻 X，偏离 mcblend 导出算法。
 - **pivot 恒为模型坐标（未旋转绝对，相对模型根）**——BB/Bedrock 语义（group.origin/cube.origin；显示 = 父世界 + R_parent·(oc − oc_parent)）。Blender 端存储 = **标准 parent（2026-08-05 从 mcblend keep-transform 改）**：location = 模型坐标差（oc − oc_parent，顶层 = oc），`matrix_parent_inverse` 显式重置 identity（清 keep-transform 残留），world = 父变换 × 局部。**移动/旋转父时子跟随**——与 BB 一致（keep-transform 下子世界不动，用户实测 BL 移动 bone 后 BB 里 cube 被挪）。**序列化 pivot = 模型坐标**（`serializer._model_position` 递归：oc = R⁻¹·(world − 父世界) + oc_父），**不是世界位置**——发世界位置在父旋转下会让 BB 里对象沿 group 局部轴移动（BL 世界移动 Δ → BB 显示移动 R·Δ，用户实测 2026-08-05）。无旋转父时模型坐标 = 世界。见 `importer.py:_parent_bone` / `serializer.py:_model_position`。
+- **局部旋转必须左乘（`serializer._local_matrix_parts`）**：rel = `ancestor⁻¹ @ obj`（R_parent⁻¹·R_child）。右乘（`obj @ ancestor⁻¹`）得到的是**世界旋转差** R_c·R_a⁻¹，父有旋转时 BB 端显示 = 父 × 共轭（绕父局部轴转）——与移动 bug 同构（用户实测「旋转不按世界」，2026-08-05）；绕同轴时右乘≡左乘，测试须用非对易轴。euler 链路（实证）：Blender `'XZY'` 分解（矩阵 RY·RZ·RX）↔ BB 端 Three `'ZYX'` 合成（`Format.euler_order` 默认 'ZYX'，web bundle 实证；**Blender 与 Three.js 的 euler order 互为倒序**——Blender 'XYZ' ≡ Three 'ZYX'）+ 轴映射 `[-bx,bz,by]`，对任意旋转自洽（数值验证 T⁻¹(display)==R）。Blender euler 分解是**双候选 + 重建误差选择**（mat3_normalized_to_eul2：绕 Z 100° 选 eul2 得 100° 而非 asin 主值 80°；万向锁分支 ry=atan2(-M20,M00)）——离线测试的 FakeMatrix.to_euler 须复现，逐例对照真实 Blender 5.1。
 - **rest 检测必须用记录值，不读 obj.location/rotation_euler**：挂 action 的对象被动画求值驱动（属性 = rest + delta，view_layer.update 后覆盖手动赋值）。importer 在 upsert/parenting 写入 rest 时同时存 `blockblend_rest_loc`/`blockblend_rest_rot` 自定义属性；rest 变化检测与 fcurve remap 的 old 值都用记录（动画 `_write_bone_channels` 的 rest 采样也用记录）。读属性会把动画姿态当 rest → 每次同步都误判 rest 变 → fcurve 每帧平移累积漂移。
 - **增量同步不删动画**：BB 增量 payload 总是带 `animations` 字段（无动画变化时为空数组）——`_apply_animations` 的旧 action 差集删除只在**全量**模式执行（is_incremental），增量删动画走 payload.deleted → `_delete_named_actions`（用 `_get_action_id` item 语法读自定义属性，`getattr` 在 Blender 5.x 读不到）。否则一次几何增量推送就清掉全部动画。
 - **Blockbench 端格式必须是 Bedrock**（`Format.id === 'bedrock'`）。否则跳过应用。**且 Outliner 必须就绪**（`typeof Outliner !== 'undefined' && Array.isArray(Outliner.root)`）：未打开/未新建 Bedrock 工程时 Outliner 未初始化，addTo 会抛 "reading 'add'" 变 HTTP 500——apply 前置检查返回清晰错误（`applier.ensureBedrock`）。
@@ -52,7 +53,7 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。映射（用户决策 202
 ## 常用命令
 
 ```bash
-# Python 测试（155 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
+# Python 测试（156 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
 .venv/bin/python -m pytest tests/
 
 # TS 测试（58 个，无需 Blockbench）
