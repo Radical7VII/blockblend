@@ -677,7 +677,7 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
         obj["blockblend_rest_loc"] = tuple(obj.location)
         _rebuild_mesh(mesh, obj, cube, scale)
         _apply_material(data, mesh, cube)
-        obj["blockblend_geom_sig"] = _cube_geom_sig(cube)
+        obj["blockblend_geom_sig"] = str(_cube_geom_sig(cube))
         mesh.name = cube["name"]
         debuglog.log(f"[BB→BL] 新建 cube {cube['name']}({cid}) "
                      f"origin={debuglog.fmt(cube['origin'])} size={debuglog.fmt(cube['size'])} "
@@ -706,14 +706,14 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
         # 无签名 → 不等 → 重建一次并写入（方向安全）。
         geom_same = (obj.name == cube["name"]
                      and tuple(obj.rotation_euler) == tuple(new_rot)
-                     and obj.get("blockblend_geom_sig") == _cube_geom_sig(cube))
+                     and obj.get("blockblend_geom_sig") == str(_cube_geom_sig(cube)))
         if not geom_same:
             obj.name = cube["name"]
             obj.rotation_euler = new_rot
             mesh.name = cube["name"]
             _rebuild_mesh(mesh, obj, cube, scale)
             _apply_material(data, mesh, cube)
-            obj["blockblend_geom_sig"] = _cube_geom_sig(cube)
+            obj["blockblend_geom_sig"] = str(_cube_geom_sig(cube))
         debuglog.log(f"[BB→BL] 复用 cube {cube['name']}({cid}) "
                      f"origin={debuglog.fmt(cube['origin'])} size={debuglog.fmt(cube['size'])} "
                      f"pivot={debuglog.fmt(cube['pivot'])} rot={debuglog.fmt(cube['rotation'])} → "
