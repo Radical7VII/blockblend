@@ -66,7 +66,7 @@ BL (add-on)                        BB (plugin)
 ### 面板控件
 
 - **开启 / 停止**：双向同步开关。「开启」= 启动同步并立即推送一次全量快照，之后编辑完成后自动双向同步（BL → BB 500ms 静默；BB → BL 由 BB 端检测推送）；已开启时再点「开启」= 手动对齐（重推一次）。「停止」= **双向全停**：取消排队推送与重试、不再响应场景变更、也不再接收 Blockbench 推送；未开启时置灰。
-- **同步到 Blender**：从 Blockbench 手动拉取整个工程合并进当前场景（幂等，双向断连时的对齐兜底）。**与导入 JSON 共用同一套构建算法**（mcblend 同步：pivot 绝对 + keep-transform、SPHERE bone、UV/材质）。
+- **同步到 Blender**：从 Blockbench 手动拉取整个工程合并进当前场景（幂等，双向断连时的对齐兜底）。**与导入 JSON 共用同一套构建算法**（mcblend 同步：pivot 绝对 + 标准 parent（子跟随父，2026-08-05 改）、SPHERE bone、UV/材质）。
 - **时间模式**：动画 keyframe 时间映射——「帧号」= 相对 Blender 播放范围起点偏移（frame_start 映射到 Blockbench 帧 0，默认）；「时间换算」= 动画首帧归一化到 0。
 - **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **对象 ID 自动管理**：无需手动指定。同步时插件为每个对象自动生成稳定 BlockBlend ID（随 .blend 保存，跨会话/重开文件不变），两端按 id 增删改，不会因重开文件产生重复节点。
@@ -76,6 +76,8 @@ BL (add-on)                        BB (plugin)
 - **端口**：HTTP 端口，需与 Blockbench 插件一致，默认 32456。
 - **缩放**：Blender unit → block 比例，默认 16.0（1 Blender unit = 16px = 1 格）。
 - **防抖(ms)**：操作后等待多久再推送，默认 80。
+- **调试日志**：打印两端同步数据（位置/旋转/尺寸/指纹）到控制台，默认开（排查同步错位时对照两端数值；Blockbench 端开关在 File > Preferences > Settings > BlockBlend）。
+- **调试:只同步前N个cube**：限流同步范围用于定位问题（两端设同值；接收端自动跳过全量差集删除，避免误删未同步对象）。
 
 ## 验证状态
 
@@ -85,8 +87,7 @@ BL (add-on)                        BB (plugin)
 2. 删除 cube——Blockbench 对应 cube 消失
 3. 重命名——cube 名同步
 4. 旋转——方向一致（含 X 翻号补偿）
-*5. 暂停——点「暂停」后操作不影响 Blockbench，点「继续」恢复
-6. 多 cube——不同位置/尺寸都正确
+5. 多 cube——不同位置/尺寸都正确
 
 删除同步（2026-08-04 补验）：删 cube → BB 对应 cube 消失；删 Empty（bone）但其下 cube 保留 → BB Group 消失、cube 重挂 outliner 根不丢失；删 bone + 其下 cube 一起删 → BB 两者都消失。
 
@@ -94,7 +95,7 @@ BL (add-on)                        BB (plugin)
 
 反向同步已在真实 Blender 5.1 冒烟验证（2026-08-01）：BB 快照 → Empty（含 XZY 旋转映射）/Mesh（含非居中枢轴）/action（rest + delta 的 fcurve 值、插值、帧号、循环）全部正确；幂等重放不重复建对象、fcurve 不叠加；stale 对象删除、无 id 对象不动。跨语言联调：Python client GET /snapshot 拉到 BB 快照通过。
 
-分域权威/双向同步已在真实 Blender 5.1 冒烟验证（2026-08-04）：M1 增量对账 + rest 重映射；M2 动画 id 稳定 + 孤儿清理；双向 v2 receiver 端到端（POST /sync-reverse → apply → 幂等重放不重复、非法 payload 400、receiver 随 addon 启动 /health 200、BL 全量推送 harness 确认）；增量 v3（协议 version 3 + deleted 字段：编辑一个 cube → 增量只含它，删除 → deleted 列表，真实 Blender 冒烟 + 事件链路模拟 6 场景）。方向感知回环终止（ack 基线替代 2s 抑制，真实 Blender 冒烟：回声不推、BL 编辑推）。自动化测试：Python 155 + TypeScript 58，全部通过（3 个 importer 用例需真实 Blender，离线跳过）。
+分域权威/双向同步已在真实 Blender 5.1 冒烟验证（2026-08-04）：M1 增量对账 + rest 重映射；M2 动画 id 稳定 + 孤儿清理；双向 v2 receiver 端到端（POST /sync-reverse → apply → 幂等重放不重复、非法 payload 400、receiver 随 addon 启动 /health 200、BL 全量推送 harness 确认）；增量 v3（协议 version 3 + deleted 字段：编辑一个 cube → 增量只含它，删除 → deleted 列表，真实 Blender 冒烟 + 事件链路模拟 6 场景）。方向感知回环终止（ack 基线替代 2s 抑制，真实 Blender 冒烟：回声不推、BL 编辑推）。父子/坐标语义（2026-08-05）：标准 parent（移动/旋转父子跟随，与 BB 一致）替代 keep-transform；序列化发**模型坐标**（未旋转绝对，`_model_position` 递归）替代世界位置——旋转父下 BL 世界移动 → BB 显示沿世界方向；局部旋转改**左乘**（R_parent⁻¹·R_child，替代右乘世界旋转差）——旋转父下 BL 世界旋转 → BB 显示沿世界轴（euler 链路 Blender 'XZY' ↔ BB Three 'ZYX' 数值验证自洽）。真实 Blender 冒烟：round-trip 无损（移动/旋转）、Δpivot/Δrotation 映射后 BB 显示 = 世界 Δ、旋转动画 delta（rest 30 → pose 100 → 70）正确。自动化测试：Python 156 + TypeScript 58，全部通过（3 个 importer 用例需真实 Blender，离线跳过）。
 
 ## 已知限制
 

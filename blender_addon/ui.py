@@ -1,7 +1,6 @@
 """N 面板「BlockBlend」。
 
-布局：控制按钮（开启/停止/暂停，同行紧凑）→ 状态框 → 选中对象（仅选中时显示）。
-控件量小，不做折叠。端口/缩放/防抖在偏好设置（Preferences > Add-ons > BlockBlend）。
+布局：控制按钮（开启/停止，同行紧凑）→ 状态框。控件量小，不做折叠。端口/缩放/防抖在偏好设置（Preferences > Add-ons > BlockBlend）。
 """
 import bpy
 
@@ -109,61 +108,6 @@ class BlockBlendPullOperator(bpy.types.Operator):
                    f"动画 {stats['animations']}, 删除 {stats['deleted']}")
         self.report({'INFO'}, summary)
         return {'FINISHED'}
-
-
-class BlockBlendGenIdOperator(bpy.types.Operator):
-    bl_idname = "blockblend.gen_id"
-    bl_label = "生成随机 ID"
-    bl_description = "为所有选中对象生成随机的 BlockBlend ID（跨会话稳定）"
-
-    def execute(self, context):
-        import uuid
-        for obj in context.selected_objects:
-            obj.blockblend_id = uuid.uuid4().hex[:16]
-        return {'FINISHED'}
-
-
-class BlockBlendImportOperator(bpy.types.Operator):
-    bl_idname = "blockblend.import_model"
-    bl_label = "导入模型 JSON"
-    bl_description = "选择 .bbmodel 或 Bedrock geometry json 导入为 BlockBlend 模型（与拉取同语义，BB 权威）"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    filter_glob: bpy.props.StringProperty(
-        default='*.json;*.bbmodel', options={'HIDDEN'})
-    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
-
-    def invoke(self, context, event):
-        context.window_manager.fileselect_add(self)
-        return {'RUNNING_MODAL'}
-
-    def execute(self, context):
-        scene = context.scene
-        from datetime import datetime
-        from .loader import load_geometry_dict
-        from .mcimport import import_model
-
-        geometry, error = load_geometry_dict(self.filepath)
-        if geometry is None:
-            scene.blockblend_last_error = f"导入失败: {error}"
-            self.report({'ERROR'}, f"导入失败: {error}")
-            return {'CANCELLED'}
-
-        try:
-            warnings, stats = import_model(geometry, "", context)
-        except Exception as e:
-            scene.blockblend_last_error = f"导入失败: {e}"
-            self.report({'ERROR'}, f"导入失败: {e}")
-            return {'CANCELLED'}
-        scene.blockblend_status = "已连接"
-        scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
-        scene.blockblend_last_error = "; ".join(warnings) if warnings else ""
-        summary = (f"已导入: bones {stats['bones']}, cubes {stats['cubes']}, "
-                   f"poly_mesh {stats['poly_mesh']}, locators {stats['locators']}, "
-                   f"警告 {len(warnings)}")
-        self.report({'INFO'}, summary)
-        return {'FINISHED'}
-
 
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendPanel)

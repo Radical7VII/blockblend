@@ -140,40 +140,45 @@ class FakeMatrix:
         sz = math.sqrt(m[0][2] ** 2 + m[1][2] ** 2 + m[2][2] ** 2)
         return (sx, sy, sz)
     def to_euler(self, order):
-        # 仅支持无歧义场景：取旋转部分，反解各轴角度。
-        # 绕单轴或零旋转时，XZY 与 XYZ 分量一致。
+        """mathutils 兼容 XZY 分解（实测校准 2026-08-05）。
+
+        Blender 'XZY' 矩阵 = RY·RZ·RX，反解（mat3_normalized_to_eul2）：
+          M10 = sz。|M10| < 1 时两个候选：
+            eul1 = (atan2(-M12, M11), atan2(-M20, M00), asin(M10))
+            eul2 = (atan2( M12,-M11), atan2( M20,-M00), π-asin(M10))
+          选重建误差小者（绕 Z 100° 时 eul2 胜出 → rz=100° 而非 80°）；
+        万向锁（|M10| == 1）：rz = ±90°、rx = 0、ry = atan2(-M20, M00)。
+        测试场景避开有歧义的中间态；与真实 Blender 输出逐例核对过。
+        """
         assert order == 'XZY'
         m = self._m
-        # 用 ZYX 反解（等价于先提取 Z）。对单轴旋转足够。
-        # 这里用通用：ry = -asin(m[0][2]) 等，但为稳健只取单轴分量。
-        # 简化：检测哪个轴在转。
         r00, r01, r02 = m[0][0], m[0][1], m[0][2]
         r10, r11, r12 = m[1][0], m[1][1], m[1][2]
         r20, r21, r22 = m[2][0], m[2][1], m[2][2]
-        # Z 轴旋转：r00=r11=cos, r01=-sin, r10=sin
-        if abs(r02) < 1e-9 and abs(r20) < 1e-9 and abs(r12) < 1e-9 and abs(r21) < 1e-9:
-            rz = math.atan2(r10, r00)
-            return (0.0, 0.0, rz)
-        # X 轴旋转：r11=r22=cos, r12=-sin, r21=sin
-        if abs(r00) < 1e-9 and abs(r20) < 1e-9 and abs(r01) < 1e-9 and abs(r02) < 1e-9:
-            rx = math.atan2(r21, r11)
-            return (rx, 0.0, 0.0)
-        # Y 轴旋转：r00=r22=cos, r02=sin, r20=-sin
-        if abs(r01) < 1e-9 and abs(r10) < 1e-9 and abs(r12) < 1e-9 and abs(r21) < 1e-9:
-            ry = math.atan2(-r20, r00)
-            return (0.0, ry, 0.0)
-        # 兜底：返回近似（多轴旋转测试不使用）
-        return (math.atan2(-r12, r22), math.asin(max(-1.0, min(1.0, r02))), math.atan2(-r10, r00))
+        s = r10
+        if -1.0 < s < 1.0:
+            def _recon_err(e):
+                rx, ry, rz = e
+                m2 = _matmul(_rot_z(rz), _matmul(_rot_y(ry), _rot_x(rx)))
+                return sum((m2[i][j] - m[i][j]) ** 2 for i in range(3) for j in range(3))
+            eul1 = (math.atan2(-r12, r11), math.atan2(-r20, r00), math.asin(max(-1.0, min(1.0, s))))
+            eul2 = (math.atan2(r12, -r11), math.atan2(r20, -r00), math.pi - math.asin(max(-1.0, min(1.0, s))))
+            return eul1 if _recon_err(eul1) <= _recon_err(eul2) else eul2
+        rz = math.pi / 2.0 * (1.0 if s >= 1.0 else -1.0)
+        return (0.0, math.atan2(-r20, r00), rz)
 
 
 class FakeObj:
-    def __init__(self, name, uuid, otype, matrix, dims=(1.0, 1.0, 1.0), parent=None):
+    def __init__(self, name, uuid, otype, matrix, dims=(1.0, 1.0, 1.0), parent=None,
+                 bound_box=None):
         self.name = name
         self.blockblend_id = uuid   # _obj_id 优先读此属性
         self.type = otype
         self.matrix_world = matrix
         self.dimensions = dims
         self.parent = parent
+        # 对象空间 8 角（mesh 顶点 = 角点 − pivot）；None = 无（回退 pivot−size/2）
+        self.bound_box = bound_box
 
     def as_pointer(self):
         """模拟 bpy 对象指针（会话内稳定标识的回退路径）。"""
@@ -291,6 +296,81 @@ def test_single_cube_at_origin():
     assert c["pivot"] == [0.0, 0.0, 0.0]
 
 
+def test_serialize_cube_origin_from_bbox():
+    # 非中心 pivot（skill 乒乓例）：BB 角点 [0,8,-4]、pivot [4,16,0]、size 8。
+    # BL 对象 location = to_bl_vec(pivot) = (-4,0,16)；mesh 顶点 = 角点−pivot，
+    # 映射回 BL 空间后 bound_box = [-4,-4,-8] .. [4,4,0]。
+    bbox = [
+        [4.0, -4.0, -8.0], [-4.0, -4.0, -8.0], [4.0, 4.0, -8.0], [-4.0, 4.0, -8.0],
+        [4.0, -4.0, 0.0], [-4.0, -4.0, 0.0], [4.0, 4.0, 0.0], [-4.0, 4.0, 0.0],
+    ]
+    cube = FakeObj("Cube", "u1", 'MESH', FakeMatrix((-4.0, 0.0, 16.0)),
+                   dims=(8.0, 8.0, 8.0), bound_box=bbox)
+    scene = {"objects": [cube], "name": "x"}
+    payload = serialize_scene(scene, scale=1.0)
+    c = payload["cubes"][0]
+    assert c["pivot"] == [4.0, 16.0, 0.0]
+    # 旧公式 pivot−size/2 = [0,12,-4]（Y 偏 4，乒乓根因）；反推还原真实角点
+    assert c["origin"] == [0.0, 8.0, -4.0]
+    assert c["size"] == [8.0, 8.0, 8.0]
+
+
+def test_serialize_cube_origin_fallback_without_bbox():
+    # 无 bound_box（离线 fake/异常对象）→ 回退 pivot−size/2（旧行为，不崩）
+    cube = FakeObj("Cube", "u1", 'MESH', FakeMatrix((4.0, 0.0, 0.0)), dims=(2.0, 2.0, 2.0))
+    scene = {"objects": [cube], "name": "x"}
+    c = serialize_scene(scene, scale=1.0)["cubes"][0]
+    assert c["pivot"] == [-4.0, 0.0, 0.0]  # to_bb_vec(4,0,0)
+    assert c["origin"] == [-5.0, -1.0, -1.0]  # pivot − size/2
+
+
+def test_geom_cache_key_includes_max_cubes(monkeypatch):
+    # 调试限制变化必须使几何指纹失效，否则缓存复用旧全量 payload
+    import blender_addon.debuglog as dl
+    from blender_addon.serializer import _geom_fingerprint
+    cube = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)), dims=(1.0, 1.0, 1.0))
+    scene = {"objects": [cube], "name": "x"}
+    monkeypatch.setattr(dl, "max_cubes", lambda: None)
+    fp_full = _geom_fingerprint(scene["objects"], "x", 1.0)
+    monkeypatch.setattr(dl, "max_cubes", lambda: 1)
+    fp_limited = _geom_fingerprint(scene["objects"], "x", 1.0)
+    assert fp_full != fp_limited
+
+
+def test_serialize_respects_max_cubes(monkeypatch):
+    # 调试限制：只序列化前 N 个 cube（bones 保留）
+    import blender_addon.debuglog as dl
+    cube1 = FakeObj("A", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)), dims=(1.0, 1.0, 1.0))
+    cube2 = FakeObj("B", "u2", 'MESH', FakeMatrix((2.0, 0.0, 0.0)), dims=(1.0, 1.0, 1.0))
+    scene = {"objects": [cube1, cube2], "name": "x"}
+    monkeypatch.setattr(dl, "max_cubes", lambda: 1)
+    payload = serialize_scene(scene, scale=1.0)
+    assert len(payload["cubes"]) == 1
+    assert payload["cubes"][0]["id"] == "u1"
+
+
+def test_geom_cache_invalidates_on_bbox_corner_change():
+    # 角点相对 pivot 的偏移变化（BB 推来非中心 pivot 后 apply）不改变 matrix/dims，
+    # 但改变 origin 输出 → 几何指纹必须失效，否则缓存复用旧 payload（漏同步）。
+    from blender_addon.serializer import _geom_fingerprint
+    bbox_a = [
+        [4.0, -4.0, -8.0], [-4.0, -4.0, -8.0], [4.0, 4.0, -8.0], [-4.0, 4.0, -8.0],
+        [4.0, -4.0, 0.0], [-4.0, -4.0, 0.0], [4.0, 4.0, 0.0], [-4.0, 4.0, 0.0],
+    ]
+    bbox_b = [
+        [3.0, -4.0, -8.0], [-5.0, -4.0, -8.0], [3.0, 4.0, -8.0], [-5.0, 4.0, -8.0],
+        [3.0, -4.0, 0.0], [-5.0, -4.0, 0.0], [3.0, 4.0, 0.0], [-5.0, 4.0, 0.0],
+    ]
+    def cube(bb):
+        return FakeObj("Cube", "u1", 'MESH', FakeMatrix((-4.0, 0.0, 16.0)),
+                       dims=(8.0, 8.0, 8.0), bound_box=bb)
+    scene = {"objects": [cube(bbox_a)], "name": "x"}
+    fp_a = _geom_fingerprint(scene["objects"], "x", 1.0)
+    scene2 = {"objects": [cube(bbox_b)], "name": "x"}
+    fp_b = _geom_fingerprint(scene2["objects"], "x", 1.0)
+    assert fp_a != fp_b
+
+
 def test_cube_parented_to_empty_uses_empty_bone():
     empty = FakeObj("Body", "uE", 'EMPTY', FakeMatrix((0.0, 8.0, 0.0)))
     cube = FakeObj("Head", "uC", 'MESH', FakeMatrix((0.0, 8.0, 0.0)), parent=empty)
@@ -358,6 +438,32 @@ def test_child_cube_rotation_is_local_not_world():
             f"子 cube rotation[{i}] 应为局部 0°，实际 {cube_payload['rotation'][i]}"
 
 
+def test_child_rotation_world_axis_under_rotated_parent():
+    """父绕 Z 45° + 子世界旋转 = 绕世界 X 90°（非对易轴，回归 2026-08-05）。
+
+    局部旋转必须**左乘**（R_parent⁻¹·R_child）：rel = Rz(-45°)·Rx(90°)，
+    Blender 'XZY' 分解 → euler (90°, 0°, -45°)。旧实现右乘（R_child·R_parent⁻¹，
+    世界旋转差）在非对易轴下给出共轭旋转，BB 端显示 = 父 × 共轭 = 沿父局部轴转
+    （用户实测「旋转不按世界」）。BB 端 Three 'ZYX' 合成 + 轴映射 [-bx,bz,by]
+    验证过显示 = 绕 BB X -90°（= BL 世界 Rx+90° 映射）。
+    """
+    angle = math.radians(45.0)
+    parent_rot = FakeMatrix((0.0, 0.0, 0.0), eul_xyz=(0.0, 0.0, angle))
+    empty = FakeObj("Body", "uE", 'EMPTY', parent_rot)
+    # 子世界旋转 = 绕 X 90°（BL 轴），相对父的局部 = Rz(-45°)·Rx(90°)
+    cube = FakeObj("Head", "uC", 'MESH', FakeMatrix((0.0, 0.0, 0.0), eul_xyz=(math.radians(90), 0.0, 0.0)), parent=empty)
+    scene = {"objects": [empty, cube], "name": "x"}
+    payload = serialize_scene(scene, scale=1.0)
+
+    bones = {b["id"]: b for b in payload["bones"]}
+    cube_payload = payload["cubes"][0]
+    assert abs(bones["uE"]["rotation"][1] - 45.0) < 1e-6  # 父绕 BB Y 45°
+    # 子：rx=-90°（绕 BB X -90 = BL 世界 X +90 映射）、ry=-45°（BL 绕 Z -45 → BB Y）
+    assert abs(cube_payload["rotation"][0] - (-90.0)) < 1e-6
+    assert abs(cube_payload["rotation"][1] - (-45.0)) < 1e-6
+    assert abs(cube_payload["rotation"][2]) < 1e-6
+
+
 def test_child_cube_pivot_is_world_absolute():
     """父 Empty 平移到 (0, 8, 0)，子 cube 相对父位于 (0, 0, 0)（同世界位置）。
 
@@ -389,14 +495,17 @@ def test_empty_blockblend_id_auto_generates_and_persists():
     assert payload2["cubes"][0]["id"] == cid
 
 
-def test_child_pivot_follows_parent_rotation():
+def test_child_pivot_model_coordinates_under_parent_rotation():
     """父 Empty 绕 Blender Z（上方）转 45°，子 cube 相对父局部位置 (1, 0, 0)。
 
-    BB/Bedrock 语义：pivot 绝对（世界）——父旋转带动子，子世界位置 =
-    R_parent·(1,0,0) = (cos45, sin45, 0)，payload pivot 应反映世界位置。
-    这是「pivot 绝对」与旧「局部 pivot」假设（父旋转时 pivot 不变）的本质区别。
+    BB/Bedrock 语义：cube.origin/group.origin 是**模型坐标**（未旋转绝对坐标，
+    相对模型根），显示时经父旋转应用（显示位置 = 父世界 + R_parent·(oc − oc_parent)）。
+    序列化 pivot 发模型坐标 → 父旋转**不**改变 pivot 存储值
+    （oc = (1,0,0) → 映射 [-x,z,y] = [-1, 0, 0]）。
+    发世界位置（旧实现）会让 BB 里对象沿 group 局部轴移动
+    （BL 世界移动 Δ → BB 显示移动 R·Δ）——用户实测「BL 世界轴移动，BB 沿局部移动」。
 
-    子世界位置 = (cos45, sin45, 0) → 轴映射 [-x,z,y] → [-cos45, 0, sin45]。
+    验证 BL 世界位置 = (cos45, sin45, 0)（父旋转后的渲染位置）→ 模型坐标逆映射回 (1,0,0)。
     """
     pa = math.radians(45.0)
     parent = FakeObj("Body", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0), eul_xyz=(0.0, 0.0, pa)))
@@ -405,10 +514,10 @@ def test_child_pivot_follows_parent_rotation():
     payload = serialize_scene({"objects": [parent, cube], "name": "x"}, scale=1.0)
 
     cp = payload["cubes"][0]
-    assert abs(cp["pivot"][0] - (-math.cos(pa))) < 1e-6, \
-        f"pivot[0] 应 {-math.cos(pa)}，实际 {cp['pivot'][0]}"
+    assert abs(cp["pivot"][0] - (-1.0)) < 1e-6, \
+        f"pivot[0] 应 -1.0（模型坐标），实际 {cp['pivot'][0]}"
     assert abs(cp["pivot"][1]) < 1e-6
-    assert abs(cp["pivot"][2] - math.sin(pa)) < 1e-6
+    assert abs(cp["pivot"][2]) < 1e-6
 
 
 def _fcurve(data_path, kfs, axis=0):
@@ -915,27 +1024,6 @@ def test_dict_scene_without_id_falls_back_to_name():
     p2 = serialize_scene(scene, scale=1.0)
     assert p2["scene_id"] == "mymodel", "dict 形式无写回，保持稳定"
 
-
-def test_domains_animation_only_drops_geometry():
-    """模型权威模式只推动画域：bones/cubes 发空 + domains 标记。"""
-    empty = FakeObj("E", "uE", 'EMPTY', FakeMatrix((1.0, 2.0, 3.0)))
-    cube = FakeObj("C", "uC", 'MESH', FakeMatrix((5.0, 0.0, 0.0)),
-                   dims=(2.0, 2.0, 2.0))
-    scene = FakeScene([empty, cube])
-    payload = serialize_scene(scene, scale=1.0, domains=('animation',))
-    assert payload["bones"] == []
-    assert payload["cubes"] == []
-    assert payload["domains"] == ['animation']
-    assert payload["scene_id"] == scene.blockblend_id, "其余字段保留"
-
-
-def test_domains_default_full_payload():
-    """缺省 domains = 全量（向后兼容），payload 显式标记。"""
-    empty = FakeObj("E", "uE", 'EMPTY', FakeMatrix((1.0, 0.0, 0.0)))
-    scene = FakeScene([empty])
-    payload = serialize_scene(scene, scale=1.0)
-    assert len(payload["bones"]) == 2  # bb_root + E
-    assert payload["domains"] == ['model', 'animation']
 
 
 # ── 动画 id 统一（M2）：blockblend_id 稳定标识 ───────────────────────

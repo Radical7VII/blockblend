@@ -4,8 +4,9 @@
 测试通过 fake 对象注入，无需真实 bpy。
 """
 import uuid
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Sequence, Tuple
 from . import coord
+from . import debuglog
 
 BB_ROOT = "bb_root"
 
@@ -214,8 +215,13 @@ def _local_matrix_parts(obj: Any, ancestor: Any):
         return _matrix_parts(obj)
     obj_mw = obj.matrix_world
     anc_mw = ancestor.matrix_world
-    # 局部旋转
-    rel = obj_mw @ anc_mw.inverted()
+    # 局部旋转 = 父旋转逆·子旋转（**左乘**）。
+    # rel = obj_mw @ anc_mw.inverted()（右乘）得到的是「世界旋转差」R_c·R_a⁻¹，
+    # 只有绕同轴时才等于局部旋转——父旋转时 BB 端显示 = R_a·(R_c·R_a⁻¹) = 共轭，
+    # 绕父局部轴转（用户实测「旋转不按世界，沿局部轴」）。
+    # 正确：rel = anc⁻¹ @ obj = R_a⁻¹·R_c（父旋转后应用子自身旋转）→
+    # BB 显示 = R_a·(R_a⁻¹·R_c) = R_c（世界旋转）✓
+    rel = anc_mw.inverted() @ obj_mw
     e = rel.to_euler('XZY')
     try:
         e_tuple = (e[0], e[1], e[2])
@@ -375,12 +381,29 @@ def _matrix_sig(mw: Any) -> tuple:
         return ()
 
 
+def _bbox_sig(obj: Any) -> tuple:
+    """bound_box 角点签名：角点相对 pivot 的偏移（BB 坐标 min 角）。
+
+    mesh 顶点编辑（BB 推来的非中心 pivot 角点）不改变 matrix/dims，只有
+    bound_box 能捕捉 → 必须进几何指纹，否则缓存复用旧 origin，
+    把 BB 的角点编辑当「无变化」漏同步。无 bound_box（离线 fake）→ ()。
+    """
+    bb = getattr(obj, "bound_box", None)
+    if bb is None:
+        return ()
+    try:
+        pts = [coord.to_bb_vec(v) for v in bb]
+        return tuple(round(min(float(p[i]) for p in pts), 4) for i in range(3))
+    except Exception:
+        return ()
+
+
 def _obj_sig(obj: Any) -> tuple:
     """对象级几何指纹:覆盖 serialize_scene 中该对象的所有输出依赖。
 
     矩阵变化(location/rotation/scale)、dimensions(mesh 编辑)、name/id/
-    父链、对象集合都影响 bones/cubes 输出,全部进指纹。无副作用(除 _obj_id
-    首次写回,与输出路径一致且幂等)。
+    父链、对象集合、bound_box 角点(角点相对 pivot 偏移)都影响 bones/cubes
+    输出,全部进指纹。无副作用(除 _obj_id 首次写回,与输出路径一致且幂等)。
     """
     otype = getattr(obj, "type", None)
     mw = getattr(obj, "matrix_world", None)
@@ -393,6 +416,7 @@ def _obj_sig(obj: Any) -> tuple:
         _obj_id(anc) if anc is not None else None,
         _matrix_sig(mw),
         tuple(float(v) for v in dims) if dims is not None else (),
+        _bbox_sig(obj) if otype == 'MESH' else (),
     )
 
 
@@ -415,13 +439,50 @@ def _scene_id(scene: Any, fallback: str) -> str:
 
 
 def _geom_fingerprint(objects: Any, scene_id: str, scale: float) -> tuple:
-    """几何输出指纹：scene_id（进 payload）+ 缩放 + 全部相关对象的签名。"""
+    """几何输出指纹：scene_id（进 payload）+ 缩放 + 全部相关对象的签名。
+
+    含 max_cubes 调试限制：改限制后缓存必须失效，否则复用旧全量 payload。
+    """
     return (
         scene_id,
         float(scale),
+        debuglog.max_cubes(),
         tuple(_obj_sig(o) for o in objects
               if getattr(o, "type", None) in ('EMPTY', 'MESH')),
     )
+
+
+def _model_position(obj: Any, ancestor: Any, scale: float,
+                    _visiting: set = None) -> Tuple:
+    """BB 语义的模型坐标（未旋转绝对坐标，相对模型根）——pivot 字段的真实语义。
+
+    BB 渲染公式：子显示位置 = 父世界位置 + R_parent·(oc − oc_parent)——cube.origin/
+    group.origin 是**未旋转坐标系**的绝对坐标，显示时经父旋转应用。BL 端标准
+    parent 下 location = oc − oc_parent（模型坐标差），world = 父世界 + R·location。
+
+    因此序列化 pivot 必须是模型坐标 oc（递归）：oc = R⁻¹·(world − 父世界) + oc_父
+    = location + oc_父；顶层（无 Empty 祖先）oc = world（根无旋转）。
+    发 world（渲染位置）在父旋转下会让 BB 里对象沿 group 局部轴移动
+    （BL 世界移动 Δ → BB 显示移动 R·Δ）——用户实测「BL 世界轴移动，BB 沿局部移动」。
+
+    递归深度 = 父链长度（层级浅，无需缓存）；parent 成环时（_visiting 命中）
+    回退世界位置（与旧行为一致，仅防崩溃）。
+    """
+    if ancestor is None:
+        t, _, _ = _matrix_parts(obj)
+        return t
+    visiting = _visiting if _visiting is not None else set()
+    if id(obj) in visiting:
+        t, _, _ = _matrix_parts(obj)
+        return t
+    visiting.add(id(obj))
+    try:
+        local_t, _, _ = _local_matrix_parts(obj, ancestor)
+        anc_t = _model_position(
+            ancestor, _find_empty_ancestor(ancestor), scale, visiting)
+        return tuple(local_t[i] + anc_t[i] for i in range(3))
+    finally:
+        visiting.discard(id(obj))
 
 
 def _serialize_bones_cubes(objects: Any, scale: float):
@@ -437,36 +498,58 @@ def _serialize_bones_cubes(objects: Any, scale: float):
         if not _is_empty(obj):
             continue
         parent_empty = _find_empty_ancestor(obj)
-        # pivot 绝对(相对模型根,BB/Bedrock 语义:group.origin 就是绝对坐标);
-        # rotation 相对父(局部)
-        wt, _, _ = _matrix_parts(obj)
+        # pivot 模型坐标(相对模型根、未旋转,BB/Bedrock 语义);rotation 相对父(局部)
+        wt = _model_position(obj, parent_empty, scale)
         pivot = coord.pivot_from_translation(wt, scale)
         _, e, _ = _local_matrix_parts(obj, parent_empty)
         rot = coord.rotation_from_xzy_euler(e)
         parent_id = _obj_id(parent_empty) if parent_empty is not None else BB_ROOT
+        bid = _obj_id(obj)
         bones.append({
-            "id": _obj_id(obj), "name": obj.name,
+            "id": bid, "name": obj.name,
             "parent": parent_id, "pivot": pivot, "rotation": rot,
         })
+        debuglog.log(f"[BL→BB] bone {obj.name}({bid}) "
+                     f"pivot={debuglog.fmt(pivot)} rot={debuglog.fmt(rot)} "
+                     f"parent={parent_id}")
 
     # 第二遍:收集 mesh → cube
+    max_cubes = debuglog.max_cubes()
     for obj in objects:
         if not _is_mesh(obj):
             continue
+        if max_cubes is not None and len(cubes) >= max_cubes:
+            debuglog.log(f"[BL→BB] 调试限制：只同步前 {max_cubes} 个 cube，跳过 {obj.name}")
+            break
         bone_empty = _find_empty_ancestor(obj)
-        # pivot/origin 绝对(相对模型根);rotation 相对父(局部)
-        wt, _, d = _matrix_parts(obj)
+        # pivot/origin 模型坐标(相对模型根、未旋转);rotation 相对父(局部)
+        wt = _model_position(obj, bone_empty, scale)
         pivot = coord.pivot_from_translation(wt, scale)
+        d = tuple(obj.dimensions)
         _, e, _ = _local_matrix_parts(obj, bone_empty)
         rot = coord.rotation_from_xzy_euler(e)
         size = coord.cube_size_from_dims(d, scale)
-        origin = coord.cube_origin_from_pivot_size(pivot, size)
+        # origin = 实际角点（bound_box 反推，pivot 非中心时无损）；
+        # 无 bound_box（离线 fake/异常对象）回退 pivot−size/2（旧公式）。
+        bb = getattr(obj, "bound_box", None)
+        if bb is not None:
+            try:
+                origin = coord.cube_origin_from_bbox(bb, pivot, scale)
+            except Exception:
+                origin = coord.cube_origin_from_pivot_size(pivot, size)
+        else:
+            origin = coord.cube_origin_from_pivot_size(pivot, size)
         bone_id = _obj_id(bone_empty) if bone_empty is not None else BB_ROOT
+        cid = _obj_id(obj)
         cubes.append({
-            "id": _obj_id(obj), "name": obj.name, "bone": bone_id,
+            "id": cid, "name": obj.name, "bone": bone_id,
             "origin": origin, "size": size, "pivot": pivot,
             "rotation": rot, "inflate": 0.0,
         })
+        debuglog.log(f"[BL→BB] cube {obj.name}({cid}) "
+                     f"origin={debuglog.fmt(origin)} size={debuglog.fmt(size)} "
+                     f"pivot={debuglog.fmt(pivot)} rot={debuglog.fmt(rot)} "
+                     f"bone={bone_id}")
     return bones, cubes
 
 
@@ -629,18 +712,13 @@ def serialize_animations(scene: Any, scale: float = 16.0,
 
 
 def serialize_scene(scene: Any, scale: float = 16.0,
-                    time_mode: str = 'frame',
-                    domains: Sequence[str] = ('model', 'animation')) -> Dict[str, Any]:
-    """序列化一个 Blender 场景为 BlockBlend payload。
+                    time_mode: str = 'frame') -> Dict[str, Any]:
+    """序列化一个 Blender 场景为 BlockBlend payload（全量：几何 + 动画）。
 
     scale 为 Blender 米 → Blockbench 像素的换算系数，默认 16（1m=16px=1 格）。
     所有坐标（pivot、size、origin）在序列化时统一乘入 scale，接收端无需再乘。
 
     time_mode 见 serialize_animations：'frame'(帧号直映,默认) / 'normalized'(归一化)。
-
-    domains 裁剪（分域权威，spec 2026-08-04）：模型权威模式下 Blender 只推
-    动画域，传 ('animation',) —— bones/cubes 发空（BB 端 server 会用 BB 自身
-    工程快照填充几何，保证几何 diff 恒空、模型不被覆盖）。缺省全量。
 
     scene 预期有 .objects（可迭代）与 .name；兼容 dict 形式 {"objects":[...], "name":...}。
     """
@@ -653,28 +731,19 @@ def serialize_scene(scene: Any, scale: float = 16.0,
         scene_name = getattr(scene, "name", "untitled")
         scene_id = _scene_id(scene, scene_name)
 
-    want_model = 'model' in domains
-    want_anim = 'animation' in domains
-
-    if want_model:
-        # 几何指纹缓存:未变化时复用上次 bones/cubes,跳过矩阵/逆矩阵重算。
-        # 键含稳定 scene_id 而非场景名:重命名不失效缓存、不触发 BB 全清重建
-        fp = _geom_fingerprint(objects, scene_id, scale)
-        cached = _geom_cache.get(fp)
-        if cached is not None:
-            bones, cubes = (list(x) for x in cached)
-        else:
-            bones, cubes = _serialize_bones_cubes(objects, scale)
-            if len(_geom_cache) >= _GEOM_CACHE_LIMIT:
-                _geom_cache.clear()
-            _geom_cache[fp] = (bones, cubes)
+    # 几何指纹缓存：未变化时复用上次 bones/cubes，跳过矩阵/逆矩阵重算。
+    # 键含稳定 scene_id 而非场景名：重命名不失效缓存、不触发 BB 全清重建
+    fp = _geom_fingerprint(objects, scene_id, scale)
+    cached = _geom_cache.get(fp)
+    if cached is not None:
+        bones, cubes = (list(x) for x in cached)
     else:
-        bones, cubes = [], []
+        bones, cubes = _serialize_bones_cubes(objects, scale)
+        if len(_geom_cache) >= _GEOM_CACHE_LIMIT:
+            _geom_cache.clear()
+        _geom_cache[fp] = (bones, cubes)
 
-    if want_anim:
-        animations, _ = serialize_animations(scene, scale, time_mode)
-    else:
-        animations = []
+    animations, _ = serialize_animations(scene, scale, time_mode)
     return {
         "protocol": "blockblend",
         "version": 3,
@@ -684,5 +753,4 @@ def serialize_scene(scene: Any, scale: float = 16.0,
         "bones": bones,
         "cubes": cubes,
         "animations": animations,
-        "domains": list(domains),
     }

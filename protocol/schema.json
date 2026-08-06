@@ -5,14 +5,14 @@
   "required": ["protocol", "version", "source", "scene_id", "scale", "bones", "cubes", "animations"],
   "properties": {
     "protocol": { "const": "blockblend" },
-    "version": { "const": 2 },
+    "version": { "const": 3 },
     "source": { "enum": ["blender", "blockbench"] },
     "scene_id": { "type": "string" },
     "scale": { "type": "number", "minimum": 0 },
-    "domains": {
-      "type": "array",
-      "items": { "enum": ["model", "animation"] },
-      "description": "本快照携带的数据域；缺省 = 模型+动画（旧客户端向后兼容）。模型权威模式 Blender 只推 ['animation']"
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "推送序号（BB→BL）：单调递增，接收端拒绝乱序/重复推送；可选（旧端无）"
     },
     "bones": {
       "type": "array",
@@ -83,6 +83,11 @@
           }
         }
       }
+    },
+    "deleted": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "增量模式：已删除对象 id（bone/cube/animation）；字段缺失 = 全量快照"
     }
   },
   "$defs": {

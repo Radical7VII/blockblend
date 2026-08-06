@@ -1,8 +1,9 @@
 import math
 from blender_addon.coord import (
     to_bb_vec, pivot_from_translation, rotation_from_blender_euler,
-    cube_origin_from_pivot_size, cube_size_from_dims, rotation_delta_near,
-    to_bl_vec, rotation_to_blender_euler, dims_from_bb_size,
+    cube_origin_from_pivot_size, cube_origin_from_bbox, cube_size_from_dims,
+    rotation_delta_near, to_bl_vec, rotation_to_blender_euler,
+    dims_from_bb_size,
 )
 
 
@@ -53,6 +54,52 @@ def test_cube_origin_from_pivot_size():
     pivot = [0.0, 8.0, 0.0]
     size = [16.0, 8.0, 16.0]
     assert cube_origin_from_pivot_size(pivot, size) == [-8.0, 4.0, -8.0]
+
+
+def test_cube_origin_from_bbox_recovers_actual_corner():
+    # 非中心 pivot（BB 角点 [0,8,-4]、pivot [4,16,0]、size 8）：
+    # BB 偏移 [−4,−8,−4]..[4,0,4] 经 to_bl_vec（翻 X）映射后，
+    # BL 空间 bound_box = [-4,-4,-8] .. [4,4,0]。
+    bbox = [
+        [-4.0, -4.0, -8.0], [4.0, -4.0, -8.0], [-4.0, 4.0, -8.0], [4.0, 4.0, -8.0],
+        [-4.0, -4.0, 0.0], [4.0, -4.0, 0.0], [-4.0, 4.0, 0.0], [4.0, 4.0, 0.0],
+    ]
+    # 回推：8 顶点全映射回 BB 方向逐轴取 min → 角点−pivot；origin = pivot + min
+    assert cube_origin_from_bbox(bbox, [4.0, 16.0, 0.0], 1.0) == [0.0, 8.0, -4.0]
+
+
+def test_cube_origin_from_bbox_applies_scale():
+    # 默认 scale=16：BL 空间盒子缩 1/16（mesh 单位米）
+    bbox = [
+        [-0.25, -0.25, -0.5], [0.25, -0.25, -0.5], [-0.25, 0.25, -0.5], [0.25, 0.25, -0.5],
+        [-0.25, -0.25, 0.0], [0.25, -0.25, 0.0], [-0.25, 0.25, 0.0], [0.25, 0.25, 0.0],
+    ]
+    assert cube_origin_from_bbox(bbox, [4.0, 16.0, 0.0], 16.0) == [0.0, 8.0, -4.0]
+
+
+def test_cube_origin_from_bbox_x_flip_uses_bb_min_not_bl_min():
+    # to_bb_vec 翻 X：BL 最小角（x 最负）映射后是 BB 最大角。
+    # 盒沿 X 不对称时，min 必须从映射后的 8 顶点取（防镜像角点误判）。
+    # BL 盒 [-4,-4,-4]..[0,4,4]：BL x-min = -4 → BB x = +4（最大）；
+    # BB 最小角来自 BL x-max = 0 → BB x = 0。pivot 原点时 origin.x = 0。
+    bbox = [
+        [-4.0, -4.0, -4.0], [0.0, -4.0, -4.0], [-4.0, 4.0, -4.0], [0.0, 4.0, -4.0],
+        [-4.0, -4.0, 4.0], [0.0, -4.0, 4.0], [-4.0, 4.0, 4.0], [0.0, 4.0, 4.0],
+    ]
+    origin = cube_origin_from_bbox(bbox, [0.0, 0.0, 0.0], 1.0)
+    # BB min 角 = (BL x-max→BB -0, BL y-min→BB z -4, BL z-min→BB y -4)
+    assert origin == [0.0, -4.0, -4.0]
+
+
+def test_cube_origin_from_pivot_size_matches_bbox_when_centered():
+    # 中心 pivot：bound_box 反推与 pivot−size/2 一致（回归 guard）。
+    # BL 空间盒子 = BB 偏移 ±4（±size/2）经 to_bl_vec（翻 X）映射。
+    pivot = [4.0, 8.0, 0.0]
+    size = [8.0, 8.0, 8.0]
+    offsets = [(-4, -4, -4), (4, -4, -4), (-4, 4, -4), (4, 4, -4),
+               (-4, -4, 4), (4, -4, 4), (-4, 4, 4), (4, 4, 4)]
+    bbox = [to_bl_vec(o) for o in offsets]
+    assert cube_origin_from_bbox(bbox, pivot, 1.0) == cube_origin_from_pivot_size(pivot, size)
 
 
 def test_cube_size_from_dims_swaps_only():

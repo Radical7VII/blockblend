@@ -88,9 +88,9 @@ scale S = Blender 偏好 `blockblend_scale`（默认 16，1m=16px）。BB (x,y,z
 | 尺寸 | `(x, z, y) / S`，不翻号 |
 | cube 网格顶点 | 本地坐标（相对对象原点=枢轴）= `[-dx, dz, dy]/S`，`d = 角点(origin..origin+size) − pivot`；对象 location = 枢轴映射，父 = bone Empty（bb_root → 无父） |
 
-**pivot 绝对 + keep-transform（mcblend 构建方式）**：BB 的 `group.origin`/`cube.origin` 是绝对坐标（bedrock.js `parseBone` 直接赋值、addTo 不换算）。Blender 端位置存储 = mcblend 技术：**location 存绝对 pivot**，parent 时 `matrix_parent_inverse = parent.matrix_world.inverted()` 抵消父变换——子世界位置恒 = 绝对 pivot（父初始变换被抵消），父之后旋转变化时子跟随（MC 渲染语义：子 pivot 绝对、随父旋转）。
+**pivot 绝对 + 标准 parent（2026-08-05 从 keep-transform 改，mcblend 构建方式）**：BB 的 `group.origin`/`cube.origin` 是绝对坐标（bedrock.js `parseBone` 直接赋值、addTo 不换算）。Blender 端存储：location = 父局部 `R_parent⁻¹·(绝对 pivot − 父 pivot)`（顶层 = 绝对），`matrix_parent_inverse` 显式重置 identity，world = 父变换 × 局部 = 绝对 pivot。**移动/旋转父时子世界跟随**——与 BB 端（移动 group 子 origin 同步 +diff）一致，双向同步两端行为对齐。keep-transform（inverse 抵消）下子世界不动 → 与 BB 冲突（用户实测 BL 移动 bone 后 BB 里 cube 被挪）。rest 变化检测/remap 用 `blockblend_rest_loc/rot` 记录（动画求值驱动属性，读属性必误判）。
 
-- round-trip 验证点：forward 由 `origin = pivot − size/2` 假设 cube 以枢轴居中；反向如实还原 BB 的 from/to/枢轴偏移（含非居中 cube），故 Blender 网格局部顶点 = 精确逆。**forward 的 pivot 同样发世界位置**（`matrix_world.to_translation()` 轴映射），两端一致，diff 才稳定。
+- round-trip 验证点：forward 由 `origin = pivot − size/2` 假设 cube 以枢轴居中；反向如实还原 BB 的 from/to/枢轴偏移（含非居中 cube），故 Blender 网格局部顶点 = 精确逆。**forward 的 pivot 发模型坐标**（未旋转绝对、相对模型根；无旋转父时 = 世界位置），两端一致，diff 才稳定。
 - `rotation_mode='XZY'` 与 fcurve 值解释一致：Blender 按对象 rotation mode 组合欧拉，forward 读 `matrix_world.to_euler('XZY')` 与其一致。
 
 ### 5.2 动画（rest pose delta，已对 BB 源码验证）
@@ -189,10 +189,13 @@ scale S = Blender 偏好 `blockblend_scale`（默认 16，1m=16px）。BB (x,y,z
 8. **UV 按 BB 渲染语义还原**（参考 mcblend `CubePolygons`/`set_uv` 思路，映射推导自 Blockbench `CubeFace.UVToLocal`）：每面 4 loop 的 UV 角查表 `_FACE_UV_CORNERS`（north/south/down/up/west/east ↔ 网格面索引一一对应，经坐标映射 `[-x,z,y]` 后与 mcblend 的 FACE_PATTERNS 交叉验证一致）；BB v 向下 → Blender v 向上翻转；face.rotation 按 `(a,b)→(1−b,a)` 每 90° 应用（等价 UVToLocal 的 lerp 交换）。纹理位图不随快照传输（体积/URL 不可靠），材质名保留 + UV 精确还原，用户自行指定图像。
 9. **enabled=false 面跳过 / 负尺寸面翻转**：与 BB 预览一致（BB 渲染不显示禁用面；负 size 是镜像，面法线反向，UV 角同步反序）。无纹理 cube 不建 UV 层（用户自行 unwrap）。
 10. **per-face 纹理差异暂不支持**（已知限制）：材质/纹理尺寸按 cube 主纹理（`cube.texture`）统一；BB 高级用法（每面不同材质）的 UV 归一化会基于主纹理尺寸，贴图对位可能有偏差。
-11. **pivot 绝对、位置在两端各转一次**：BB 的 group.origin/cube.origin 是绝对坐标（bedrock.js `parseBone` 证实）。Blender 端序列化发世界位置、拉取时经父世界旋转逆（`R=Euler('XZY')=Ry@Rz@Rx`，headless 实测）转成局部 location——两端对称，round-trip 闭合。旧实现把绝对当局部 → 嵌套逐层累加偏移（用户实测 kipfel 模型深层偏移大）。
+11. **pivot 模型坐标、位置在两端各转一次**：BB 的 group.origin/cube.origin 是**未旋转绝对坐标（相对模型根）**（bedrock.js `parseBone` 证实；显示 = 父世界 + R_parent·(oc − oc_parent)）。Blender 端序列化发**模型坐标**（递归 oc = 父旋转逆·(世界 − 父世界) + 父模型坐标，`serializer._model_position`）、拉取时 location = 模型坐标差（oc − oc_parent，标准 parent，`importer._parent_bone`）——两端对称，round-trip 闭合。发世界位置（旧实现）在父旋转下会让 BB 里对象沿 group 局部轴移动（BL 世界移动 Δ → BB 显示移动 R·Δ，用户实测 2026-08-05）。旧实现把绝对当局部 → 嵌套逐层累加偏移（用户实测 kipfel 模型深层偏移大）。
 12. **导入/同步算法与 mcblend 完全同步（用户 2026-08-01 决策，2026-08-04 部分回退）**：
     - 2026-08-01：坐标映射改为 mcblend 的 `[x,z,y]` swap + 旋转翻 Y（废弃旧 `[-x,z,y]` 翻 X 预览一致方案，接受引擎镜像语义）；位置存储改用 mcblend keep-transform（location = 绝对 pivot + `matrix_parent_inverse` 抵消父变换——两者视觉等价）。
     - 2026-08-04：**用户实测 Blockbench 里模型左右颠倒后，坐标映射切回翻 X**（位置 `[-x,z,y]`、旋转 `(-rad(rx),rad(rz),rad(ry))`、尺寸不翻号），keep-transform 位置存储保留（与坐标无关）。`coord.py`/`mcimport.py` 已同步，round-trip 恒等保持。
+    - 2026-08-05：**位置存储从 keep-transform 改标准 parent**（`importer.py:_parent_bone`）：用户实测 BL 移动 bone 后 BB 里 cube 被挪（世界移动变局部移动）——keep-transform 下移动/旋转父时子世界不动，BB 端移动 group 时子绝对位置跟随，两端行为冲突。标准 parent 下子跟随父，两端一致；`matrix_parent_inverse` 重置 identity（旧场景迁移）；location rest 检测/remap 与动画 rest 采样改用 `blockblend_rest_loc/rot` 记录（动画求值驱动属性导致读属性必误判 → fcurve 累积漂移）。增量同步不再差集删动画（is_incremental 跳过 `_apply_animations` 的旧 action 删除，删除走 payload.deleted）。
+    - 2026-08-05：**旋转局部改左乘**（`serializer.py:_local_matrix_parts`）：旧实现 rel = `obj @ ancestor⁻¹`（右乘 = 世界旋转差 R_c·R_a⁻¹）——父有旋转时 BB 端显示 = 父 × 共轭（绕父局部轴转），与移动 bug 同构（用户实测「旋转不按世界」）；绕同轴时右乘≡左乘，既有测试未暴露。改 rel = `ancestor⁻¹ @ obj`（R_parent⁻¹·R_child）后 BB 显示 = R_a·(R_a⁻¹·R_c) = R_c ✓。euler 链路实证（2026-08-05）：Blender 'XZY' 分解（矩阵 RY·RZ·RX）↔ BB 端 Three 'ZYX' 合成（`Format.euler_order` 默认 'ZYX'，web bundle `new vt(Bi,'enum','euler_order',{default:'ZYX'})` 实证；**Blender 与 Three.js 的 euler order 互为倒序**，Blender 'XYZ' ≡ Three 'ZYX'，headless 逐例对照）——轴映射 [-bx,bz,by] 组合下对任意旋转自洽（Three 数值验证 T⁻¹(display)==R）。Blender euler 分解为双候选 + 重建误差选择（mat3_normalized_to_eul2：绕 Z 100° 选 eul2 得 100° 而非 asin 主值 80°；万向锁 ry=atan2(-M20,M00)）——FakeMatrix.to_euler 已按此复现（离线测试与真实 Blender 对齐）。
+    - 2026-08-06：**rotation_mode 必须在 rotation_euler 赋值前设置**（`_upsert_bone`/`_upsert_cube` 新建与复用路径统一先设 `'XZY'`，删函数末尾冗余）：分量是 XZY 语义（`(-rad(rx),rad(rz),rad(ry))`），用户自建对象默认 `'XYZ'`，复用路径漏设 mode 时被按 XYZ 合成 → 分量数值全对但视觉错乱（用户实测 BB (66.505,11.127,171.467) → BL 分量 (-66.505,171.467,11.127) 与映射完全一致、mode 却是 XYZ；BL→BB 方向不暴露，因序列化从矩阵分解与 mode 无关）。
     - 不用 armature 根（用户否决），bone 组用 Empty 层级 + SPHERE 显示（一直未变）。
 
 ## 11. 文件变更

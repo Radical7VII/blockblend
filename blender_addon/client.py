@@ -110,18 +110,15 @@ class SyncClient:
             return True, "", _extract_warnings(body)
         return False, _error_from_body(status, body), []
 
-    def get_snapshot(self, domains: str = "") -> Tuple[Any, str]:
+    def get_snapshot(self) -> Tuple[Any, str]:
         """GET /snapshot，返回 (payload|None, error)。
 
-        domains='model' 时只拉几何（BB 模型权威跟随用，跳过动画序列化）；
-        空串 = 全量。成功且 protocol/version 匹配时 error 为空串；
-        网络错误/协议不匹配返回 (None, 错误信息)。
-        错误处理风格与 post_sync 完全一致。
+        成功且 protocol/version 匹配时 error 为空串；网络错误/协议不匹配
+        返回 (None, 错误信息)。错误处理风格与 post_sync 一致。
         """
-        path = f"/snapshot?domains={domains}" if domains else "/snapshot"
         with self._lock:
             try:
-                status, body = self._request("GET", path)
+                status, body = self._request("GET", "/snapshot")
             except (http.client.HTTPException, OSError) as e:
                 return None, f"连接失败: {e}"
             if status == 404:

@@ -19,12 +19,22 @@ class BlockBlendPreferences(bpy.types.AddonPreferences):
         name="缩放(Blender→Block)", default=16.0, min=0.001,
         description="Blender 米 → Blockbench 像素换算系数，1m=16px（一格）",
     )
+    blockblend_debug: bpy.props.BoolProperty(
+        name="调试日志", default=True,
+        description="打印位置/旋转同步日志到控制台（两端同步数据诊断用）",
+    )
+    blockblend_max_cubes: bpy.props.IntProperty(
+        name="调试:只同步前N个cube", default=0, min=0,
+        description="调试用：仅同步前 N 个 cube（0=不限）。配合调试日志缩小排查范围",
+    )
 
     def draw(self, context):
         layout = self.layout
         layout.prop(self, "blockblend_port")
         layout.prop(self, "blockblend_scale")
         layout.prop(self, "blockblend_debounce_ms")
+        layout.prop(self, "blockblend_debug")
+        layout.prop(self, "blockblend_max_cubes")
 
 
 def _on_enabled_changed(self, context):

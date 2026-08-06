@@ -31,6 +31,7 @@ class MockCube {
   origin: [number, number, number];
   rotation: [number, number, number];
   inflate: number;
+  stretch?: [number, number, number];
   texture: any;
   faces: any;
   constructor(opts: any = {}) {
@@ -42,6 +43,7 @@ class MockCube {
     this.origin = opts.origin ?? [0, 0, 0];
     this.rotation = opts.rotation ?? [0, 0, 0];
     this.inflate = opts.inflate ?? 0;
+    if (opts.stretch !== undefined) this.stretch = opts.stretch;
     this.texture = opts.texture ?? false;
     this.faces = opts.faces ?? undefined;
   }
@@ -138,7 +140,7 @@ globalThis.Project = { name: 'TestProject' };
 globalThis.Format = { id: 'bedrock' };
 globalThis.AnimationItem = { all: [] as any[] };
 
-const { serializeProject, parseDomains, projectFingerprint, decidePush, objectFingerprints, serializeIncremental, QUIET_MS } = await import('./snapshot.ts');
+const { serializeProject, projectFingerprint, decidePush, objectFingerprints, serializeIncremental, QUIET_MS } = await import('./snapshot.ts');
 const { applier } = await import('./applier.ts');
 
 // 清理:每次测试前重置工程与 applier 反查映射(避免跨测试串扰)
@@ -201,6 +203,43 @@ test('cube inflate 烘焙进 origin/size', () => {
   assert.deepEqual(c.size, [12, 12, 12]);
   assert.equal(c.inflate, 0, 'inflate 恒发 0');
   assert.deepEqual(c.pivot, [0, 4, 0]);
+});
+
+test('cube stretch 参与 origin/size（BB 源码 adjustFromAndToForInflateAndStretch）', () => {
+  reset();
+  // 无 inflate、stretch [2,1,1]：盒中心 [4,4,4]（from 0,0,0 / to 8,8,8）
+  // 显示盒 = center ± half·stretch → from' = 4−4·2 = −4（x 轴翻倍）
+  Outliner.root = [
+    new MockCube({ from: [0, 0, 0], to: [8, 8, 8], stretch: [2, 1, 1], origin: [0, 4, 0], rotation: [0, 0, 0] }),
+  ];
+  const c = (serializeProject() as { ok: true; payload: any }).payload.cubes[0];
+  assert.deepEqual(c.origin, [-4, 0, 0]);
+  assert.deepEqual(c.size, [16, 8, 8]);
+  assert.equal(c.inflate, 0);
+});
+
+test('cube stretch + inflate 组合（BB 源码同式）', () => {
+  reset();
+  // half=4, inflate=2, stretch x=2：x 半宽 = (4+2)·2 = 12 → 盒 x 跨 [4−12, 4+12]
+  Outliner.root = [
+    new MockCube({ from: [0, 0, 0], to: [8, 8, 8], inflate: 2, stretch: [2, 1, 1], origin: [0, 4, 0], rotation: [0, 0, 0] }),
+  ];
+  const c = (serializeProject() as { ok: true; payload: any }).payload.cubes[0];
+  assert.deepEqual(c.origin, [-8, -2, -2]);
+  assert.deepEqual(c.size, [24, 12, 12]);
+  assert.equal(c.inflate, 0);
+});
+
+test('stretch 变化改变对象指纹', () => {
+  const fp = (stretch?: [number, number, number]) => {
+    reset();
+    Outliner.root = [
+      new MockCube({ from: [0, 0, 0], to: [8, 8, 8], stretch, origin: [0, 4, 0], rotation: [0, 0, 0] }),
+    ];
+    return [...objectFingerprints().values()][0];
+  };
+  assert.equal(fp(), fp([1, 1, 1]), 'undefined ≡ 默认 stretch [1,1,1]');
+  assert.notEqual(fp(), fp([2, 1, 1]), 'stretch 变化必须使指纹变化（否则增量同步漏推）');
 });
 
 test('cube 带纹理 → 六面 uv 矩形 + 材质名 + 纹理尺寸', () => {
@@ -364,35 +403,6 @@ test('locator/texture_mesh/null_object 跳过', () => {
   const p = (serializeProject() as { ok: true; payload: any }).payload;
   assert.equal(p.bones.length, 1, '只有合成根 bb_root');
   assert.equal(p.cubes.length, 0);
-});
-
-test('domains=model 时跳过动画序列化(几何保留)', () => {
-  reset();
-  const g = new MockGroup({ name: 'Bone' });
-  const c = new MockCube({ name: 'C1', from: [-8, -8, -8], to: [8, 8, 8] });
-  Outliner.root = [g, c];
-  const anim = new MockAnimation({
-    name: 'Walk', length: 2, loop: 'loop',
-    animators: { a1: new MockBoneAnimator({ group: g, rotations: [new MockKeyframe({ time: 0, values: [0, 0, 0] })] }) },
-  });
-  AnimationItem.all = [anim];
-  const p = (serializeProject(['model']) as { ok: true; payload: any }).payload;
-  assert.equal(p.animations.length, 0, '模型域裁剪后无动画');
-  assert.equal(p.cubes.length, 1, '几何照常序列化');
-  assert.equal(p.bones.length, 2, 'bb_root + Bone');
-  // 全量(缺省)时动画仍在
-  const full = (serializeProject() as { ok: true; payload: any }).payload;
-  assert.equal(full.animations.length, 1);
-});
-
-test('parseDomains 解析 query 值', () => {
-  assert.deepEqual(parseDomains('model'), ['model']);
-  assert.deepEqual(parseDomains('animation'), ['animation']);
-  assert.deepEqual(parseDomains('model,animation'), ['model', 'animation']);
-  assert.deepEqual(parseDomains(''), undefined);
-  assert.deepEqual(parseDomains(undefined), undefined);
-  assert.deepEqual(parseDomains('bogus'), undefined, '非法值全部过滤 → 全量');
-  assert.deepEqual(parseDomains('model,bogus'), ['model'], '非法项过滤,合法项保留');
 });
 
 test('decidePush 静默窗口：基线命中不推、脏后静默推（事件驱动语义）', () => {

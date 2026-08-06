@@ -59,9 +59,17 @@ class FakeAnimationData:
 
 
 class FakeMatrix:
-    """极简 4x4 矩阵：仅平移（keep-transform 测试用 inverted/to_translation）。"""
+    """极简 4x4 矩阵：仅平移（parenting 测试用 inverted/to_translation/索引）。"""
     def __init__(self, translation=(0.0, 0.0, 0.0)):
         self._t = tuple(float(x) for x in translation)
+
+    def __getitem__(self, idx):
+        # 左上 3x3 = identity（仅平移模型），第 4 行 [0,0,0,1]
+        if idx == 3:
+            return (0.0, 0.0, 0.0, 1.0)
+        row = [0.0, 0.0, 0.0, 0.0]
+        row[idx] = 1.0
+        return tuple(row)
 
     def inverted(self):
         return FakeMatrix((-self._t[0], -self._t[1], -self._t[2]))
@@ -85,11 +93,21 @@ class FakeObj:
         self.animation_data = None
         self.data = mesh
         self.matrix_parent_inverse = FakeMatrix()
+        self._custom = {}
+
+    def __getitem__(self, key):
+        return self._custom[key]
+
+    def __setitem__(self, key, value):
+        self._custom[key] = value
+
+    def get(self, key, default=None):
+        return self._custom.get(key, default)
 
     @property
     def matrix_world(self):
         """世界位置：Blender 公式 parent.matrix_world @ parent_inverse @ local
-        （简化：仅平移部分，keep-transform 下 = 绝对 pivot）。"""
+        （简化：仅平移部分）。标准 parent（inverse 平移 0）下 world = 父位置 + local。"""
         if self.parent is None:
             return FakeMatrix(self.location)
         p = self.parent.matrix_world.to_translation()
@@ -518,12 +536,13 @@ def test_cube_without_texture_has_no_uv_layer_or_material():
     assert mesh.materials == []
 
 
-# ── 嵌套层级：mcblend keep-transform（location 存绝对 pivot，父变换抵消）────
+# ── 嵌套层级：标准 parent（location 存父局部，world = 绝对 pivot）──────
 
 
-def test_nested_bones_absolute_pivot_and_keep_transform():
-    """多层 Empty 嵌套：location = 绝对 pivot（mcblend 语义），
-    matrix_parent_inverse 抵消父变换 → 世界位置 = 绝对 pivot。"""
+def test_nested_bones_absolute_pivot_standard_parent():
+    """多层 Empty 嵌套：location = 父局部（标准 parent，2026-08-05 从
+    keep-transform 改），world = 绝对 pivot（BB 渲染公式）。
+    移动/旋转父时子世界跟随，与 BB 一致。"""
     scene = FakeScene()
     data = FakeData()
     payload = _payload(bones=[
@@ -535,21 +554,25 @@ def test_nested_bones_absolute_pivot_and_keep_transform():
                     origin=(0.0, 48.0, 0.0))])
     apply_snapshot(scene, payload, 16.0, data=data)
     by_id = {o.blockblend_id: o for o in scene.objects}
-    # location 存绝对 pivot（[-x,z,y]/16，X 翻号）
-    assert abs(by_id["b1"].location[2] - 1.0) < 1e-9
-    assert abs(by_id["b2"].location[2] - 2.0) < 1e-9
-    assert abs(by_id["b3"].location[2] - 3.0) < 1e-9
-    assert abs(by_id["c1"].location[2] - 3.5) < 1e-9
-    # keep-transform：世界位置 = 绝对 pivot（父链 + parent_inverse 抵消）
-    for bid in ("b1", "b2", "b3", "c1"):
+    # location 存父局部（[-x,z,y]/16，父无旋转时 = 与父的绝对差）
+    assert abs(by_id["b1"].location[2] - 1.0) < 1e-9   # 顶层 = 绝对 pivot
+    assert abs(by_id["b2"].location[2] - 1.0) < 1e-9   # 相对 b1
+    assert abs(by_id["b3"].location[2] - 1.0) < 1e-9   # 相对 b2
+    assert abs(by_id["c1"].location[2] - 0.5) < 1e-9   # 相对 b3
+    # 标准 parent：世界位置 = 绝对 pivot（父链叠加）
+    for bid, z in (("b1", 1.0), ("b2", 2.0), ("b3", 3.0), ("c1", 3.5)):
         t = by_id[bid].matrix_world.to_translation()
-        assert abs(t[2] - by_id[bid].location[2]) < 1e-9, bid
-    assert abs(by_id["c1"].matrix_world.to_translation()[2] - 3.5) < 1e-9
+        assert abs(t[2] - z) < 1e-9, f"{bid}: world {t}"
+    # matrix_parent_inverse 全部重置为 identity（无 keep-transform 残留）
+    for bid in ("b2", "b3", "c1"):
+        pi = by_id[bid].matrix_parent_inverse.to_translation()
+        assert all(abs(v) < 1e-9 for v in pi), bid
 
 
-def test_nested_bone_under_rotated_parent_keep_transform():
-    """父 bone 有旋转：keep-transform 下子 location 仍是绝对 pivot（mcblend 语义），
-    parent_inverse 抵消父初始变换，世界位置还原。"""
+def test_nested_bone_under_rotated_parent_standard_parent():
+    """父 bone 有旋转：子 location = 父局部（绝对差经父旋转逆映射），
+    world = 绝对 pivot（round-trip 保持）。Fake 无旋转矩阵 → 局部 = 绝对差；
+    旋转的真实数学（R⁻¹·diff）由真实 Blender 冒烟覆盖。"""
     scene = FakeScene()
     data = FakeData()
     payload = _payload(bones=[
@@ -562,12 +585,15 @@ def test_nested_bone_under_rotated_parent_keep_transform():
     b1, b2 = by_id["b1"], by_id["b2"]
     # BB rz=90 → Blender Y = +90°（映射：(-rad(rx), rad(rz), rad(ry))）
     assert abs(b1.rotation_euler[1] - math.pi / 2) < 1e-9
-    # location = 绝对 pivot（[-x,z,y]/16，不随父旋转逆映射）
+    # location = 父局部（Fake 无旋转 → 绝对差）
     assert [abs(b2.location[i] - e) < 1e-9
-            for i, e in enumerate((-1.0, 0.0, 1.0))] == [True] * 3, str(b2.location)
-    # 世界位置 = 绝对 pivot（parent_inverse 抵消父初始变换）
+            for i, e in enumerate((-1.0, 0.0, 0.0))] == [True] * 3, str(b2.location)
+    # 世界位置 = 绝对 pivot（父位置 + 局部）
     t = b2.matrix_world.to_translation()
     assert [abs(t[i] - e) < 1e-9 for i, e in enumerate((-1.0, 0.0, 1.0))] == [True] * 3, str(t)
+    # parent_inverse 重置 identity
+    pi = b2.matrix_parent_inverse.to_translation()
+    assert all(abs(v) < 1e-9 for v in pi)
 
 
 def test_negative_size_flips_faces():
@@ -789,7 +815,7 @@ def test_action_assignment_conflict_warns_and_skips():
     assert stats["animations"] == 0
     assert data.actions == []  # 冲突 → 不创建孤儿 action
     assert empty.animation_data.action is user_action
-    assert any("已有用户 action" in w for w in warnings)
+    assert any("用户自建" in w for w in warnings)
 
 
 def test_stats_counts_full_payload():
@@ -856,27 +882,6 @@ def test_animation_extends_frame_end_not_shrinks():
 # ── 分域权威（spec 2026-08-04）：domains 裁剪 / 增量对账 / rest 重映射 ──
 
 
-def test_apply_snapshot_model_domain_skips_animations():
-    """模型跟随传 domains=('model',)：只应用几何，不创建/删除 action，播放范围不动。"""
-    scene = FakeScene(fps=24, frame_start=1)
-    data = FakeData()
-    payload = _payload(
-        bones=[_bone("bb_root"), _bone("b1", pivot=(0.0, 16.0, 0.0))],
-        cubes=[_cube("c1")],
-        animations=[_animation("A1", bones={
-            "b1": {"rotation": [{"time": 0.0, "value": [90.0, 0.0, 0.0],
-                                   "interpolation": "linear"}],
-                   "position": [], "scale": []}})],
-    )
-    stats, warnings = apply_snapshot(scene, payload, 16.0, data=data,
-                                     domains=("model",))
-    assert stats == {"bones": 1, "cubes": 1, "animations": 0, "deleted": 0}
-    assert warnings == []
-    assert len(data.actions) == 0, "模型域不应用动画 → 不创建 action"
-    empties = [o for o in scene.objects if o.blockblend_id == "b1"]
-    assert len(empties) == 1 and empties[0].animation_data is None
-    assert scene.frame_end == 250, "播放范围调整属动画域，模型域不动"
-
 
 def test_rest_remap_preserves_animation_delta():
     """BB 改 bone pivot 且 bone 有动画：rest 更新时 fcurve 平移，动画 delta 保持。
@@ -907,8 +912,7 @@ def test_rest_remap_preserves_animation_delta():
     # BB 改 pivot → 模型域跟随（不应用动画域）：rest (0,0,2)，fcurve 平移 (0,0,+1)
     payload2 = _payload(
         bones=[_bone("bb_root"), _bone("b1", pivot=(0.0, 32.0, 0.0))])
-    stats, warnings = apply_snapshot(scene, payload2, 16.0, data=data,
-                                     domains=("model",))
+    stats, warnings = apply_snapshot(scene, payload2, 16.0, data=data)
     assert stats["animations"] == 0
     assert tuple(empty.location) == (0.0, 0.0, 2.0)
     assert loc_z.keyframe_points[0].co == (1.0, 2.0), "fcurve 随 rest 平移，delta 保持"
