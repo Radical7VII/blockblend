@@ -448,6 +448,18 @@ def _rebuild_mesh_mc(mesh: Any, obj: Any, cube: Dict[str, Any], scale: float,
         mesh.update()  # bound_box 刷新（CubePolygons.build 采样用）
     except Exception:
         pass
+    # mesh 刚重建为 ±0.5：obj.bound_box 是 object 级缓存，clear_geometry+
+    # from_pydata 不触发 depsgraph reeval，复用路径会残留旧尺寸（非 cube）→
+    # CubePolygons.build solver "is not a cube"（2026-08-06）。检测到旧值
+    # 才刷新（新建路径首次读即正确，零开销）。
+    try:
+        import bpy
+        bb0 = obj.bound_box[0]
+        if (abs(bb0[0] + 0.5) > 1e-6 or abs(bb0[1] + 0.5) > 1e-6
+                or abs(bb0[2] + 0.5) > 1e-6):
+            bpy.context.view_layer.update()
+    except Exception:
+        pass
 
     # 2. UV（变换前采样，mcblend 原版顺序）：缺省面 0 面积（纹理外）
     w, h = float(tex_size[0]), float(tex_size[1])
