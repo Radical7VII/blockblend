@@ -3,12 +3,15 @@ import { BlockBlendServer } from './server.ts';
 import { applier } from './applier.ts';
 import { serializeProject, objectFingerprints, serializeIncremental, projectFingerprint, decidePush } from './snapshot.ts';
 import type { SyncPayload } from './types.ts';
+import { dbg } from './log.ts';
 
 let server: BlockBlendServer | null = null;
 let quietTimer: ReturnType<typeof setTimeout> | null = null;
 let editListener: { delete(): void } | null = null;
 let loadListener: { delete(): void } | null = null;
 let newProjectListener: { delete(): void } | null = null;
+let debugSetting: { delete(): void } | null = null;
+let maxCubesSetting: { delete(): void } | null = null;
 
 // 双向同步 v2（spec 2026-08-04）：BB → BL 推送。
 // 操作完成粒度：Blockbench 事件驱动（源码验证 2026-08-04）：
@@ -26,6 +29,44 @@ let pushBaseline: string | null = null;
 let dirtySince = 0;
 // 上次成功推送的对象指纹表：增量同步 diff 基线（首推空表 → 全量）。
 let sentFps = new Map<string, string>();
+// 推送序号：单调递增，接收端（receiver.py）用它拒绝乱序/重复推送（后改者赢保护）。
+let pushSeq = 0;
+// fetch 在途：去重，避免两次推送并发 POST 乱序到达（receiver 后写者赢 + seq 拒绝）。
+let pushing = false;
+// 在途期间的编辑 → 完成后立即重推最新增量（sentFps 未前移 → 含全部未确认变化）。
+let repushPending = false;
+// 推送失败退避重试（BL 未启动/禁用/apply 失败时基线不动，恢复后自动补发）。
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retryAttempt = 0;
+
+// 单调序号（BB→BL）：localStorage 持久化——插件重载后继续递增。否则 seq 归零后
+// 会被 BL 端 _last_seq（addon 常驻内存不重置）判 stale 全拒，且 BL 已按大序号
+// 前移 → 后续推送永远 stale → 同步静默失效。
+function nextSeq(): number {
+  try {
+    pushSeq = Number(localStorage.getItem('blockblend_seq') ?? '0') || 0;
+  } catch {
+    // 存储不可用：会话内序号（重载后可能被 BL 端拒绝，最坏需重启 BL addon）
+  }
+  pushSeq += 1;
+  try { localStorage.setItem('blockblend_seq', String(pushSeq)); } catch { }
+  return pushSeq;
+}
+
+function scheduleRetry() {
+  if (retryTimer !== null) return;
+  const delay = Math.min(1000 * 2 ** retryAttempt, 10000);
+  retryAttempt += 1;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    pushSnapshot();
+  }, delay);
+}
+
+function clearRetry() {
+  if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; }
+  retryAttempt = 0;
+}
 
 /** 编辑完成/工程切换事件 → 标记脏并安排 500ms 静默后检测。 */
 function markDirty() {
@@ -62,25 +103,61 @@ function detectAndPush() {
   }
 }
 
-function pushSnapshot() {
-  // 增量：只带变化对象（自动同步）；手动「同步到 Blender」走 GET /snapshot 全量，不经过这里
-  const r = serializeIncremental(sentFps);
-  if (!r.ok) return;
-  const body = JSON.stringify(r.payload);
-  fetch(BL_RECEIVER, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body,
-  })
-    .then((res) => {
-      if (res.ok) {
+async function pushSnapshot() {
+  // 在途去重：上一发送未完成时排队（完成后重推最新增量）。
+  // 并发 POST 会被 receiver 后写者赢 + seq 拒绝处理，本地去重更干净。
+  if (pushing) { repushPending = true; return; }
+  pushing = true;
+  try {
+    // 增量：只带变化对象（自动同步）；手动「同步到 Blender」走 GET /snapshot 全量，不经过这里
+    const r = serializeIncremental(sentFps);
+    if (!r.ok) return;
+    r.payload.seq = nextSeq();
+    const body = JSON.stringify(r.payload);
+    const isInc = r.payload.deleted !== undefined;
+    dbg(`[BB→BL] 推送 scene=${r.payload.scene_id} bones=${r.payload.bones.length} cubes=${r.payload.cubes.length} deleted=${(r.payload.deleted ?? []).length} seq=${r.payload.seq} ${isInc ? '增量' : '全量'}`);
+    let res: Response;
+    try {
+      res = await fetch(BL_RECEIVER, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      });
+    } catch {
+      // Blender 接收端未起/端口冲突：退避重试（基线不动 → 重发变化）
+      dbg('[BB→BL] 推送失败（BL 接收端不可达），退避重试');
+      scheduleRetry();
+      return;
+    }
+    if (res.ok) {
+      // 200 + stale：本包序号旧（更更新推送已应用）→ 内容被覆盖，基线不动、不重发
+      // 200 + 非 stale：BL 已应用（receiver 确认语义）→ 增量基线前移
+      let stale = false;
+      try { stale = (await res.json()).stale === true; } catch { }
+      if (stale) {
+        dbg('[BB→BL] 推送 stale（已被更新推送覆盖）');
+      } else {
         sentFps = r.nextFps;             // 增量基线前移
         pushBaseline = projectFingerprint(); // 推送成功 → 基线前移
+        clearRetry();
+        dbg('[BB→BL] 推送成功');
       }
-    })
-    .catch(() => {
-      // Blender 接收端未起/端口冲突：静默跳过，下次变化再试（sentFps 未更新 → 重发变化）
-    });
+    } else {
+      dbg(`[BB→BL] 推送被拒 HTTP ${res.status}，退避重试`);
+      scheduleRetry();
+    }
+  } catch (e) {
+    // 序列化/其他异常：记录并退避重试（不静默丢变化）
+    console.error('[blockblend] 推送失败:', e);
+    scheduleRetry();
+  } finally {
+    pushing = false;
+    if (repushPending) {
+      repushPending = false;
+      // 在途期间有新编辑：立即重推最新增量（sentFps 未前移 → 重发全部未确认变化）
+      pushSnapshot();
+    }
+  }
 }
 
 // BB 端动画通道跳过警告的展示节流（防抖同步会高频触发，避免刷屏）
@@ -109,12 +186,16 @@ BBPlugin.register('blockblend', {
     const port = Number(portRaw ?? 32456);
     server = new BlockBlendServer(net as any, {
       onSync: (p: SyncPayload) => {
+        dbg(`[BL→BB] 收到同步 scene=${p.scene_id} bones=${p.bones.length} cubes=${p.cubes.length} animations=${(p.animations ?? []).length} ${p.deleted !== undefined ? '增量' : '全量'}`);
         const r = applier.apply(p);
         if (r.ok) {
           // 基线重置：本次应用的内容视为已同步，不反向推送（防回环）；
           // 增量基线也重置为当前对象指纹——BL 应用后的内容不再当变化重发
           pushBaseline = projectFingerprint();
           sentFps = objectFingerprints();
+          dbg(`[BL→BB] 应用完成 bones=${r.applied.bones} cubes=${r.applied.cubes}`);
+        } else {
+          dbg(`[BL→BB] 应用失败: ${r.error ?? 'unknown'}`);
         }
         if (r.ok && r.warnings?.length) {
           const now = Date.now();
@@ -143,6 +224,30 @@ BBPlugin.register('blockblend', {
     // BB → BL 变化检测推送（双向同步 v2，事件驱动；无轮询）
     // 事件名源码验证（blockbench/js/undo.js finishEdit → dispatchEvent('finished_edit')）；
     // load_project/new_project 在工程打开/新建时触发（js/io/project.ts）。
+    // 调试日志开关（File > Preferences > Settings > BlockBlend），默认开。
+    // log.ts 的 dbg() 读 Settings.get('blockblend_debug')，无需额外联动。
+    try {
+      debugSetting = new Setting('blockblend_debug', {
+        name: 'BlockBlend 调试日志',
+        type: 'toggle',
+        category: 'BlockBlend',
+        value: true,
+      });
+    } catch {
+      debugSetting = null;
+    }
+    // 调试用：只同步前 N 个 cube（0/空 = 不限）。改值后需重新同步生效。
+    try {
+      maxCubesSetting = new Setting('blockblend_max_cubes', {
+        name: '调试:只同步前N个cube',
+        type: 'number',
+        category: 'BlockBlend',
+        value: 0,
+        min: 0,
+      });
+    } catch {
+      maxCubesSetting = null;
+    }
     pushBaseline = projectFingerprint();
     editListener = Blockbench.on('finished_edit', markDirty);
     loadListener = Blockbench.on('load_project', markDirty);
@@ -155,6 +260,10 @@ BBPlugin.register('blockblend', {
     loadListener = null;
     newProjectListener?.delete();
     newProjectListener = null;
+    debugSetting?.delete();
+    debugSetting = null;
+    maxCubesSetting?.delete();
+    maxCubesSetting = null;
     if (quietTimer !== null) {
       clearTimeout(quietTimer);
       quietTimer = null;

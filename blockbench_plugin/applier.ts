@@ -2,6 +2,7 @@
 /// <reference types="blockbench-types" />
 import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, KeyframePayload, Diff } from './types.ts';
 import { computeDiff, snapshotIndex, type SnapshotIndex } from './diff.ts';
+import { dbg, fmt, maxCubes } from './log.ts';
 
 const ROOT_ID = 'bb_root';
 
@@ -287,7 +288,14 @@ class Applier {
   private applyBones(payload: SyncPayload, diff: Diff, uuidBones: Map<string, Group>) {
     const byId: Record<string, BonePayload> = {};
     for (const b of payload.bones) byId[b.id] = b;
+    // 调试限制模式（只同步前 N 个 cube）：对方全量 payload 不含全部对象，
+    // diff 会把未同步对象当 removed → 跳过一次删除（下轮全量恢复）。
+    const limited = maxCubes() !== null;
     for (const id of diff.bones.removed) {
+      if (limited) {
+        dbg(`[BL→BB] 调试限制：跳过 bone 删除 ${id}`);
+        continue;
+      }
       if (id !== ROOT_ID) {
         // remove(false)：不连带删除 children（cube 可能还在 payload 里重挂
         // 到其他 bone/根；连带删掉后 updateCube 需重建，浪费且易丢失）
@@ -313,10 +321,12 @@ class Applier {
         // parent 可能为 undefined（顶层 bone 无父 Group）：显式 'root' 走 BB 标准路径
         g.addTo(parent ?? 'root', 0);
         g.init();
+        dbg(`[BL→BB] 新建 bone ${b.name}(${b.id}) pivot=${fmt(b.pivot)} rot=${fmt(b.rotation)} parent=${b.parent ?? 'root'}`);
       } else {
         g.name = b.name;
         g.origin = [...b.pivot] as [number, number, number];
         g.rotation = [...b.rotation] as [number, number, number];
+        dbg(`[BL→BB] 复用 bone ${b.name}(${b.id}) pivot=${fmt(b.pivot)} rot=${fmt(b.rotation)} parent=${b.parent ?? 'root'}`);
       }
       this.boneNodes[b.id] = g;
       this.boneIds.set(g, b.id);
@@ -337,7 +347,12 @@ class Applier {
   }
 
   private applyCubes(diff: Diff, uuidCubes: Map<string, Cube>) {
+    const limited = maxCubes() !== null;
     for (const id of diff.cubes.removed) {
+      if (limited) {
+        dbg(`[BL→BB] 调试限制：跳过 cube 删除 ${id}`);
+        continue;
+      }
       const cube = this.cubeNodes[id];
       if (cube) { cube.remove(); this.cubeIds.delete(cube); }
       delete this.cubeNodes[id];
@@ -439,6 +454,7 @@ class Applier {
     cube.init();
     this.cubeNodes[c.id] = cube;
     this.cubeIds.set(cube, c.id);
+    dbg(`[BL→BB] 新建 cube ${c.name}(${c.id}) origin=${fmt(c.origin)} size=${fmt(c.size)} pivot=${fmt(c.pivot)} rot=${fmt(c.rotation)} bone=${c.bone}`);
   }
 
   private updateCube(c: CubePayload) {
@@ -458,6 +474,7 @@ class Applier {
     // 无条件校正挂载：bone 删除后 cube 可能被连带脱离 Outliner，必须恢复
     const target = want ?? 'root';
     if (cube.parent !== target) cube.addTo(target, 0);
+    dbg(`[BL→BB] 更新 cube ${c.name}(${c.id}) origin=${fmt(c.origin)} size=${fmt(c.size)} pivot=${fmt(c.pivot)} rot=${fmt(c.rotation)} bone=${c.bone}`);
   }
 }
 

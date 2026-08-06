@@ -6,6 +6,7 @@
 import uuid
 from typing import Any, Dict, List, Sequence, Tuple
 from . import coord
+from . import debuglog
 
 BB_ROOT = "bb_root"
 
@@ -380,12 +381,29 @@ def _matrix_sig(mw: Any) -> tuple:
         return ()
 
 
+def _bbox_sig(obj: Any) -> tuple:
+    """bound_box 角点签名：角点相对 pivot 的偏移（BB 坐标 min 角）。
+
+    mesh 顶点编辑（BB 推来的非中心 pivot 角点）不改变 matrix/dims，只有
+    bound_box 能捕捉 → 必须进几何指纹，否则缓存复用旧 origin，
+    把 BB 的角点编辑当「无变化」漏同步。无 bound_box（离线 fake）→ ()。
+    """
+    bb = getattr(obj, "bound_box", None)
+    if bb is None:
+        return ()
+    try:
+        pts = [coord.to_bb_vec(v) for v in bb]
+        return tuple(round(min(float(p[i]) for p in pts), 4) for i in range(3))
+    except Exception:
+        return ()
+
+
 def _obj_sig(obj: Any) -> tuple:
     """对象级几何指纹:覆盖 serialize_scene 中该对象的所有输出依赖。
 
     矩阵变化(location/rotation/scale)、dimensions(mesh 编辑)、name/id/
-    父链、对象集合都影响 bones/cubes 输出,全部进指纹。无副作用(除 _obj_id
-    首次写回,与输出路径一致且幂等)。
+    父链、对象集合、bound_box 角点(角点相对 pivot 偏移)都影响 bones/cubes
+    输出,全部进指纹。无副作用(除 _obj_id 首次写回,与输出路径一致且幂等)。
     """
     otype = getattr(obj, "type", None)
     mw = getattr(obj, "matrix_world", None)
@@ -398,6 +416,7 @@ def _obj_sig(obj: Any) -> tuple:
         _obj_id(anc) if anc is not None else None,
         _matrix_sig(mw),
         tuple(float(v) for v in dims) if dims is not None else (),
+        _bbox_sig(obj) if otype == 'MESH' else (),
     )
 
 
@@ -420,10 +439,14 @@ def _scene_id(scene: Any, fallback: str) -> str:
 
 
 def _geom_fingerprint(objects: Any, scene_id: str, scale: float) -> tuple:
-    """几何输出指纹：scene_id（进 payload）+ 缩放 + 全部相关对象的签名。"""
+    """几何输出指纹：scene_id（进 payload）+ 缩放 + 全部相关对象的签名。
+
+    含 max_cubes 调试限制：改限制后缓存必须失效，否则复用旧全量 payload。
+    """
     return (
         scene_id,
         float(scale),
+        debuglog.max_cubes(),
         tuple(_obj_sig(o) for o in objects
               if getattr(o, "type", None) in ('EMPTY', 'MESH')),
     )
@@ -481,15 +504,23 @@ def _serialize_bones_cubes(objects: Any, scale: float):
         _, e, _ = _local_matrix_parts(obj, parent_empty)
         rot = coord.rotation_from_xzy_euler(e)
         parent_id = _obj_id(parent_empty) if parent_empty is not None else BB_ROOT
+        bid = _obj_id(obj)
         bones.append({
-            "id": _obj_id(obj), "name": obj.name,
+            "id": bid, "name": obj.name,
             "parent": parent_id, "pivot": pivot, "rotation": rot,
         })
+        debuglog.log(f"[BL→BB] bone {obj.name}({bid}) "
+                     f"pivot={debuglog.fmt(pivot)} rot={debuglog.fmt(rot)} "
+                     f"parent={parent_id}")
 
     # 第二遍:收集 mesh → cube
+    max_cubes = debuglog.max_cubes()
     for obj in objects:
         if not _is_mesh(obj):
             continue
+        if max_cubes is not None and len(cubes) >= max_cubes:
+            debuglog.log(f"[BL→BB] 调试限制：只同步前 {max_cubes} 个 cube，跳过 {obj.name}")
+            break
         bone_empty = _find_empty_ancestor(obj)
         # pivot/origin 模型坐标(相对模型根、未旋转);rotation 相对父(局部)
         wt = _model_position(obj, bone_empty, scale)
@@ -498,13 +529,27 @@ def _serialize_bones_cubes(objects: Any, scale: float):
         _, e, _ = _local_matrix_parts(obj, bone_empty)
         rot = coord.rotation_from_xzy_euler(e)
         size = coord.cube_size_from_dims(d, scale)
-        origin = coord.cube_origin_from_pivot_size(pivot, size)
+        # origin = 实际角点（bound_box 反推，pivot 非中心时无损）；
+        # 无 bound_box（离线 fake/异常对象）回退 pivot−size/2（旧公式）。
+        bb = getattr(obj, "bound_box", None)
+        if bb is not None:
+            try:
+                origin = coord.cube_origin_from_bbox(bb, pivot, scale)
+            except Exception:
+                origin = coord.cube_origin_from_pivot_size(pivot, size)
+        else:
+            origin = coord.cube_origin_from_pivot_size(pivot, size)
         bone_id = _obj_id(bone_empty) if bone_empty is not None else BB_ROOT
+        cid = _obj_id(obj)
         cubes.append({
-            "id": _obj_id(obj), "name": obj.name, "bone": bone_id,
+            "id": cid, "name": obj.name, "bone": bone_id,
             "origin": origin, "size": size, "pivot": pivot,
             "rotation": rot, "inflate": 0.0,
         })
+        debuglog.log(f"[BL→BB] cube {obj.name}({cid}) "
+                     f"origin={debuglog.fmt(origin)} size={debuglog.fmt(size)} "
+                     f"pivot={debuglog.fmt(pivot)} rot={debuglog.fmt(rot)} "
+                     f"bone={bone_id}")
     return bones, cubes
 
 

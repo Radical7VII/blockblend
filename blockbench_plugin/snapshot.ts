@@ -2,6 +2,7 @@
 import { applier } from './applier.ts';
 import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, BoneChannel, KeyframePayload } from './types.ts';
 import { fnv1a } from './diff.ts';
+import { dbg, fmt, maxCubes } from './log.ts';
 
 // 双向同步 v2 变化检测：静默窗口（编辑停止多久后推送）。与 index.ts 共用。
 export const QUIET_MS = 500;
@@ -87,9 +88,11 @@ function extractChannel(kfs: _Keyframe[]): KeyframePayload[] {
   const out: KeyframePayload[] = [];
   for (const kf of kfs ?? []) {
     const raw = [kf.get('x'), kf.get('y'), kf.get('z')];
-    // 任一轴是字符串（molang 表达式）→ 整帧跳过
-    if (raw.some((v) => typeof v === 'string')) continue;
+    // 任一轴是字符串（molang 表达式）/缺失/非数值 → 整帧跳过
+    // （与 objectFingerprints 的过滤一致：指纹与 payload 内容对齐）
+    if (raw.some((v) => typeof v === 'string' || v === undefined || v === null)) continue;
     const num = raw.map((v) => Number(v));
+    if (!num.every((v) => Number.isFinite(v))) continue;
     out.push({
       time: kf.time,
       value: [num[0] || 0, num[1] || 0, num[2] || 0],
@@ -124,8 +127,9 @@ export function objectFingerprints(): Map<string, string> {
         } else if (n.type === 'cube') {
           const c = n as Cube;
           const id = applier.getCubeId(c) ?? c.uuid;
+          const stretch = (c.stretch ?? [1, 1, 1]).join(',');
           out.set(`c:${id}`, fnv1a(
-            `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${parentBoneId}`));
+            `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${parentBoneId}`));
           if ((c as Cube).children?.length) walk((c as Cube).children, parentBoneId);
         }
       }
@@ -140,9 +144,11 @@ export function objectFingerprints(): Map<string, string> {
         if (typeof at.getGroup !== 'function') continue;
         for (const ch of ['rotations', 'position', 'scale'] as const) {
           for (const k of ((at as any)?.[ch] ?? []) as _Keyframe[]) {
-            // molang 字符串值不参与（与 extractChannel 一致：跳过不可序列化帧）
+            // molang 字符串/缺失轴不参与（与 extractChannel 一致：
+            // 跳不可序列化帧，指纹与 payload 内容对齐，防多余回声推送）
             const raw = [k.get('x'), k.get('y'), k.get('z')];
-            if (raw.some((v) => typeof v === 'string')) continue;
+            if (raw.some((v) => typeof v === 'string' || v === undefined || v === null)) continue;
+            if (!raw.every((v) => Number.isFinite(Number(v)))) continue;
             kfParts.push(`${ch}:${k.time}:${raw.join(',')}:${k.interpolation}`);
           }
         }
@@ -221,6 +227,10 @@ function serializeAll():
 
   // 递归遍历 outliner:group → bone,cube → mesh;locator/texture_mesh/null_object/mesh 跳过。
   // cube 若有 children 也以同 boneId 递归(防御)。
+  // 调试限制：只序列化前 N 个 cube（bones 保留全部，父链完整）。
+  // 仅影响本次 payload 内容；接收端配合跳过差集删除（见 applier/importer）。
+  const limitCubes = maxCubes();
+  let cubeCount = 0;
   const walk = (nodes: OutlinerNode[], parentBoneId: string) => {
     for (const node of nodes) {
       if (node.type === 'group') {
@@ -233,9 +243,17 @@ function serializeAll():
           pivot: [...g.origin] as [number, number, number],
           rotation: [...g.rotation] as [number, number, number],
         });
+        dbg(`[BB→BL] bone ${g.name}(${id}) pivot=${fmt(g.origin)} rot=${fmt(g.rotation)} parent=${parentBoneId}`);
         if (g.children?.length) walk(g.children, id);
       } else if (node.type === 'cube') {
         const c = node as Cube;
+        if (limitCubes !== null && cubeCount >= limitCubes) {
+          dbg(`[BB→BL] 调试限制：只同步前 ${limitCubes} 个 cube，跳过 ${c.name}`);
+          // cube 的 children 仍递归（防御），父链不受影响
+          if (c.children?.length) walk(c.children, parentBoneId);
+          continue;
+        }
+        cubeCount++;
         const id = applier.getCubeId(c) ?? c.uuid;
         const tex = resolveTexture(c.texture, c.faces);
         let uv: CubePayload['uv'] = null;
@@ -252,17 +270,38 @@ function serializeAll():
             }
           }
         }
+        // 与 Blockbench 源码 adjustFromAndToForInflateAndStretch（cube.js）
+        // 一致：显示盒 = center ± (halfSize + inflate)·stretch。
+        // stretch 恒 1 时退化为 [from−inflate, to+inflate]；
+        // stretch ≠ 1（高级属性）时只有这条通用公式正确。
+        const stretch = c.stretch ?? [1, 1, 1];
+        const half: [number, number, number] = [
+          (c.to[0] - c.from[0]) / 2,
+          (c.to[1] - c.from[1]) / 2,
+          (c.to[2] - c.from[2]) / 2,
+        ];
+        const center: [number, number, number] = [
+          c.from[0] + half[0],
+          c.from[1] + half[1],
+          c.from[2] + half[2],
+        ];
+        const gorigin: [number, number, number] = [
+          center[0] - (half[0] + c.inflate) * stretch[0],
+          center[1] - (half[1] + c.inflate) * stretch[1],
+          center[2] - (half[2] + c.inflate) * stretch[2],
+        ];
+        const gsize: [number, number, number] = [
+          2 * (half[0] + c.inflate) * stretch[0],
+          2 * (half[1] + c.inflate) * stretch[1],
+          2 * (half[2] + c.inflate) * stretch[2],
+        ];
         cubes.push({
           id,
           name: c.name,
           bone: parentBoneId,
           // inflate 烘焙进 origin/size 后恒发 0
-          origin: [c.from[0] - c.inflate, c.from[1] - c.inflate, c.from[2] - c.inflate],
-          size: [
-            c.to[0] - c.from[0] + 2 * c.inflate,
-            c.to[1] - c.from[1] + 2 * c.inflate,
-            c.to[2] - c.from[2] + 2 * c.inflate,
-          ],
+          origin: gorigin,
+          size: gsize,
           pivot: [...c.origin] as [number, number, number],
           rotation: [...c.rotation] as [number, number, number],
           inflate: 0,
@@ -270,6 +309,7 @@ function serializeAll():
           texture: tex ? tex.name : null,
           texture_size: tex ? [tex.width, tex.height] : null,
         });
+        dbg(`[BB→BL] cube ${c.name}(${id}) origin=${fmt(gorigin)} size=${fmt(gsize)} pivot=${fmt(c.origin)} rot=${fmt(c.rotation)} bone=${parentBoneId}`);
         if (c.children?.length) walk(c.children, parentBoneId);
       }
     }

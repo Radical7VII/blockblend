@@ -169,13 +169,16 @@ class FakeMatrix:
 
 
 class FakeObj:
-    def __init__(self, name, uuid, otype, matrix, dims=(1.0, 1.0, 1.0), parent=None):
+    def __init__(self, name, uuid, otype, matrix, dims=(1.0, 1.0, 1.0), parent=None,
+                 bound_box=None):
         self.name = name
         self.blockblend_id = uuid   # _obj_id 优先读此属性
         self.type = otype
         self.matrix_world = matrix
         self.dimensions = dims
         self.parent = parent
+        # 对象空间 8 角（mesh 顶点 = 角点 − pivot）；None = 无（回退 pivot−size/2）
+        self.bound_box = bound_box
 
     def as_pointer(self):
         """模拟 bpy 对象指针（会话内稳定标识的回退路径）。"""
@@ -291,6 +294,81 @@ def test_single_cube_at_origin():
     assert c["size"] == [1.0, 1.0, 1.0]
     assert c["origin"] == [-0.5, -0.5, -0.5]
     assert c["pivot"] == [0.0, 0.0, 0.0]
+
+
+def test_serialize_cube_origin_from_bbox():
+    # 非中心 pivot（skill 乒乓例）：BB 角点 [0,8,-4]、pivot [4,16,0]、size 8。
+    # BL 对象 location = to_bl_vec(pivot) = (-4,0,16)；mesh 顶点 = 角点−pivot，
+    # 映射回 BL 空间后 bound_box = [-4,-4,-8] .. [4,4,0]。
+    bbox = [
+        [4.0, -4.0, -8.0], [-4.0, -4.0, -8.0], [4.0, 4.0, -8.0], [-4.0, 4.0, -8.0],
+        [4.0, -4.0, 0.0], [-4.0, -4.0, 0.0], [4.0, 4.0, 0.0], [-4.0, 4.0, 0.0],
+    ]
+    cube = FakeObj("Cube", "u1", 'MESH', FakeMatrix((-4.0, 0.0, 16.0)),
+                   dims=(8.0, 8.0, 8.0), bound_box=bbox)
+    scene = {"objects": [cube], "name": "x"}
+    payload = serialize_scene(scene, scale=1.0)
+    c = payload["cubes"][0]
+    assert c["pivot"] == [4.0, 16.0, 0.0]
+    # 旧公式 pivot−size/2 = [0,12,-4]（Y 偏 4，乒乓根因）；反推还原真实角点
+    assert c["origin"] == [0.0, 8.0, -4.0]
+    assert c["size"] == [8.0, 8.0, 8.0]
+
+
+def test_serialize_cube_origin_fallback_without_bbox():
+    # 无 bound_box（离线 fake/异常对象）→ 回退 pivot−size/2（旧行为，不崩）
+    cube = FakeObj("Cube", "u1", 'MESH', FakeMatrix((4.0, 0.0, 0.0)), dims=(2.0, 2.0, 2.0))
+    scene = {"objects": [cube], "name": "x"}
+    c = serialize_scene(scene, scale=1.0)["cubes"][0]
+    assert c["pivot"] == [-4.0, 0.0, 0.0]  # to_bb_vec(4,0,0)
+    assert c["origin"] == [-5.0, -1.0, -1.0]  # pivot − size/2
+
+
+def test_geom_cache_key_includes_max_cubes(monkeypatch):
+    # 调试限制变化必须使几何指纹失效，否则缓存复用旧全量 payload
+    import blender_addon.debuglog as dl
+    from blender_addon.serializer import _geom_fingerprint
+    cube = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)), dims=(1.0, 1.0, 1.0))
+    scene = {"objects": [cube], "name": "x"}
+    monkeypatch.setattr(dl, "max_cubes", lambda: None)
+    fp_full = _geom_fingerprint(scene["objects"], "x", 1.0)
+    monkeypatch.setattr(dl, "max_cubes", lambda: 1)
+    fp_limited = _geom_fingerprint(scene["objects"], "x", 1.0)
+    assert fp_full != fp_limited
+
+
+def test_serialize_respects_max_cubes(monkeypatch):
+    # 调试限制：只序列化前 N 个 cube（bones 保留）
+    import blender_addon.debuglog as dl
+    cube1 = FakeObj("A", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)), dims=(1.0, 1.0, 1.0))
+    cube2 = FakeObj("B", "u2", 'MESH', FakeMatrix((2.0, 0.0, 0.0)), dims=(1.0, 1.0, 1.0))
+    scene = {"objects": [cube1, cube2], "name": "x"}
+    monkeypatch.setattr(dl, "max_cubes", lambda: 1)
+    payload = serialize_scene(scene, scale=1.0)
+    assert len(payload["cubes"]) == 1
+    assert payload["cubes"][0]["id"] == "u1"
+
+
+def test_geom_cache_invalidates_on_bbox_corner_change():
+    # 角点相对 pivot 的偏移变化（BB 推来非中心 pivot 后 apply）不改变 matrix/dims，
+    # 但改变 origin 输出 → 几何指纹必须失效，否则缓存复用旧 payload（漏同步）。
+    from blender_addon.serializer import _geom_fingerprint
+    bbox_a = [
+        [4.0, -4.0, -8.0], [-4.0, -4.0, -8.0], [4.0, 4.0, -8.0], [-4.0, 4.0, -8.0],
+        [4.0, -4.0, 0.0], [-4.0, -4.0, 0.0], [4.0, 4.0, 0.0], [-4.0, 4.0, 0.0],
+    ]
+    bbox_b = [
+        [3.0, -4.0, -8.0], [-5.0, -4.0, -8.0], [3.0, 4.0, -8.0], [-5.0, 4.0, -8.0],
+        [3.0, -4.0, 0.0], [-5.0, -4.0, 0.0], [3.0, 4.0, 0.0], [-5.0, 4.0, 0.0],
+    ]
+    def cube(bb):
+        return FakeObj("Cube", "u1", 'MESH', FakeMatrix((-4.0, 0.0, 16.0)),
+                       dims=(8.0, 8.0, 8.0), bound_box=bb)
+    scene = {"objects": [cube(bbox_a)], "name": "x"}
+    fp_a = _geom_fingerprint(scene["objects"], "x", 1.0)
+    scene2 = {"objects": [cube(bbox_b)], "name": "x"}
+    fp_b = _geom_fingerprint(scene2["objects"], "x", 1.0)
+    assert fp_a != fp_b
 
 
 def test_cube_parented_to_empty_uses_empty_bone():

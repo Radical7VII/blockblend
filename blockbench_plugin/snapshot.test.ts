@@ -31,6 +31,7 @@ class MockCube {
   origin: [number, number, number];
   rotation: [number, number, number];
   inflate: number;
+  stretch?: [number, number, number];
   texture: any;
   faces: any;
   constructor(opts: any = {}) {
@@ -42,6 +43,7 @@ class MockCube {
     this.origin = opts.origin ?? [0, 0, 0];
     this.rotation = opts.rotation ?? [0, 0, 0];
     this.inflate = opts.inflate ?? 0;
+    if (opts.stretch !== undefined) this.stretch = opts.stretch;
     this.texture = opts.texture ?? false;
     this.faces = opts.faces ?? undefined;
   }
@@ -201,6 +203,43 @@ test('cube inflate 烘焙进 origin/size', () => {
   assert.deepEqual(c.size, [12, 12, 12]);
   assert.equal(c.inflate, 0, 'inflate 恒发 0');
   assert.deepEqual(c.pivot, [0, 4, 0]);
+});
+
+test('cube stretch 参与 origin/size（BB 源码 adjustFromAndToForInflateAndStretch）', () => {
+  reset();
+  // 无 inflate、stretch [2,1,1]：盒中心 [4,4,4]（from 0,0,0 / to 8,8,8）
+  // 显示盒 = center ± half·stretch → from' = 4−4·2 = −4（x 轴翻倍）
+  Outliner.root = [
+    new MockCube({ from: [0, 0, 0], to: [8, 8, 8], stretch: [2, 1, 1], origin: [0, 4, 0], rotation: [0, 0, 0] }),
+  ];
+  const c = (serializeProject() as { ok: true; payload: any }).payload.cubes[0];
+  assert.deepEqual(c.origin, [-4, 0, 0]);
+  assert.deepEqual(c.size, [16, 8, 8]);
+  assert.equal(c.inflate, 0);
+});
+
+test('cube stretch + inflate 组合（BB 源码同式）', () => {
+  reset();
+  // half=4, inflate=2, stretch x=2：x 半宽 = (4+2)·2 = 12 → 盒 x 跨 [4−12, 4+12]
+  Outliner.root = [
+    new MockCube({ from: [0, 0, 0], to: [8, 8, 8], inflate: 2, stretch: [2, 1, 1], origin: [0, 4, 0], rotation: [0, 0, 0] }),
+  ];
+  const c = (serializeProject() as { ok: true; payload: any }).payload.cubes[0];
+  assert.deepEqual(c.origin, [-8, -2, -2]);
+  assert.deepEqual(c.size, [24, 12, 12]);
+  assert.equal(c.inflate, 0);
+});
+
+test('stretch 变化改变对象指纹', () => {
+  const fp = (stretch?: [number, number, number]) => {
+    reset();
+    Outliner.root = [
+      new MockCube({ from: [0, 0, 0], to: [8, 8, 8], stretch, origin: [0, 4, 0], rotation: [0, 0, 0] }),
+    ];
+    return [...objectFingerprints().values()][0];
+  };
+  assert.equal(fp(), fp([1, 1, 1]), 'undefined ≡ 默认 stretch [1,1,1]');
+  assert.notEqual(fp(), fp([2, 1, 1]), 'stretch 变化必须使指纹变化（否则增量同步漏推）');
 });
 
 test('cube 带纹理 → 六面 uv 矩形 + 材质名 + 纹理尺寸', () => {

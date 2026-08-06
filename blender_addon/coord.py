@@ -66,8 +66,30 @@ def cube_size_from_dims(dims: Vec3, scale: float) -> List[float]:
 
 
 def cube_origin_from_pivot_size(pivot: Vec3, size: Vec3) -> List[float]:
-    """BB cube 最小角点 = pivot - size/2。"""
+    """BB cube 最小角点 = pivot - size/2（仅当 pivot 在盒子中心时正确）。
+
+    保留作 bound_box 反推不可用时的回退（离线测试/异常对象）。
+    """
     return [pivot[i] - size[i] / 2.0 for i in range(3)]
+
+
+def cube_origin_from_bbox(bbox_bl: Sequence[Sequence[float]],
+                          pivot: Vec3, scale: float = 1.0) -> List[float]:
+    """BB cube 最小角点（模型坐标）从 Blender bound_box 反推。
+
+    Blender 端 mesh 顶点 = 角点 − pivot（对象空间，obj 原点在 pivot 处），
+    因此 bound_box（对象空间 8 角）直接编码角点相对 pivot 的偏移。
+    反推：8 顶点全映射回 BB 方向后逐轴取 min（不能先取 BL 最小角再映射——
+    to_bb_vec 翻 X，BL 最小角不是 BB 最小角），origin = pivot + min·scale。
+
+    与 cube_origin_from_pivot_size 的区别：pivot 不在盒子中心（BB 允许任意
+    拖动 pivot）时，pivot−size/2 会改写角点 → 双向同步乒乓（round-trip
+    不收敛）。bound_box 反推无损还原实际角点。
+    """
+    rel = [to_bb_vec(v) for v in bbox_bl]
+    mn = [min(float(p[i]) for p in rel) for i in range(3)]
+    s = float(scale)
+    return [float(pivot[i]) + mn[i] * s for i in range(3)]
 
 
 def rotation_delta_near(pose_deg: Vec3, rest_deg: Vec3) -> List[float]:

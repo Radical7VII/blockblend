@@ -11,6 +11,7 @@ from datetime import datetime
 from .serializer import serialize_scene
 from .client import SyncClient, next_retry_delay
 from .coord import payload_fingerprint
+from . import debuglog
 
 _timer = None
 _dirty = False
@@ -166,7 +167,9 @@ def _timer_callback():
         _timer = None
         return None
     # 方向感知：内容与最后确认（BB 推来并 apply 后）一致 = 回声 → 不推
-    if payload_fingerprint(payload) == _last_acked_fp:
+    fp = payload_fingerprint(payload)
+    if fp == _last_acked_fp:
+        debuglog.log(f"[BL→BB] 回声/幂等，跳过推送 fp={fp[:8]}")
         _timer = None
         return None
     # 动画域推送时清理插件管理的孤儿 action（无引用 + 有 blockblend_id）
@@ -175,10 +178,17 @@ def _timer_callback():
         prune_orphan_actions()
     except Exception:
         pass
-    global _outgoing_fp
     port = _port()
-    _start_send(payload, port)
-    _outgoing_fp = payload_fingerprint(payload)
+    if not _start_send(payload, port):
+        # 竞争窗口（_sending 刚置 True）：本次序列化结果不发送。
+        # 保留 _dirty 让 _update_ui 完成后补发——在途 payload 不含本次变更，
+        # 直接丢弃会永久丢失这些编辑。
+        _dirty = True
+        _timer = None
+        return None
+    debuglog.log(f"[BL→BB] 推送 scene={payload.get('scene_id')} "
+                 f"bones={len(payload.get('bones') or [])} cubes={len(payload.get('cubes') or [])} "
+                 f"animations={len(payload.get('animations') or [])} fp={fp[:8]}")
     # 短周期再跑一次，把期间产生的新变更吃掉
     return max(0.001, _debounce_ms() / 1000.0)
 
@@ -189,11 +199,16 @@ def _start_send(payload, port) -> bool:
     全量快照幂等，跳过不会丢数据：被跳过的变更已在 _dirty 里，
     depsgraph 事件会重新注册 timer 补发。避免快速编辑时多个全量
     快照并发 POST（独立连接不保序，旧快照后到会在 BB 端闪回）。
+
+    _outgoing_fp 在这里统一设置（所有发送入口：防抖/重试/立即同步），
+    在途时不覆盖——_update_ui 成功时用它前移 ack 基线，若入口漏设会
+    把基线前移到旧值/None（回声推回或漏推，见 sync_now/_retry_callback）。
     """
-    global _sending
+    global _sending, _outgoing_fp
     if _sending:
         return False
     _sending = True
+    _outgoing_fp = payload_fingerprint(payload)
     threading.Thread(target=_send, args=(payload, port), daemon=True).start()
     return True
 
@@ -219,6 +234,7 @@ def _send(payload, port):
             s.blockblend_status = "已连接"
             s.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
             s.blockblend_last_error = ""
+            debuglog.log(f"[BL→BB] 推送成功 fp={_outgoing_fp[:8] if _outgoing_fp else '?'}")
             # 推送成功 → ack 基线前移（本内容已确认；失败重试基线不动，重发不丢）
             global _last_acked_fp
             _last_acked_fp = _outgoing_fp

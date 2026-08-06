@@ -16,6 +16,7 @@
 import math
 from typing import Any, Dict, List, Tuple
 from . import coord
+from . import debuglog
 from .serializer import BB_ROOT, _apply_rot_inv
 
 # Blockbench 插值 → Blender fcurve 插值
@@ -258,6 +259,9 @@ def _upsert_bone(scene: Any, data: Any, bone: Dict[str, Any], scale: float) -> A
         # 检测必须用记录值而非被驱动的属性）
         empty["blockblend_rest_loc"] = tuple(empty.location)
         empty["blockblend_rest_rot"] = tuple(empty.rotation_euler)
+        debuglog.log(f"[BB→BL] 新建 bone {bone['name']}({bid}) "
+                     f"pivot={debuglog.fmt(bone['pivot'])} rot={debuglog.fmt(bone['rotation'])} → "
+                     f"loc={debuglog.fmt(empty.location)} euler={debuglog.fmt(empty.rotation_euler)} (XZY)")
     else:
         empty = existing
         empty.rotation_mode = 'XZY'
@@ -274,6 +278,10 @@ def _upsert_bone(scene: Any, data: Any, bone: Dict[str, Any], scale: float) -> A
             empty["blockblend_rest_rot"] = tuple(new_rot)
         if empty.name != bone["name"]:
             empty.name = bone["name"]
+        debuglog.log(f"[BB→BL] 复用 bone {bone['name']}({bid}) "
+                     f"pivot={debuglog.fmt(bone['pivot'])} rot={debuglog.fmt(bone['rotation'])} → "
+                     f"loc={debuglog.fmt(empty.location)} euler={debuglog.fmt(empty.rotation_euler)} "
+                     f"(XZY, rest_changed={rest_changed})")
     # mcblend 风格：bone 用 SPHERE 空对象显示（球体，可见性直观）
     try:
         empty.empty_display_type = 'SPHERE'
@@ -362,6 +370,9 @@ def _parent_bone(obj: Any, parent: Any, abs_loc: Tuple,
     if parent is None:
         _set_rest_location(obj, abs_loc)
         obj.parent = None
+        debuglog.log(f"[BB→BL] parent {getattr(obj, 'name', '?')}"
+                     f"({getattr(obj, 'type', '?')}, {getattr(obj, 'blockblend_id', '?')}) → 根 "
+                     f"abs_loc={debuglog.fmt(abs_loc)}")
         return
     new_loc = tuple(abs_loc[i] - parent_abs_loc[i] for i in range(3))
     _set_rest_location(obj, new_loc)
@@ -371,6 +382,11 @@ def _parent_bone(obj: Any, parent: Any, abs_loc: Tuple,
         obj.matrix_parent_inverse = mathutils.Matrix.Identity(4)
     except Exception:
         pass
+    debuglog.log(f"[BB→BL] parent {getattr(obj, 'name', '?')}"
+                 f"({getattr(obj, 'type', '?')}, {getattr(obj, 'blockblend_id', '?')}) → "
+                 f"{getattr(parent, 'name', '?')} "
+                 f"abs_loc={debuglog.fmt(abs_loc)} parent_abs={debuglog.fmt(parent_abs_loc)} "
+                 f"loc={debuglog.fmt(new_loc)}")
 
 
 def _set_rest_location(obj: Any, new_loc: Tuple) -> None:
@@ -632,6 +648,10 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
         _rebuild_mesh(mesh, obj, cube, scale)
         _apply_material(data, mesh, cube)
         mesh.name = cube["name"]
+        debuglog.log(f"[BB→BL] 新建 cube {cube['name']}({cid}) "
+                     f"origin={debuglog.fmt(cube['origin'])} size={debuglog.fmt(cube['size'])} "
+                     f"pivot={debuglog.fmt(cube['pivot'])} rot={debuglog.fmt(cube['rotation'])} → "
+                     f"loc={debuglog.fmt(obj.location)} euler={debuglog.fmt(obj.rotation_euler)} (XZY)")
     else:
         obj = existing
         mesh = obj.data
@@ -670,6 +690,11 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
             mesh.name = cube["name"]
             _rebuild_mesh(mesh, obj, cube, scale)
             _apply_material(data, mesh, cube)
+        debuglog.log(f"[BB→BL] 复用 cube {cube['name']}({cid}) "
+                     f"origin={debuglog.fmt(cube['origin'])} size={debuglog.fmt(cube['size'])} "
+                     f"pivot={debuglog.fmt(cube['pivot'])} rot={debuglog.fmt(cube['rotation'])} → "
+                     f"loc={debuglog.fmt(obj.location)} euler={debuglog.fmt(obj.rotation_euler)} "
+                     f"(XZY, geom_same={geom_same})")
     return obj
 
 
@@ -864,7 +889,14 @@ def _apply_animations(scene: Any, data: Any, animations: List[Dict[str, Any]],
             ad = getattr(empty, "animation_data", None)
             existing_action = getattr(ad, "action", None) if ad is not None else None
             if existing_action is not None and _get_action_id(existing_action) != aid:
-                warnings.append(f"动画 {anim_name}: bone {bone_id} 已有用户 action，跳过")
+                # Blender 单对象一 action：第二个同步动画对同一 bone 的通道被跳过。
+                # 区分两种情况，避免「已有用户 action」误导（可能是上一个同步动画的 action）
+                if _get_action_id(existing_action):
+                    warnings.append(
+                        f"动画 {anim_name}: bone {bone_id} 已被另一个同步动画占用"
+                        f"（Blender 单对象单 action 限制），跳过通道")
+                else:
+                    warnings.append(f"动画 {anim_name}: bone {bone_id} 已有用户自建 action，跳过")
                 continue
             if action is None:
                 action = _find_or_create_action(data, anim)
@@ -960,10 +992,15 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
 
     # 5. 删除：全量 = blockblend_id 非空且不在新 payload 的对象（子先于父）；
     #    增量 = 只删 deleted 显式列出的 id（不碰 payload 外的对象）
+    #    调试限制模式（max_cubes>0）：跳过全量差集删除——对方只发了前 N 个
+    #    cube，差集会把未同步的 cube 当 stale 误删。增量显式删除仍执行。
     if is_incremental:
         stats["deleted"] = _delete_named_objects(scene, data, set(deleted or []))
-    else:
+    elif debuglog.max_cubes() is None:
         stats["deleted"] = _delete_stale_objects(scene, data, keep_ids)
+    else:
+        debuglog.log("[BB→BL] 调试限制：跳过全量差集删除（仅更新 payload 内对象）")
+        stats["deleted"] = 0
 
     # 增量：动画删除（全量对账时由 BB 端不再发送 + BL 端 prune 兜底，此处不处理）
     if is_incremental:

@@ -14,15 +14,23 @@ import json
 import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from . import debuglog
 
 RECEIVER_PORT = 32457
 POLL_INTERVAL = 0.2  # 秒，主线程消费缓冲的间隔
+# 新客户端（带 seq）等待 apply 确认的超时秒数：超过视为失败，发送端退避重试。
+# 本地 apply（几何+动画）一般 <1s；8s 覆盖超大 payload 的 UV 求解，同时
+# 保证失败可被感知（超时 → 500 → BB 端基线不动、重发）。
+APPLY_CONFIRM_TIMEOUT = 8.0
 
-_pending = None       # (payload|None, error|None)，接收线程写，主线程消费
+# 接收缓冲。带 seq 的推送：主线程 apply 完成后经 event 通知 handler 线程
+# 回 200/500（确认语义，见 do_POST）。(payload, seq, event, holder)
+_pending = None
+_pending_lock = threading.Lock()  # 保护 _pending 写入与 _is_stale 的 check-then-set
 _timer = None
 _server = None
 _thread = None
-_last_error = ""
+_last_seq = 0          # 已接受的最大推送序号（BB→BL 乱序/重试去重；锁内读写）
 
 
 def _scale() -> float:
@@ -38,12 +46,36 @@ def validate_payload(payload):
 
     v3（2026-08-04）：新增增量同步（deleted 字段）。旧端只认 v2，
     收到 v3 会拒绝——保证增量快照不会被旧端当全量误删对象。
+    seq（2026-08-07）：BB 端单调递增推送序号，乱序/重试去重用，可选字段。
     """
     if (not isinstance(payload, dict)
             or payload.get('protocol') != 'blockblend'
             or payload.get('version') != 3):
         return 'protocol mismatch'
+    seq = payload.get('seq')
+    if seq is not None and (not isinstance(seq, int) or seq < 0):
+        return 'invalid seq'
     return None
+
+
+def _is_stale(payload) -> bool:
+    """序号 ≤ 已处理序号 → 陈旧/重复推送，丢弃（后改者赢语义的乱序保护）。
+
+    两次推送并发且乱序到达（fetch1 旧、fetch2 新）时，旧快照后到会
+    覆盖新快照（_pending 后写者赢）；带 seq 后旧包被拒，防回退。
+    无 seq 字段（旧 BB 端）→ 不判断（兼容）。
+
+    调用方须持 _pending_lock（check-then-set 需原子，ThreadingHTTPServer
+    多 handler 线程并发写）。
+    """
+    global _last_seq
+    seq = payload.get('seq')
+    if seq is None:
+        return False
+    if seq <= _last_seq:
+        return True
+    _last_seq = seq
+    return False
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -62,8 +94,38 @@ class _Handler(BaseHTTPRequestHandler):
             if err:
                 self._respond(400, {"ok": False, "error": err})
                 return
-            _pending = (payload, None)
-            self._respond(200, {"ok": True})
+            seq = payload.get('seq')
+            with _pending_lock:
+                if _is_stale(payload):
+                    # 旧序号/重复：回 200 + stale 标志（发送端基线不动、不重发），
+                    # 不覆盖新快照。新内容已被更新的推送覆盖，无需发送端动作。
+                    self._respond(200, {"ok": True, "stale": True})
+                    return
+                old = _pending
+                event = threading.Event()
+                holder: dict = {}
+                _pending = (payload, seq, event, holder)
+            if old is not None and old[1] is not None:
+                # 旧包仍排队等待 apply 就被更新的推送覆盖：立即失败，
+                # 别让发送端干等 8s 超时才重试（被覆盖的内容已过时，后改者赢）
+                old[3]['ok'] = False
+                old[3]['error'] = 'superseded'
+                old[2].set()
+            if seq is None:
+                # 旧客户端无 seq：入缓冲即确认（不等待 apply，兼容旧行为）
+                self._respond(200, {"ok": True})
+                return
+            # 新客户端：等待主线程 apply 完成。200 = 已应用（增量基线可安全前移）；
+            # 500 = 应用失败/禁用/超时（发送端基线不动，退避重试，恢复后补发）
+            # —— 杜绝「BB 认为已同步但 BL 没应用」的永久丢失。
+            if event.wait(timeout=APPLY_CONFIRM_TIMEOUT):
+                if holder.get('ok') is True:
+                    self._respond(200, {"ok": True})
+                else:
+                    self._respond(500, {"ok": False,
+                                        "error": holder.get('error') or 'apply failed'})
+            else:
+                self._respond(500, {"ok": False, "error": 'apply timeout'})
         except Exception as e:
             self._respond(500, {"ok": False, "error": str(e)})
 
@@ -91,13 +153,17 @@ class _Handler(BaseHTTPRequestHandler):
 def _tick():
     """主线程 timer：消费接收缓冲 → apply_snapshot。返回 0.2 持续轮询。
 
-    「停止」= 双向全停：blockblend_enabled 为 False 时丢弃缓冲（BB 推送
-    不再应用）。手动「同步到 Blender」绕过本缓冲，不受影响。
+    「停止」= 双向全停：blockblend_enabled 为 False 时不应用（BB 推送丢弃，
+    并向发送端回失败——BB 端退避重试，重新启用后自动补发，不丢编辑）。
+    手动「同步到 Blender」绕过本缓冲，不受影响。
     """
     global _pending, _timer
-    if _pending is not None:
-        payload, _ = _pending
+    with _pending_lock:
+        item = _pending
         _pending = None
+    if item is not None:
+        payload, seq, event, holder = item
+        applied = False
         if payload is not None:
             import bpy
             scene = bpy.context.scene
@@ -106,6 +172,11 @@ def _tick():
                 from .importer import apply_snapshot
                 try:
                     stats, warnings = apply_snapshot(scene, payload, _scale())
+                    debuglog.log(
+                        f"[BB→BL] 应用快照 scene={payload.get('scene_id')} "
+                        f"bones={stats['bones']} cubes={stats['cubes']} "
+                        f"animations={stats['animations']} deleted={stats['deleted']} "
+                        f"incremental={'deleted' in payload}")
                     # 方向感知：应用 BB 推送后刷新 ack 基线——
                     # 本内容 = BB 推来内容，watcher 检测到相同指纹时不回声推送
                     from . import watcher
@@ -114,24 +185,30 @@ def _tick():
                     scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
                     scene.blockblend_last_error = (
                         "; ".join(warnings) if warnings else "")
+                    applied = True
                 except Exception as e:
                     scene.blockblend_last_error = f"接收失败: {e}"
                     print(f"[blockblend] 接收失败: {e}\n{traceback.format_exc()}")
+        if seq is not None:
+            holder['ok'] = applied
+            if not applied:
+                holder['error'] = (holder.get('error')
+                                   or ('blockblend disabled'
+                                       if payload is None else 'apply failed'))
+            event.set()
     return POLL_INTERVAL
 
 
 def start() -> bool:
     """启动接收端（addon 启用时调用）。端口被占时记录错误并返回 False。"""
-    global _server, _thread, _timer, _last_error
+    global _server, _thread, _timer
     if _server is not None:
         return True
     try:
         _server = ThreadingHTTPServer(('127.0.0.1', RECEIVER_PORT), _Handler)
     except OSError as e:
-        _last_error = f"接收端口 {RECEIVER_PORT} 被占用: {e}"
         print(f"[blockblend] 接收端口 {RECEIVER_PORT} 被占用: {e}")
         return False
-    _last_error = ""
     _thread = threading.Thread(target=_server.serve_forever, daemon=True)
     _thread.start()
     import bpy

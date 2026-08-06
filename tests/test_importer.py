@@ -815,7 +815,7 @@ def test_action_assignment_conflict_warns_and_skips():
     assert stats["animations"] == 0
     assert data.actions == []  # 冲突 → 不创建孤儿 action
     assert empty.animation_data.action is user_action
-    assert any("已有用户 action" in w for w in warnings)
+    assert any("用户自建" in w for w in warnings)
 
 
 def test_stats_counts_full_payload():

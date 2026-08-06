@@ -38,6 +38,8 @@ export interface SyncPayload {
   source: 'blender' | 'blockbench';
   scene_id: string;
   scale: number;
+  /** 推送序号（BB→BL，2026-08-07）：单调递增，接收端拒绝乱序/重复推送。可选（旧端无）。 */
+  seq?: number;
   bones: BonePayload[];
   cubes: CubePayload[];
   animations: AnimationPayload[];

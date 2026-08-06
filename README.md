@@ -76,6 +76,8 @@ BL (add-on)                        BB (plugin)
 - **端口**：HTTP 端口，需与 Blockbench 插件一致，默认 32456。
 - **缩放**：Blender unit → block 比例，默认 16.0（1 Blender unit = 16px = 1 格）。
 - **防抖(ms)**：操作后等待多久再推送，默认 80。
+- **调试日志**：打印两端同步数据（位置/旋转/尺寸/指纹）到控制台，默认开（排查同步错位时对照两端数值；Blockbench 端开关在 File > Preferences > Settings > BlockBlend）。
+- **调试:只同步前N个cube**：限流同步范围用于定位问题（两端设同值；接收端自动跳过全量差集删除，避免误删未同步对象）。
 
 ## 验证状态
 
