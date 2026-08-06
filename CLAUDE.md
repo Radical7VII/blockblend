@@ -25,10 +25,10 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **mesh.from_pydata 是追加语义**：重建 cube 网格前必须 `mesh.clear_geometry()`，否则顶点叠加。
 - **BB 端 snapshot id 优先 applier 反查**（Blender 上次推送的 payload id），回退 Group/Cube/Animation 的 uuid——否则经 Blender 推送过的工程拉回再推送会在 BB 端产生重复节点。**applier 应用 payload 时同样有 uuid 回退**（`indexUuidBones/indexUuidCubes` 全树索引，查找顺序「本会话表 → uuid 索引 → 新建」）：BB 原生工程 / 插件重启后推送，按 uuid 复用既有节点，不会复制一份（否则每次同步都重复）。
 - **反向拉取的模型结构**：bb_root 合成根不建对象（Blender 侧顶层 bone/cube 无 parent，直接是场景级对象）；cube 带纹理时重建网格只保留 BB enabled 面，并写 UV 层（角映射查表 `_FACE_UV_CORNERS`，推导自 Blockbench `CubeFace.UVToLocal` 渲染语义，BB v 向下 → Blender v 向上翻转；face.rotation 应用角旋转）+ 材质（名保留，不含位图）。size 有负分量（BB 镜像）时面翻转。见 `importer.py`。
-- **同步发送链路（2026-08 优化）**：同刻至多 1 个发送线程（`_sending` in-flight 去重；`_timer_callback` 在途时保留 `_dirty`，由 `_update_ui` 清标志后补发，不丢变更）。client 经 `SyncClient.shared(port)` 单例复用连接（http.client + 锁；server 端 500 排查时回滚为 `Connection: close`，每次请求关闭——client 的 `will_close` 处理保证下次自动重建，连接失效重试一次）。几何序列化有指纹缓存（`serializer._geom_cache`，键含稳定 scene_id，覆盖矩阵/dims/name/id/父链/对象集合），动画另有 `_anim_cache`，两者解耦。
+- **同步发送链路（2026-08 优化）**：同刻至多 1 个发送线程（`_sending` in-flight 去重；`_timer_callback` 在途时保留 `_dirty`，由 `_update_ui` 清标志后补发，不丢变更）。**`_outgoing_fp` 统一收进 `_start_send`（2026-08-07）**：所有发送入口（防抖/重试/立即同步）都经它设置，在途时不覆盖——`_update_ui` 成功时用它前移 ack 基线，入口漏设会让基线前移到旧值/None（回声推回或漏推）。**竞争窗口（_start_send 返回 False）时保留 `_dirty`**：在途 payload 不含本次变更，直接丢弃会永久丢编辑。client 经 `SyncClient.shared(port)` 单例复用连接（http.client + 锁；server 端 500 排查时回滚为 `Connection: close`，每次请求关闭——client 的 `will_close` 处理保证下次自动重建，连接失效重试一次）。几何序列化有指纹缓存（`serializer._geom_cache`，键含稳定 scene_id，覆盖矩阵/dims/name/id/父链/对象集合），动画另有 `_anim_cache`，两者解耦。**pivot 非中心时 cube origin 从 bound_box 反推（2026-08-07，`coord.cube_origin_from_bbox`）**：`pivot−size/2` 假设中心 pivot，非中心时 round-trip 不收敛（两端互相覆盖乒乓）；bound_box 不可用时回退旧公式。
 - **双向同步（2026-08-04 四期 v2，见 `docs/specs/2026-08-04-blockblend-bidirectional-sync.md`，取代分域权威）**：
   - 触发粒度 = 操作完成：BL 侧 `watcher._debounce_ms` 默认 **80ms**（props 属性默认，无偏好时兑底 500；编辑中 depsgraph 持续置脏、timer 重注册，静默才推）；BB 侧 **事件驱动、无轮询**（`Blockbench.on('finished_edit')`——`Undo.finishEdit()` 派发，一次拖动/编辑 = 一次事件；源码 `js/undo.js` + 类型 `custom/misc.d.ts` 双验证 2026-08-04）→ `markDirty` 重置 500ms 静默窗口；打开/新建工程由 `load_project`/`new_project` 事件触发。`decidePush(fp, baseline, dirtySince, lastFp, now)` 仍复用（指纹持续变化重置计时，防误推）。**已知限制：不走 Undo 的修改（控制台/脚本直接改属性、纹理绘制位图）不触发 BB → BL 同步**。**BB cube 序列化 origin/size 烘焙 inflate 与 stretch（2026-08-07，源码 adjustFromAndToForInflateAndStretch 同式）**：显示盒 = center ± (halfSize+inflate)·stretch，恒发 inflate=0；对象指纹含 stretch（否则增量同步漏推 stretch 变化）。
-  - **BB → BL 推送**：`receiver.py` 本地 HTTP server **:32457**（固定端口），`POST /sync-reverse` 收快照入缓冲（接收线程），主线程 timer（200ms）消费 → `apply_snapshot`。接收线程**绝不碰 bpy 数据**（同 watcher 约束）。端口被占时 `receiver.start()` 返回 False 且 BB 推送静默失败（面板无提示，已知限制）。**乱序/重复防护（2026-08-07）**：BB 推送带单调 `seq`（index.ts pushSeq），receiver 按 `_last_seq` 拒绝 ≤ 已处理序号的旧包（后改者赢语义的并发保护，本地 RTT 极短但防重试/乱序回退）。
+  - **BB → BL 推送**：`receiver.py` 本地 HTTP server **:32457**（固定端口），`POST /sync-reverse` 收快照入缓冲（接收线程），主线程 timer（200ms）消费 → `apply_snapshot`。接收线程**绝不碰 bpy 数据**（同 watcher 约束）。端口被占时 `receiver.start()` 返回 False 且 BB 推送静默失败（面板无提示，已知限制）。**乱序/重复防护（2026-08-07）**：BB 推送带单调 `seq`（index.ts `nextSeq()`，**localStorage 持久化**——插件重载后继续递增，否则归零会被 BL 端 `_last_seq` 判 stale 全拒、同步静默失效）；receiver 在 `_pending_lock` 内按 `_last_seq` 拒绝 ≤ 已处理序号的旧包（check-then-set 原子，ThreadingHTTPServer 多 handler 线程）。被拒回 **200 + `stale: true`**：BB 端基线不动、不重试（旧包内容已被更新推送覆盖）。**apply 确认（2026-08-07）**：带 seq 的推送，receiver 主线程 apply 完成后经 threading.Event 通知 handler 线程——**200 = 已应用**（BB 增量基线 `sentFps` 可安全前移）；**500 = 应用失败/同步禁用/超时**（`APPLY_CONFIRM_TIMEOUT=8s`）→ BB 端基线不动。**BB 端失败退避重试（2026-08-07）**：推送失败/被拒 → 1s→2s→4s→8s→10s 指数退避重发**最新增量**（sentFps 未前移 → 重发全部未确认变化），BL 未启动/禁用/apply 失败时恢复后自动补发，不丢编辑；成功 `clearRetry`。**fetch 在途去重**：`pushing` 标志 + `repushPending`——在途期间的编辑完成后立即重推（receiver 后写者赢 + seq 拒绝兜底，本地去重更干净）。
   - **BB → BL 增量同步（2026-08-04 增量 v3）**：协议 version 3，`SyncPayload.deleted` 字段存在（含空数组）= 增量快照（只 upsert payload 内对象 + 删 deleted 列表），缺失 = 全量（keep_ids 差集删除，旧行为）。`objectFingerprints()` 产出 per-object 指纹（bone/cube 含 parent id，动画含 keyframe 细节），`serializeIncremental(prevFps)` 对比上次成功推送的表（index.ts `sentFps`）只带变化对象；首推/重载（空表）→ 全量；BB apply 成功后 sentFps 重置。手动「同步到 Blender」仍全量。**旧端（v2）收到 v3 会 400 拒绝——增量不会被旧端当全量误删**。BL 端 `_delete_named_objects`（增量删除，子先于父）/`_delete_named_actions`（删动画 action，只碰有 blockblend_id 的）。
   - **回环终止（方向感知，2026-08-04）**：BB 端 `onSync` apply 成功后 `pushBaseline = projectFingerprint()`（不推自己 apply 的结果）。BL 端 **ack 基线**：`watcher._last_acked_fp` = 最后确认的序列化指纹（`coord.payload_fingerprint` = json sort_keys md5）；`_timer_callback` 序列化后对比——**相同 = 内容与 BB 推来一致（回声/幂等）→ 不推；不同 = BL 真实编辑 → 推**；推送成功（_update_ui ok）才前移基线，失败重试不丢。`receiver.apply` 成功后调 `watcher.ack_fingerprint()`（成本 = 一次全量序列化，apply 频率低可接受）。**BB 操作 → BL 单向，BL 操作 → BB 单向，无定时抑制**。
   - 冲突仲裁 = **后改者赢**（last-write-wins）：接收端直接 apply 对方快照，无冲突检测/提示。
@@ -54,10 +54,10 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。映射（用户决策 202
 ## 常用命令
 
 ```bash
-# Python 测试（156 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
+# Python 测试（166 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
 .venv/bin/python -m pytest tests/
 
-# TS 测试（58 个，无需 Blockbench）
+# TS 测试（59 个，无需 Blockbench）
 cd blockbench_plugin && node --test *.test.ts
 
 # 构建 Blockbench 插件 → dist/blockblend.js
@@ -73,7 +73,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 ## 协议
 
 - `POST /sync` — 全量快照（bones + cubes + animations），Blender 推送，Blockbench 按 id diff；payload 可带 `domains` 声明数据域（旧客户端兼容，新客户端恒全量）
-- `POST /sync-reverse` — 全量快照，Blockbench 推送，Blender 本地接收端（receiver.py :32457）按 id 合并
+- `POST /sync-reverse` — 增量/全量快照，Blockbench 推送，Blender 本地接收端（receiver.py :32457）按 id 合并；payload 可带 `seq`（单调序号，防乱序/重复）——带 seq 的推送回 200 表示**已应用**（确认语义），500 = 失败/禁用/超时（发送端退避重试）
 - `GET /snapshot` — BB 全量快照（手动「同步到 Blender」）；`GET /snapshot?domains=model` 兼容旧客户端
 - `GET /health` — 健康检查
 - 端口：BB server 32456（可配）；BL receiver 32457（固定）
