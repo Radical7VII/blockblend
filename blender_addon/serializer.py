@@ -256,11 +256,15 @@ def _local_matrix_scale(obj: Any, ancestor: Any):
     动画 scale 通道必须用矩阵 scale 而非 obj.dimensions：Empty 的
     dimensions 恒为 (0,0,0)（bound_box 全零），scale 动画会静默丢失。
     mcblend 同款（get_local_matrix().to_scale()）。
+
+    左乘 anc⁻¹·obj（与 _local_matrix_parts 旋转路径同一约定）：父有旋转时
+    右乘（obj·anc⁻¹）会先旋转再消父旋转，to_scale() 的轴序被父旋转置换
+    （BL 局部 X 轴缩放 2 倍 → 误报成父旋转后的轴），2026-08-07 统一。
     """
     if ancestor is None:
         rel = obj.matrix_world
     else:
-        rel = obj.matrix_world @ ancestor.matrix_world.inverted()
+        rel = ancestor.matrix_world.inverted() @ obj.matrix_world
     s = rel.to_scale()
     try:
         return (s[0], s[1], s[2])
