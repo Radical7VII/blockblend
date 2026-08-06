@@ -189,12 +189,12 @@ def _tick():
                 except Exception as e:
                     scene.blockblend_last_error = f"接收失败: {e}"
                     print(f"[blockblend] 接收失败: {e}\n{traceback.format_exc()}")
+                    holder['error'] = str(e)
         if seq is not None:
             holder['ok'] = applied
             if not applied:
-                holder['error'] = (holder.get('error')
-                                   or ('blockblend disabled'
-                                       if payload is None else 'apply failed'))
+                # 异常分支已写具体 error；未走异常 = 禁用/无场景 → 通用提示
+                holder['error'] = holder.get('error') or 'blockblend disabled'
             event.set()
     return POLL_INTERVAL
 
