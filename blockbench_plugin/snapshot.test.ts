@@ -230,6 +230,23 @@ test('cube stretch + inflate 组合（BB 源码同式）', () => {
   assert.equal(c.inflate, 0);
 });
 
+test('UV/纹理变化改变对象指纹', () => {
+  type FaceLike = { uv: number[]; rotation: number; enabled: boolean };
+  const fp = (faces?: Record<string, FaceLike>, texture?: string | false) => {
+    reset();
+    Outliner.root = [
+      new MockCube({ from: [0, 0, 0], to: [8, 8, 8], faces, texture, origin: [0, 4, 0], rotation: [0, 0, 0] }),
+    ];
+    return [...objectFingerprints().values()][0];
+  };
+  const f0 = fp(undefined, false);
+  const faces = { north: { uv: [0, 0, 8, 8], rotation: 0, enabled: true } };
+  assert.notEqual(fp(faces, false), f0, '新增 UV 面必须使指纹变化（否则增量同步漏推 UV）');
+  const faces2 = { north: { uv: [0, 0, 16, 8], rotation: 0, enabled: true } };
+  assert.notEqual(fp(faces2, false), fp(faces, false), 'UV 矩形变化必须使指纹变化');
+  assert.notEqual(fp(faces, 'skin'), fp(faces, false), '纹理变化必须使指纹变化');
+});
+
 test('stretch 变化改变对象指纹', () => {
   const fp = (stretch?: [number, number, number]) => {
     reset();

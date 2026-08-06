@@ -762,6 +762,32 @@ def test_scale_animation_delta():
     assert abs(ch[1]["value"][2] - 1.0) < 1e-6
 
 
+def test_scale_delta_under_rotated_parent_uses_local_axes():
+    """旋转父下 scale 动画：delta 用局部轴（左乘 anc⁻¹·obj），父旋转不置换轴序。
+
+    回归（2026-08-07）：旧实现右乘 obj·anc⁻¹，父绕 Z 转 90° 时局部 X 轴
+    缩放 2 倍被误报成 Y 轴（to_scale() 的列范数被父旋转置换）。左乘与
+    _local_matrix_parts 旋转路径/mcblend get_local_matrix 同一约定。
+    """
+    parent = FakeObj("P", "uP", 'EMPTY',
+                     FakeMatrix((0.0, 0.0, 0.0), (0.0, 0.0, math.pi / 2)))
+    child = FakeObj("C", "uC", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)),
+                    parent=parent)
+    # 局部 X 轴 scale 1→2（frame 1→10）
+    child.animation_data = FakeAnimationData(FakeAction(
+        "Grow", [_fcurve('scale', [(1, 1.0), (10, 2.0)], axis=0),
+                 _fcurve('scale', [(1, 1.0)], axis=1),
+                 _fcurve('scale', [(1, 1.0)], axis=2)]))
+    scene = FakeScene([parent, child])
+    payload = serialize_scene(scene, scale=1.0)
+    ch = payload["animations"][0]["bones"]["uC"]["scale"]
+    assert len(ch) == 2
+    # 局部 X 轴缩放 2 倍 → BB (sx, sz, sy) = (2, 1, 1)；右乘旧实现会输出 (1, 2, 1)
+    assert abs(ch[1]["value"][0] - 2.0) < 1e-6
+    assert abs(ch[1]["value"][1] - 1.0) < 1e-6
+    assert abs(ch[1]["value"][2] - 1.0) < 1e-6
+
+
 def test_channel_without_keyframes_is_empty():
     """无 keyframe 的通道输出空数组 [] 而非恒等帧。
 

@@ -621,14 +621,44 @@ def _apply_material(data: Any, mesh: Any, cube: Dict[str, Any]) -> None:
             mats.append(mat)
 
 
+def _cube_geom_sig(cube: Dict[str, Any]) -> tuple:
+    """payload cube 的网格内容签名：决定 _rebuild_mesh 输出的全部输入。
+
+    覆盖 origin/size/pivot（顶点位置）+ UV 面矩形/旋转 + 纹理（UV 解算与
+    材质）。size 进签名而非依赖 mesh.dimensions 比较——dims 读取依赖 depsgraph
+    刷新（读取时机不可靠），且 origin/pivot 变化不改变 dims，只比较 dims 会
+    漏掉「BB 移动 cube 盒子（from/to += Δ，pivot 不动）」——BB 源码
+    moveVector/transform.js 移动 cube 只改 from/to，pivot 只在根节点无旋转父
+    时才跟随——origin 变了而 size/pivot/rotation 全不变时，mesh 顶点
+    （= 角点 − pivot）必须重建，否则 Blender 里 cube 纹丝不动（2026-08-07
+    实测复现）。
+    """
+    uv = cube.get("uv") or {}
+    uv_sig = tuple(sorted(
+        (str(k), tuple(float(x) for x in f.get("uv") or ()),
+         int(f.get("rotation", 0) or 0))
+        for k, f in uv.items()))
+    tex_size = cube.get("texture_size")
+    return (
+        tuple(float(x) for x in cube.get("origin") or ()),
+        tuple(float(x) for x in cube.get("size") or ()),
+        tuple(float(x) for x in cube.get("pivot") or ()),
+        uv_sig,
+        cube.get("texture"),
+        tuple(float(x) for x in tex_size) if tex_size else None,
+    )
+
+
 def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> Any:
     """按 payload cube 创建/更新 Mesh（mcblend 风格：位置 = 绝对 pivot，
     随后 parenting 阶段转父局部）。网格顶点 = 角点 − pivot
     （与 mcblend 的 ±size/2 + (origin−pivot+size/2) 数学等价）。
 
-    增量对账（spec 2026-08-04）：已有 Mesh 且 name/rotation/dimensions 与目标
-    一致时跳过重建（模型跟随每 1s 触发，全量重建不可接受）。dimensions 依赖
-    depsgraph 刷新，读不到时保守视为「已变」→ 重建（性能损失，方向安全）。
+    增量对账（spec 2026-08-04）：已有 Mesh 且 name/rotation/几何签名与目标
+    一致时跳过重建（模型跟随每 1s 触发，全量重建不可接受）。几何签名
+    （_cube_geom_sig）覆盖 origin/size/pivot/UV/纹理——BB 移动 cube 盒子时
+    origin 变化而 size/pivot/rotation 不变，只比 dims 会漏重建（2026-08-07
+    bug 修复）。旧对象无签名 → 保守重建一次并写入（方向安全）。
     location rest 由 parenting 阶段统一处理（标准 parent 下是父局部）。
     """
     cid = cube["id"]
@@ -647,6 +677,7 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
         obj["blockblend_rest_loc"] = tuple(obj.location)
         _rebuild_mesh(mesh, obj, cube, scale)
         _apply_material(data, mesh, cube)
+        obj["blockblend_geom_sig"] = str(_cube_geom_sig(cube))
         mesh.name = cube["name"]
         debuglog.log(f"[BB→BL] 新建 cube {cube['name']}({cid}) "
                      f"origin={debuglog.fmt(cube['origin'])} size={debuglog.fmt(cube['size'])} "
@@ -669,27 +700,20 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
         # mode 错）。先设 mode 再赋值/比较，与 _upsert_bone 一致。
         obj.rotation_mode = 'XZY'
         new_rot = coord.rotation_to_blender_euler(cube["rotation"])
-        new_dims = coord.dims_from_bb_size(cube["size"], scale)
-        # mesh 本地尺寸比较：obj.dimensions 受 obj.scale 与 depsgraph 刷新
-        # 双重污染；优先 mesh.dimensions（本地，不受 scale 影响），fake mesh
-        # 无此属性时回退 obj.dimensions，并保留 None 守卫（空元组的 _dims_close
-        # 恒真，会误判「未变」跳过重建）
-        mesh_dims = getattr(mesh, "dimensions", None)
-        cur_dims = tuple(mesh_dims) if mesh_dims is not None else None
-        if cur_dims is None:
-            obj_dims = getattr(obj, "dimensions", None)
-            cur_dims = tuple(obj_dims) if obj_dims is not None else None
-        dims_same = (cur_dims is not None
-                     and _dims_close(cur_dims, new_dims))
+        # 几何签名比较（权威）：上次构建该 mesh 的 payload 输入与本次一致才跳过。
+        # 覆盖 origin/size/pivot/UV/纹理——origin 变化（BB 移动 cube 盒子）
+        # 不改变 dims，旧 dims 比较会漏重建（2026-08-07 bug 修复）。旧对象
+        # 无签名 → 不等 → 重建一次并写入（方向安全）。
         geom_same = (obj.name == cube["name"]
                      and tuple(obj.rotation_euler) == tuple(new_rot)
-                     and dims_same)
+                     and obj.get("blockblend_geom_sig") == str(_cube_geom_sig(cube)))
         if not geom_same:
             obj.name = cube["name"]
             obj.rotation_euler = new_rot
             mesh.name = cube["name"]
             _rebuild_mesh(mesh, obj, cube, scale)
             _apply_material(data, mesh, cube)
+            obj["blockblend_geom_sig"] = str(_cube_geom_sig(cube))
         debuglog.log(f"[BB→BL] 复用 cube {cube['name']}({cid}) "
                      f"origin={debuglog.fmt(cube['origin'])} size={debuglog.fmt(cube['size'])} "
                      f"pivot={debuglog.fmt(cube['pivot'])} rot={debuglog.fmt(cube['rotation'])} → "

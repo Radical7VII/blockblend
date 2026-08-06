@@ -128,8 +128,15 @@ export function objectFingerprints(): Map<string, string> {
           const c = n as Cube;
           const id = applier.getCubeId(c) ?? c.uuid;
           const stretch = (c.stretch ?? [1, 1, 1]).join(',');
+          // UV 面与纹理进指纹：BB 改贴图/展开/面启用时增量 payload 必须带上
+          //（否则 BL 端不重建 mesh，UV 永远旧）。texture 可为 Texture 对象或
+          // uuid 字符串，统一取 uuid 参与签名（与 resolveTexture 路径无关）。
+          const texRef = typeof c.texture === 'string' ? c.texture
+            : (c.texture && typeof c.texture === 'object'
+              ? String((c.texture as Texture).uuid ?? '') : '');
+          const facesSig = JSON.stringify(c.faces ?? null);
           out.set(`c:${id}`, fnv1a(
-            `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${parentBoneId}`));
+            `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${texRef}:${facesSig}:${parentBoneId}`));
           if ((c as Cube).children?.length) walk((c as Cube).children, parentBoneId);
         }
       }

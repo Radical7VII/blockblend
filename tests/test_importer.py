@@ -947,6 +947,62 @@ def test_upsert_cube_skips_rebuild_when_unchanged():
     assert obj.data.vertices[0] != ("SENTINEL",), "几何变化应重建"
 
 
+def test_upsert_cube_rebuilds_on_origin_move():
+    """BB 移动 cube 盒子（from/to += Δ，pivot 不动）→ payload origin 变化、
+    size/pivot/rotation 全不变 → mesh 必须重建（顶点 = 角点 − pivot）。
+
+    回归（2026-08-07）：旧实现只比较 name/rotation/dimensions，origin 变化
+    不触发重建，Blender 里 cube 纹丝不动。BB 源码（js/modeling/transform.js
+    moveElementsInSpace + cube.js moveVector）证实：移动 cube 只改 from/to，
+    origin(pivot) 仅在根节点无旋转父时才跟随移动。
+    """
+    scene = FakeScene()
+    data = FakeData()
+    apply_snapshot(scene, _payload(cubes=[_cube("c1")]), 16.0, data=data)
+    obj = next(o for o in scene.objects if o.blockblend_id == "c1")
+    # 角(0,0,0)−pivot(8,8,8) = (−8,−8,−8) → [-x,z,y]/16 = (0.5,−0.5,−0.5)
+    assert obj.data.vertices[0] == (0.5, -0.5, -0.5)
+
+    # BB 移动盒子：origin += Δ，size/pivot 不变（等价 from/to += Δ）
+    apply_snapshot(
+        scene, _payload(cubes=[_cube("c1", origin=(16.0, 0.0, 0.0))]),
+        16.0, data=data)
+    # 角(16,0,0)−pivot(8,8,8) = (8,−8,−8) → [-x,z,y]/16 = (−0.5,−0.5,−0.5)
+    assert obj.data.vertices[0] == (-0.5, -0.5, -0.5), "origin 变化必须重建 mesh"
+    # 相同 payload 再次 apply：签名一致 → 不再重建（幂等）
+    obj.data.vertices[0] = ("SENTINEL",)
+    apply_snapshot(
+        scene, _payload(cubes=[_cube("c1", origin=(16.0, 0.0, 0.0))]),
+        16.0, data=data)
+    assert obj.data.vertices[0] == ("SENTINEL",), "同签名应跳过重建"
+
+
+def test_cube_geom_sig_covers_geometry_and_uv():
+    """_cube_geom_sig 覆盖重建输入：origin/size/pivot/UV/纹理任一变化 → 签名变；
+    无关字段（rotation 由对象旋转表达）不变。"""
+    from blender_addon.importer import _cube_geom_sig
+    base = _cube("c1")
+    base.update({"uv": {"north": {"uv": [0, 0, 8, 8], "rotation": 0}},
+                 "texture": "skin", "texture_size": [64, 32]})
+    s0 = _cube_geom_sig(base)
+    # origin / size / pivot 任一变化
+    for field, val in (("origin", (16.0, 0.0, 0.0)),
+                       ("size", (32.0, 16.0, 16.0)),
+                       ("pivot", (0.0, 8.0, 8.0))):
+        c = dict(base); c[field] = list(val)
+        assert _cube_geom_sig(c) != s0, f"{field} 变化应改签名"
+    # UV 矩形 / rotation / 纹理变化
+    c = dict(base); c["uv"] = {"north": {"uv": [0, 0, 16, 8], "rotation": 0}}
+    assert _cube_geom_sig(c) != s0, "UV 矩形变化应改签名"
+    c = dict(base); c["uv"] = {"north": {"uv": [0, 0, 8, 8], "rotation": 90}}
+    assert _cube_geom_sig(c) != s0, "UV rotation 变化应改签名"
+    c = dict(base); c["texture"] = "other"
+    assert _cube_geom_sig(c) != s0, "纹理变化应改签名"
+    # 无 UV 的 cube：uv 缺省等价（不炸）
+    plain = _cube("c1")
+    assert _cube_geom_sig(plain) != s0
+
+
 # ── 增量同步（v3：deleted 字段存在 = 增量语义）──────────────────
 
 
