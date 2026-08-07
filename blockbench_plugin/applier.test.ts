@@ -495,3 +495,84 @@ test('scene 切换 = 全清重建，不累积复制', () => {
   applier.apply(mk('iso-a'));
   assert.equal(cubes.size, 1, '回切 iso-a 同样重建一次，不累积');
 });
+
+// ── BL→BB 增量 payload（deleted 字段存在）────────────────────────────
+
+function fullPayload() {
+  return {
+    protocol: 'blockblend', version: 3, source: 'blender', scene_id: 's1', scale: 1,
+    bones: [
+      { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] },
+      { id: 'b1', name: 'B', parent: 'bb_root', pivot: [0, 8, 0], rotation: [0, 0, 0] },
+      { id: 'b2', name: 'B2', parent: 'bb_root', pivot: [0, 16, 0], rotation: [0, 0, 0] },
+    ],
+    cubes: [
+      { id: 'c1', name: 'C', bone: 'b1', origin: [0, 0, 0], size: [1, 1, 1], pivot: [0.5, 0.5, 0.5], rotation: [0, 0, 0], inflate: 0 },
+      { id: 'c2', name: 'C2', bone: 'b2', origin: [0, 0, 0], size: [1, 1, 1], pivot: [0.5, 0.5, 0.5], rotation: [0, 0, 0], inflate: 0 },
+    ],
+    animations: [],
+  };
+}
+
+test('增量 payload：只 upsert 变化对象 + 删 deleted，不差集删除未发送对象', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const full = fullPayload(); full.scene_id = 'inc1';
+  applier.apply(full);
+  assert.equal(cubes.size, 2, '全量首推创建 2 个 cube');
+  assert.equal(groups.size, 2, '2 个 bone');
+
+  // 增量：只移动 c1（b2/c2 未发送），deleted 显式删 b2
+  const inc = fullPayload(); inc.scene_id = 'inc1';
+  inc.cubes = [{
+    id: 'c1', name: 'C', bone: 'b1', origin: [5, 5, 5], size: [1, 1, 1],
+    pivot: [5.5, 5.5, 5.5], rotation: [0, 0, 0], inflate: 0,
+  }];
+  inc.bones = [{ id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] }];
+  inc.deleted = ['b2', 'c2'];
+  const r = applier.apply(inc);
+  assert.equal(r.ok, true);
+  assert.equal(cubes.size, 1, 'c2 被显式删除');
+  assert.equal(groups.size, 1, 'b2 被显式删除');
+  // c1 更新成功（from/to 已按新 origin/size 更新，未被误删）
+  const remaining = [...cubes.values()][0];
+  assert.deepEqual(remaining.from, [5, 5, 5], 'c1 被更新（upsert 生效）');
+});
+
+test('增量 payload 未变化对象不被误删（无差集删除）', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const full = fullPayload(); full.scene_id = 'inc2';
+  applier.apply(full);
+  assert.equal(cubes.size, 2);
+
+  // 增量只发 c1 变化，b2/c2 不在 payload 也不在 deleted → 必须保留
+  const inc = fullPayload(); inc.scene_id = 'inc2';
+  inc.cubes = [{
+    id: 'c1', name: 'C', bone: 'b1', origin: [2, 2, 2], size: [1, 1, 1],
+    pivot: [2.5, 2.5, 2.5], rotation: [0, 0, 0], inflate: 0,
+  }];
+  inc.bones = [{ id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] }];
+  inc.deleted = [];
+  const r = applier.apply(inc);
+  assert.equal(r.ok, true);
+  assert.equal(cubes.size, 2, 'deleted 空 → 未发送对象保留');
+  assert.equal(groups.size, 2, 'bone 保留');
+});
+
+test('增量动画：只有 deleted 里的动画被删，未发送动画保留', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  resetAnimMocks();
+  const full = fullPayload(); full.scene_id = 'inc3';
+  full.animations = [
+    { id: 'a1', name: 'Walk', length: 1, loop: 'once', fps: 24, bones: {} },
+    { id: 'a2', name: 'Run', length: 1, loop: 'once', fps: 24, bones: {} },
+  ];
+  applier.apply(full);
+  assert.equal(animations.size, 2);
+
+  const inc = fullPayload(); inc.scene_id = 'inc3';
+  inc.animations = [];
+  inc.deleted = ['a2'];
+  const r = applier.apply(inc);
+  assert.equal(r.ok, true);
+  assert.equal(animations.size, 1, 'a2 被删，a1 保留');
+});

@@ -30,7 +30,12 @@ let pendingResolvers: Array<(r: Response) => void> = [];
   fetchCalls.push({ url, body: JSON.parse(opts.body) });
   if (c.reject) throw new Error('connection refused');
   if (c.pending) {
-    return new Promise<Response>((res) => pendingResolvers.push(res));
+    // 支持 abort：signal 触发时 reject（模拟 PUSH_TIMEOUT_MS 超时）
+    return new Promise<Response>((res, rej) => {
+      pendingResolvers.push(res);
+      opts?.signal?.addEventListener('abort', () =>
+        rej(new DOMException('aborted', 'AbortError')));
+    });
   }
   return new Response(JSON.stringify(c.body ?? { ok: true }), {
     status: c.status ?? 200,
@@ -56,8 +61,14 @@ let pluginDef: any = null;
   showMessageBox: () => { },
 };
 (globalThis as any).Settings = {
-  get: (k: string) => (k === 'blockblend_port' ? '0' : undefined),
+  get: (k: string) => {
+    if (k === 'blockblend_port') return '0';
+    if (k === 'blockblend_push_timeout_ms') return settingsOverrides.pushTimeoutMs ?? undefined;
+    return undefined;
+  },
 };
+// 测试注入：Settings 键覆盖（超时/调试等）。每测试重置。
+const settingsOverrides: { pushTimeoutMs?: number } = {};
 (globalThis as any).Setting = class { delete() { } };
 (globalThis as any).Format = { id: 'bedrock' };
 (globalThis as any).Outliner = { root: [], nodes: [] };
@@ -125,6 +136,7 @@ function resetListeners() {
 }
 
 async function withPlugin(fn: (def: any) => Promise<void> | void) {
+  settingsOverrides.pushTimeoutMs = undefined;
   const def = await loadPlugin();
   try {
     await fn(def);
@@ -253,5 +265,32 @@ test('在途窗口内编辑并入推送完成（基线不得吞掉编辑）', as
     assert.equal(fetchCalls.length, 2, '在途编辑不得被基线吞掉');
     assert.equal(fetchCalls[1].body.seq, 2);
     assert.equal(fetchCalls[1].body.bones[0].name, 'BoneB', '补推内容含 E2 变化');
+  });
+});
+
+test('fetch 超时（BL 无响应）→ abort → 退避重试，不永久卡死 pushing', async () => {
+  // 回归（2026-08-07）：pushSnapshot 的 fetch 无超时——BL 进程挂起/崩溃但
+  // 端口未关时 fetch 永久 pending → pushing 卡 True → 后续编辑只进
+  // repushPending 永不推送（同步静默失效）。超时后必须走退避重试。
+  settingsOverrides.pushTimeoutMs = 50;
+  fetchQueue = [{ pending: true }, { status: 200 }];
+  fetchCalls = [];
+  localStorageMock._m.clear();
+  resetListeners();
+  resetOutliner();
+  await withPlugin(async () => {
+    settingsOverrides.pushTimeoutMs = 50; // withPlugin 已重置，回调内再注入
+    addBone('BoneA');
+    markDirty();
+    await sleep(700); // fetch#1 发出（pending）
+    assert.equal(fetchCalls.length, 1);
+
+    // 50ms 后 abort → fetch reject（AbortError）→ 退避重试（1s）
+    await sleep(1300);
+    assert.equal(fetchCalls.length, 2, '超时后应自动退避重试，不永久卡死');
+    assert.equal(fetchCalls[1].body.seq, 2, '重试使用新 seq');
+    // 重试成功 → 不再重试
+    await sleep(1200);
+    assert.equal(fetchCalls.length, 2, '成功后不应继续重试');
   });
 });

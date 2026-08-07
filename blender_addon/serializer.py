@@ -3,8 +3,9 @@
 依赖 mathutils（仅用于 Matrix 操作），但所有坐标转换委托给 coord.py。
 测试通过 fake 对象注入，无需真实 bpy。
 """
+import hashlib
 import uuid
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from . import coord
 from . import debuglog
 
@@ -766,3 +767,61 @@ def serialize_scene(scene: Any, scale: float = 16.0,
     if return_ignored:
         return payload, ignored_mesh
     return payload
+
+
+def object_fingerprints(payload: Dict) -> Dict[str, str]:
+    """全量 payload → per-object 指纹表（BL→BB 增量同步 diff 基线）。
+
+    键 = 'b:<id>'（bone）/ 'c:<id>'（cube）/ 'a:<id>'（animation），
+    与 BB 端 snapshot.ts objectFingerprints 的键约定一致（b:/c:/a: 前缀）。
+    值 = 该对象 payload 内容的稳定 hash：任一输出字段变化（矩阵/dims/name/
+    pivot/rotation/parent/UV/纹理/动画 keyframe 等）指纹即变。
+
+    纯函数：不读 bpy、无副作用，离线可测。
+    """
+    fps: Dict[str, str] = {}
+    for b in payload.get("bones") or []:
+        fps[f"b:{b['id']}"] = _stable_hash(
+            f"bone|{b.get('name')}|{b.get('parent')}|{b.get('pivot')}|{b.get('rotation')}")
+    for c in payload.get("cubes") or []:
+        fps[f"c:{c['id']}"] = _stable_hash(
+            f"cube|{c.get('name')}|{c.get('bone')}|{c.get('origin')}|{c.get('size')}|"
+            f"{c.get('pivot')}|{c.get('rotation')}|{c.get('inflate')}|{c.get('uv')}|{c.get('texture')}")
+    for a in payload.get("animations") or []:
+        fps[f"a:{a['id']}"] = _stable_hash(
+            f"anim|{a.get('name')}|{a.get('length')}|{a.get('loop')}|{a.get('bones')}")
+    return fps
+
+
+def _stable_hash(s: str) -> str:
+    """稳定字符串 hash：增量 diff 用（不要求密码学强度，碰撞只造成多余推送）。"""
+    return hashlib.md5(s.encode('utf-8')).hexdigest()[:16]
+
+
+def to_incremental(payload: Dict,
+                   prev_fps: Optional[Dict[str, str]] = None):
+    """全量 payload → 增量 payload + 新指纹表（BL→BB 增量同步）。
+
+    - prev_fps 为空（首推/重载/场景切换）→ 全量快照（不带 deleted，
+      接收端按差集删除，旧行为）。
+    - 增量 → 只含变化的 bones/cubes/animations + deleted（显式删除列表，
+      接收端只删列表内 id，不差集）。
+
+    与 BB 端 serializeIncremental（blockbench_plugin/snapshot.ts）同构：
+    指纹对比 → 变化对象 + deleted；全量/增量语义由 deleted 字段存在与否区分。
+    纯函数，不读 bpy；watcher 先全量序列化一次再转换，避免重复采样。
+    """
+    curr_fps = object_fingerprints(payload)
+    if not prev_fps:
+        return payload, curr_fps
+
+    def _changed(prefix: str, items: List[Dict]) -> List[Dict]:
+        return [x for x in items
+                if curr_fps.get(f"{prefix}:{x['id']}") != prev_fps.get(f"{prefix}:{x['id']}")]
+    inc = dict(payload)
+    inc["bones"] = _changed("b", payload.get("bones") or [])
+    inc["cubes"] = _changed("c", payload.get("cubes") or [])
+    inc["animations"] = _changed("a", payload.get("animations") or [])
+    # 上次有、当前没有的对象 → 显式删除（去前缀，与 BB 端 slice(2) 一致）
+    inc["deleted"] = [k[2:] for k in prev_fps if k not in curr_fps]
+    return inc, curr_fps

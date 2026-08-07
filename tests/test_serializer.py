@@ -1151,3 +1151,189 @@ def test_payload_fingerprint_stable_and_sensitive():
     assert payload_fingerprint(p1) == payload_fingerprint(p2), "键序无关"
     assert payload_fingerprint(p1) != payload_fingerprint(p3), "内容敏感"
     assert len(payload_fingerprint(p1)) == 32
+
+
+def _full_payload():
+    return {
+        "protocol": "blockblend", "version": 3, "source": "blender",
+        "scene_id": "m", "scale": 16.0,
+        "bones": [
+            {"id": "bb_root", "name": "bb_root", "parent": None,
+             "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0]},
+            {"id": "b1", "name": "B1", "parent": "bb_root",
+             "pivot": [0.0, 16.0, 0.0], "rotation": [0.0, 0.0, 0.0]},
+        ],
+        "cubes": [
+            {"id": "c1", "name": "C1", "bone": "b1",
+             "origin": [0.0, 0.0, 0.0], "size": [16.0, 16.0, 16.0],
+             "pivot": [8.0, 8.0, 8.0], "rotation": [0.0, 0.0, 0.0],
+             "inflate": 0.0},
+        ],
+        "animations": [],
+    }
+
+
+def test_to_incremental_first_push_is_full():
+    """prev_fps 为空（首推/重载）→ 全量快照（无 deleted 字段）+ 指纹表。"""
+    from blender_addon.serializer import to_incremental
+    p = _full_payload()
+    inc, fps = to_incremental(p, None)
+    assert inc is p, "首推原样返回全量"
+    assert "deleted" not in inc
+    assert set(fps) == {"b:bb_root", "b:b1", "c:c1"}
+
+
+def test_to_incremental_sends_only_changed():
+    """增量：只发指纹变化的对象，deleted 空数组（增量语义标记）。"""
+    from blender_addon.serializer import to_incremental
+    p = _full_payload()
+    _, prev = to_incremental(p, None)
+    p2 = _full_payload()
+    p2["cubes"][0]["origin"] = [16.0, 0.0, 0.0]  # 移动 cube
+    inc, fps = to_incremental(p2, prev)
+    assert inc["bones"] == [], "bone 未变化不发"
+    assert [c["id"] for c in inc["cubes"]] == ["c1"], "只发变化的 cube"
+    assert inc["deleted"] == []
+    # 指纹表：未变对象一致，变化对象（c1）指纹随之更新
+    assert fps["b:b1"] == prev["b:b1"]
+    assert fps["c:c1"] != prev["c:c1"]
+
+
+def test_to_incremental_deleted_on_removal():
+    """删除对象 → deleted 列出 id（去前缀），变化对象正常发。"""
+    from blender_addon.serializer import to_incremental
+    p = _full_payload()
+    _, prev = to_incremental(p, None)
+    p2 = _full_payload()
+    del p2["cubes"][0]  # 删 cube c1
+    p2["bones"][1]["pivot"] = [0.0, 32.0, 0.0]  # 移动 bone b1
+    inc, _ = to_incremental(p2, prev)
+    assert [b["id"] for b in inc["bones"]] == ["b1"]
+    assert inc["cubes"] == []
+    assert inc["deleted"] == ["c1"], "被删对象进 deleted"
+
+
+def test_to_incremental_unchanged_has_empty_arrays():
+    """无变化 → 空数组 + deleted 空（增量 payload 仍带 deleted 字段标记增量）。"""
+    from blender_addon.serializer import to_incremental
+    p = _full_payload()
+    _, prev = to_incremental(p, None)
+    inc, _ = to_incremental(_full_payload(), prev)
+    assert inc["bones"] == [] and inc["cubes"] == [] and inc["animations"] == []
+    assert inc["deleted"] == []
+
+
+def test_to_incremental_animation_change_sent():
+    """动画 keyframe 变化 → 增量含动画（指纹覆盖 keyframe 细节）。"""
+    from blender_addon.serializer import to_incremental
+    p = _full_payload()
+    p["animations"] = [{"id": "anim1", "name": "Walk", "length": 2.0,
+                         "loop": "once", "fps": 24,
+                         "bones": {"b1": {"rotation": [], "position": [],
+                                             "scale": []}}}]
+    _, prev = to_incremental(p, None)
+    p2 = dict(p)
+    p2["animations"] = [{"id": "anim1", "name": "Walk", "length": 2.0,
+                          "loop": "once", "fps": 24,
+                          "bones": {"b1": {"rotation": [],
+                                              "position": [{"time": 0.5, "value": [1, 0, 0],
+                                                             "interpolation": "linear"}],
+                                              "scale": []}}}]
+    inc, _ = to_incremental(p2, prev)
+    assert len(inc["animations"]) == 1, "动画变化进增量"
+    assert inc["animations"][0]["id"] == "anim1"
+
+
+# ── BL→BB 增量同步（2026-08-07，对称 BB→BL sentFps）────────────────────
+
+def _inc_payload(bones, cubes, animations, scene_id="s"):
+    return {"protocol": "blockblend", "version": 3, "source": "blender",
+            "scene_id": scene_id, "scale": 1.0,
+            "bones": bones, "cubes": cubes, "animations": animations}
+
+
+def test_to_incremental_first_push_is_full():
+    """首推（prev_fps 为空）→ 全量快照，不带 deleted（接收端差集删除）。"""
+    from blender_addon.serializer import to_incremental
+    payload = _inc_payload(
+        bones=[{"id": "bb_root", "name": "bb_root", "parent": None,
+                "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
+               {"id": "b1", "name": "B", "parent": "bb_root",
+                "pivot": [1, 2, 3], "rotation": [0, 0, 0]}],
+        cubes=[{"id": "c1", "name": "C", "bone": "b1", "origin": [0, 0, 0],
+                "size": [1, 1, 1], "pivot": [1, 2, 3], "rotation": [0, 0, 0],
+                "inflate": 0.0, "uv": None, "texture": None}],
+        animations=[])
+    inc, next_fps = to_incremental(payload, None)
+    assert inc is payload, "prev 为空 → 原样全量（不带 deleted）"
+    assert "deleted" not in inc
+    assert next_fps["b:b1"] == next_fps["b:b1"]  # 指纹表生成
+    assert "b:bb_root" in next_fps and "c:c1" in next_fps
+
+
+def test_to_incremental_only_changed_objects():
+    """增量：只带指纹变化的对象 + deleted（上次有当前无）。"""
+    from blender_addon.serializer import to_incremental
+    base = _inc_payload(
+        bones=[{"id": "bb_root", "name": "bb_root", "parent": None,
+                "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
+               {"id": "b1", "name": "B", "parent": "bb_root",
+                "pivot": [1, 2, 3], "rotation": [0, 0, 0]},
+               {"id": "b2", "name": "B2", "parent": "bb_root",
+                "pivot": [4, 5, 6], "rotation": [0, 0, 0]}],
+        cubes=[{"id": "c1", "name": "C", "bone": "b1", "origin": [0, 0, 0],
+                "size": [1, 1, 1], "pivot": [1, 2, 3], "rotation": [0, 0, 0],
+                "inflate": 0.0, "uv": None, "texture": None}],
+        animations=[])
+    _, prev_fps = to_incremental(base, None)
+
+    # b2 被删、b1 移动、c1 不变
+    moved = _inc_payload(
+        bones=[{"id": "bb_root", "name": "bb_root", "parent": None,
+                "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
+               {"id": "b1", "name": "B", "parent": "bb_root",
+                "pivot": [9, 9, 9], "rotation": [0, 0, 0]}],
+        cubes=[{"id": "c1", "name": "C", "bone": "b1", "origin": [0, 0, 0],
+                "size": [1, 1, 1], "pivot": [1, 2, 3], "rotation": [0, 0, 0],
+                "inflate": 0.0, "uv": None, "texture": None}],
+        animations=[])
+    inc, next_fps = to_incremental(moved, prev_fps)
+    assert "deleted" in inc
+    assert [b["id"] for b in inc["bones"]] == ["b1"], "只带变化的 bone"
+    assert inc["cubes"] == [], "未变化 cube 不带"
+    assert inc["deleted"] == ["b2"], "删除的 bone 进 deleted（去前缀）"
+    # 全量场景：deleted 存在 = 增量（与 BB 端语义一致）
+    assert "bb_root" not in [b["id"] for b in inc["bones"]], "bb_root 未变不进增量"
+
+
+def test_to_incremental_animation_change_only():
+    """动画变化：只带变化的 animation。"""
+    from blender_addon.serializer import to_incremental
+    anim1 = {"id": "a1", "name": "Walk", "length": 2.0, "loop": "loop",
+             "fps": 24, "bones": {}}
+    base = _inc_payload([], [], [anim1])
+    _, prev_fps = to_incremental(base, None)
+
+    anim1_changed = dict(anim1, length=3.0)
+    changed = _inc_payload([], [], [anim1_changed])
+    inc, _ = to_incremental(changed, prev_fps)
+    assert [a["id"] for a in inc["animations"]] == ["a1"], "动画变化 → 带"
+    assert inc["cubes"] == [] and inc["bones"] == []
+
+    # 删除动画 → deleted
+    gone = _inc_payload([], [], [])
+    inc2, _ = to_incremental(gone, prev_fps)
+    assert inc2["deleted"] == ["a1"]
+
+
+def test_to_incremental_uv_texture_change_invalidates_cube_fp():
+    """cube 的 uv/纹理变化进指纹 → 增量必带（否则 BL 端不重建 mesh）。"""
+    from blender_addon.serializer import to_incremental
+    cube = {"id": "c1", "name": "C", "bone": "bb_root", "origin": [0, 0, 0],
+            "size": [1, 1, 1], "pivot": [1, 2, 3], "rotation": [0, 0, 0],
+            "inflate": 0.0, "uv": None, "texture": None}
+    base = _inc_payload([], [cube], [])
+    _, prev_fps = to_incremental(base, None)
+    cube_tex = dict(cube, texture="grass")
+    inc, _ = to_incremental(_inc_payload([], [cube_tex], []), prev_fps)
+    assert [c["id"] for c in inc["cubes"]] == ["c1"]

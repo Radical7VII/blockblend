@@ -39,6 +39,22 @@ let repushPending = false;
 // 推送失败退避重试（BL 未启动/禁用/apply 失败时基线不动，恢复后自动补发）。
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retryAttempt = 0;
+// fetch 超时（毫秒）：BL receiver apply 确认超时 8s，BB 端 fetch 再加缓冲。
+// 否则 BL 进程无响应（挂起/崩溃但端口未关）时 fetch 永久 pending → pushing
+// 卡 True → 后续编辑只进 repushPending 永不推送（同步静默失效，2026-08-07 修）。
+// 可经 Settings 键 blockblend_push_timeout_ms 覆盖（测试注入短超时用）。
+const PUSH_TIMEOUT_MS = 20000;
+
+function pushTimeoutMs(): number {
+  try {
+    if (typeof Settings === 'undefined') return PUSH_TIMEOUT_MS;
+    const v = Settings.get('blockblend_push_timeout_ms');
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : PUSH_TIMEOUT_MS;
+  } catch {
+    return PUSH_TIMEOUT_MS;
+  }
+}
 
 // 单调序号（BB→BL）：localStorage 持久化——插件重载后继续递增。否则 seq 归零后
 // 会被 BL 端 _last_seq（addon 常驻内存不重置）判 stale 全拒，且 BL 已按大序号
@@ -118,17 +134,22 @@ async function pushSnapshot() {
     const isInc = r.payload.deleted !== undefined;
     dbg(`[BB→BL] 推送 scene=${r.payload.scene_id} bones=${r.payload.bones.length} cubes=${r.payload.cubes.length} deleted=${(r.payload.deleted ?? []).length} seq=${r.payload.seq} ${isInc ? '增量' : '全量'}`);
     let res: Response;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), pushTimeoutMs());
     try {
       res = await fetch(BL_RECEIVER, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body,
+        signal: controller.signal,
       });
     } catch {
-      // Blender 接收端未起/端口冲突：退避重试（基线不动 → 重发变化）
-      dbg('[BB→BL] 推送失败（BL 接收端不可达），退避重试');
+      // Blender 接收端未起/端口冲突/超时：退避重试（基线不动 → 重发变化）
+      dbg('[BB→BL] 推送失败（BL 接收端不可达/超时），退避重试');
       scheduleRetry();
       return;
+    } finally {
+      clearTimeout(timer);
     }
     if (res.ok) {
       // 200 + stale：本包序号旧（更更新推送已应用）→ 内容被覆盖，基线不动、不重发
