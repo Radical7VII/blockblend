@@ -275,9 +275,19 @@ BBPlugin.register('blockblend', {
       maxCubesSetting = null;
     }
     pushBaseline = projectFingerprint();
+    // 场景切换（load/new_project）重置增量基线 sentFps：旧工程指纹表当
+    // diff 基线时，新工程对象全部算新增、旧工程 id 全部进 deleted → BL 端
+    // 按 deleted 误删共享 id 对象（复制场景 blockblend_id 保留，2026-08-07
+    // 与 BL 端 _sent_fps_scene_id 绑定对称）。重置为空表 → 首推全量（不带
+    // deleted），BL 端按全量差集合并，切工程安全。pushBaseline 不动：旧基线
+    // 与新工程指纹不同 → detectAndPush 判定变化 → 触发全量首推。
+    const onProjectChange = () => {
+      sentFps = new Map();
+      markDirty();
+    };
     editListener = Blockbench.on('finished_edit', markDirty);
-    loadListener = Blockbench.on('load_project', markDirty);
-    newProjectListener = Blockbench.on('new_project', markDirty);
+    loadListener = Blockbench.on('load_project', onProjectChange);
+    newProjectListener = Blockbench.on('new_project', onProjectChange);
   },
   onunload() {
     editListener?.delete();
