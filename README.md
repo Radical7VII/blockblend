@@ -95,7 +95,7 @@ BL (add-on)                        BB (plugin)
 
 反向同步已在真实 Blender 5.1 冒烟验证（2026-08-01）：BB 快照 → Empty（含 XZY 旋转映射）/Mesh（含非居中枢轴）/action（rest + delta 的 fcurve 值、插值、帧号、循环）全部正确；幂等重放不重复建对象、fcurve 不叠加；stale 对象删除、无 id 对象不动。跨语言联调：Python client GET /snapshot 拉到 BB 快照通过。
 
-分域权威/双向同步已在真实 Blender 5.1 冒烟验证（2026-08-04）：M1 增量对账 + rest 重映射；M2 动画 id 稳定 + 孤儿清理；双向 v2 receiver 端到端（POST /sync-reverse → apply → 幂等重放不重复、非法 payload 400、receiver 随 addon 启动 /health 200、BL 全量推送 harness 确认）；增量 v3（协议 version 3 + deleted 字段：编辑一个 cube → 增量只含它，删除 → deleted 列表，真实 Blender 冒烟 + 事件链路模拟 6 场景）。方向感知回环终止（ack 基线替代 2s 抑制，真实 Blender 冒烟：回声不推、BL 编辑推）。父子/坐标语义（2026-08-05）：标准 parent（移动/旋转父子跟随，与 BB 一致）替代 keep-transform；序列化发**模型坐标**（未旋转绝对，`_model_position` 递归）替代世界位置——旋转父下 BL 世界移动 → BB 显示沿世界方向；局部旋转改**左乘**（R_parent⁻¹·R_child，替代右乘世界旋转差）——旋转父下 BL 世界旋转 → BB 显示沿世界轴（euler 链路 Blender 'XZY' ↔ BB Three 'ZYX' 数值验证自洽）。真实 Blender 冒烟：round-trip 无损（移动/旋转）、Δpivot/Δrotation 映射后 BB 显示 = 世界 Δ、旋转动画 delta（rest 30 → pose 100 → 70）正确。自动化测试：Python 156 + TypeScript 58，全部通过（3 个 importer 用例需真实 Blender，离线跳过）。
+双向同步 v2（2026-08-04 ~ 08-07 真实 Blender 5.1 冒烟）：receiver 端到端（POST /sync-reverse → apply → 幂等重放不重复、非法 payload 400、receiver 随 addon 启动 /health 200）；增量 v3 两端对称（GL `_sent_fps`/`to_incremental` ↔ BB `sentFps`/`serializeIncremental`：编辑一个 cube → 增量只含它，删除 → deleted 列表，首推/场景切换全量）；BB→GL 确认协议（单调 seq 防乱序、apply 完成回 200/失败回 500、失败退避重试、fetch 在途去重）；方向感知回环终止（ack 基线，回声不推、GL 编辑推）。父子/坐标语义：标准 parent（子随父移动/旋转，与 BB 一致）+ 模型坐标序列化 + 左乘局部变换（详见 reverse-sync spec §10.11-10.12）；round-trip 无损（移动/旋转/缩放/动画 delta）。自动化测试：Python 195 + TypeScript 79 全过（3 个 importer 用例需真实 Blender，离线跳过）。
 
 ## 已知限制
 
@@ -113,7 +113,7 @@ BL (add-on)                        BB (plugin)
 - Blockbench 格式必须是 Bedrock；切到其他格式会提示并跳过应用。
 - 单窗口同步（连一个 Blockbench 实例）。
 - 断连后自动重试：发送失败按 1s→2s→4s→8s→10s 指数退避（封顶 10s），成功后清零；无需手动干预。
-- **Blender 本地接收端口固定 32457**：被其他程序占用时 receiver 启动失败（面板无显式提示，BB 推送会静默失败）。
+- **Blender 本地接收端口固定 32457**：被其他程序占用时 receiver 启动失败，N 面板状态框显示具体错误（`receiver.start_error`）。
 
 ## 开发
 

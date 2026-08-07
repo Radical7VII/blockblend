@@ -1,6 +1,6 @@
 # BlockBlend 设计文档：双向同步 v2（操作完成粒度）
 
-- 状态：**设计已确认（2026-08-04），实现中**
+- 状态：**已实现**（四期 v2 + 增量 v3 + 确认协议，2026-08-04 ~ 08-07）
 - 日期：2026-08-04
 - 取代：`2026-08-04-blockblend-bb-model-authority.md` 的分域权威模式（用户决策：不做单向权威，做真正双向）
 
@@ -87,16 +87,27 @@ BL (add-on)                        BB (plugin)
 - 真实 Blender 冒烟：起 receiver → 模拟 BB POST /sync-reverse → 场景更新（增量、幂等）。
 - 跨语言联调：Node harness 模拟 BB 变化检测推送 → BL receiver 接收 → apply；BL 推送 → BB apply → BB 不反向自推（基线重置）。
 
-## 7. 增量同步（2026-08-04 增量 v3）
+## 7. 增量同步（v3，两端对称）
 
-- **原则：自动同步只传变化的对象，手动按钮全量对齐**。BB → BL 自动推送（finished_edit 事件）走增量；「同步到 Blender」按钮（GET /snapshot）与 BL → BB 推送（watcher）仍全量（BL 端编辑频率低，动画全量体积可控）。
-- **协议 version 3**：`SyncPayload.deleted: string[]`——字段存在（含空数组）= 增量快照（接收端只 upsert payload 内对象 + 删 deleted 列表，**不做 keep_ids 差集删除**）；字段缺失 = 全量（旧行为）。旧端（v2）校验 version ≠ 2 → 400 拒绝 v3——增量绝不会被旧端当全量误删。
-- **per-object 指纹**（`objectFingerprints()`）：bone/cube 的 name/变换/尺寸/inflate/**parent id**（层级变化触发）+ 动画 name/length/loop/keyframe 细节；id 用 applier 持久 id（payload 同源）。bb_root 是合成根，不进指纹表、不参与增量。整体 `projectFingerprint()` = 所有 per-object 指纹拼接 hash（两者一致）。
-- **index.ts `sentFps`**：上次成功推送的对象指纹表。`serializeIncremental(prevFps)`：空表 → 全量（首推/插件重载）；否则只带指纹变化对象 + deleted（上次有、当前无的 id）。推送成功才更新 sentFps（失败重试会重发变化对象）；BB apply BL 推送成功后 sentFps 重置为当前（防把 BL 应用内容当变化重发）。
-- **BL 端**：`apply_snapshot` 增量模式删 `_delete_named_objects`（deleted id，子先于父）与 `_delete_named_actions`（deleted 里的动画 id → 删对应 action，只碰有 blockblend_id 的）。
-- 验证：TS 58 / Python 155 全过；真实 Blender 5.1 冒烟（v2 拒绝、增量删 b1 留 b2、空列表不碰）；事件链路模拟 6 场景（编辑一个 cube → 增量只含它；删除 → deleted 列表）。方向感知 ack 基线真实 Blender 冒烟（回声不推、BL 编辑推）。
+- **原则：自动同步只传变化的对象，手动按钮全量对齐**。「同步到 Blender」按钮（GET /snapshot）仍全量；两个方向的自动推送都走增量。
+- **协议 version 3**：`SyncPayload.deleted: string[]`——字段存在（含空数组）= 增量快照（接收端只 upsert payload 内对象 + 删 deleted 列表，**不做 keep_ids 差集删除**）；缺失 = 全量（旧行为）。旧端（v2）校验 version ≠ 2 → 400 拒绝 v3——增量绝不会被旧端当全量误删。
+- **per-object 指纹**：bone/cube 的 name/变换/尺寸/inflate/**parent id**（层级变化触发）+ 动画 name/length/loop/keyframe 细节；id 用 applier 持久 id（payload 同源）。bb_root 是合成根，不进指纹表。**cube 指纹含 UV 面矩形/旋转 + 纹理**（`texSig` = name+w×h，纹理改名/改尺寸也触发增量，不只 uuid）；整体 `projectFingerprint()` = 所有 per-object 指纹拼接 hash。
+- **BB → GL 增量**（`index.ts sentFps` / `serializeIncremental`）：空表 → 全量；否则只带指纹变化对象 + deleted。推送成功才更新 sentFps；GL apply 成功后 sentFps 重置（防把 GL 应用内容当变化重发）。增量加**父链锚点展开**（`expandAncestors`：变化对象的父 bone/祖先即使未变化也进 payload，GL 端 parenting 找得到父，不摘挂到根）。
+- **GL → BB 增量**（`watcher._sent_fps` / `serializer.to_incremental`，与 BB→GL 对称）：watcher 维护 per-object 指纹表基线（`object_fingerprints`，键约定 b:/c:/a: 前缀），`to_incremental` 只发变化对象 + deleted；首推/场景切换全量（不带 deleted）。**`_sent_fps` 必须绑 scene_id**：切换场景（blockblend_id 保留）后旧指纹表当基线 → 旧对象全进 deleted 被误删，故 scene_id 变化强制 `_sent_fps=None` 全量首推。
+- **GL 端 apply**：增量模式 `_delete_named_objects`（deleted id，子先于父）与 `_delete_named_actions`（deleted 动画 id → 删对应 action，只碰有 blockblend_id 的）。**增量动画 bone 查找回退场景**：增量 payload bones 只含变化对象，但动画全量序列化 → `_apply_animations` 的 bone_objs miss 时回退 `_find_by_id`（纯动画编辑 bones 空，否则 keyframe 全丢）；全量模式不回退（bones 覆盖全部，避免命中删除竞态旧对象）。
+- 验证：真实 Blender 5.1 headless 冒烟（首推全量 → 移动增量只含变化 cube → 删除进 deleted → 无变化全空）；事件链路模拟 6 场景。自动化：Python 195 / TS 79。
 
-## 8. 已知限制
+## 8. BB → GL 推送确认协议（2026-08-07）
+
+- **单调 seq 防乱序/重复**：BB 推送带单调 `seq`（`index.ts nextSeq()`，**localStorage 持久化**——插件重载后继续递增，否则归零会被 GL 端 `_last_seq` 判 stale 全拒）。receiver 在 `_pending_lock` 内 check-then-set 原子拒绝 ≤ 已处理序号的旧包，被拒回 **200 + `stale:true`**（BB 端基线不动、不重试，旧包内容已被更新推送覆盖）。
+- **apply 确认**：带 seq 的推送，receiver 主线程 apply 完成后经 threading.Event 通知 handler 线程——**200 = 已应用**（BB 增量基线 sentFps 可安全前移）；**500 = 应用失败/同步禁用/超时**（`APPLY_CONFIRM_TIMEOUT=8s`）→ BB 端基线不动。apply 异常的具体错误透传给 BB（不再笼统报 apply failed）。
+- **BB 端失败退避重试**：推送失败/被拒 → 1s→2s→4s→8s→10s 指数退避重发**最新增量**（sentFps 未前移 → 重发全部未确认变化），GL 未启动/禁用/apply 失败时恢复后自动补发，不丢编辑；成功 `clearRetry`。被更新推送覆盖的排队包立即 `superseded` 失败，不干等 8s 超时。
+- **fetch 在途去重**：`pushing` 标志 + `repushPending`——在途期间的编辑完成后立即重推（receiver 后写者赢 + seq 拒绝兜底）。
+- **BB 端基线 = 序列化快照时刻指纹**（`fnv1a([...nextFps].join('|'))`，非完成时 `projectFingerprint()`）：fetch 在途期间用户继续编辑时，完成时指纹把新编辑并入基线 → 静默检测误判「已推送」→ 该编辑永久丢失。与 GL 端 `_outgoing_fp`（payload 快照指纹）语义一致。
+- **GL 端 ack 基线**：`watcher._last_acked_fp` = 最后确认的序列化指纹（`coord.payload_fingerprint`）；`_timer_callback` 序列化后对比——相同（内容与 BB 推来一致，回声/幂等）→ 不推，不同（GL 真实编辑）→ 推；推送成功才前移基线。`receiver.apply` 成功后调 `watcher.ack_fingerprint()`。
+- **client 超时 3s**（从 1s 调大）：BB 端 apply 大 payload（几何+动画重建、UV 求解）可能 >1s，1s 把「服务器仍在处理」误判失败 → 面板误报未连接 + 重试风暴。
+
+## 9. 已知限制
 
 - 已知限制：不走 Undo 的 BB 修改（控制台/脚本直接改属性、纹理绘制位图）不触发 BB → BL 同步；纹理位图本来就不在同步内容里，几何/动画全部编辑路径均经 Undo 已验证（拖动、旋转、缩放、属性面板、keyframe、动画增删改/重命名、节点增删、Outliner 操作）。
 - 后改者赢：极端并发编辑丢改动，无冲突提示。
