@@ -131,9 +131,17 @@ export function objectFingerprints(): Map<string, string> {
           // UV 面与纹理进指纹：BB 改贴图/展开/面启用时增量 payload 必须带上
           //（否则 BL 端不重建 mesh，UV 永远旧）。texture 可为 Texture 对象或
           // uuid 字符串，统一取 uuid 参与签名（与 resolveTexture 路径无关）。
+          // 纹理改名/改尺寸同样要进指纹：resolveTexture 解析出 name/width/
+          // height 进 payload（BL 端材质名 + texture_size），uuid 不变但
+          // name/尺寸变时若不进指纹，增量同步漏推 → BL 端材质名/尺寸不更新
+          //（2026-08-07 修）。找不到纹理（uuid 无匹配）时回退 uuid 本身。
           const texRef = typeof c.texture === 'string' ? c.texture
             : (c.texture && typeof c.texture === 'object'
               ? String((c.texture as Texture).uuid ?? '') : '');
+          const texMeta = resolveTexture(c.texture, c.faces);
+          const texSig = texMeta
+            ? `${texMeta.name}:${texMeta.width}x${texMeta.height}`
+            : (texRef ? `u:${texRef}` : '');
           const facesSig = FACE_DIRS.map((dir) => {
             const f = (c.faces as any)?.[dir];
             if (!f) return '';
@@ -149,7 +157,7 @@ export function objectFingerprints(): Map<string, string> {
             return `${dir}:${f.enabled !== false}:${(f.uv ?? []).join(',')}:${f.rotation ?? 0}:${texUuid}`;
           }).join('|');
           out.set(`c:${id}`, fnv1a(
-            `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${texRef}:${facesSig}:${parentBoneId}`));
+            `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${texSig}:${facesSig}:${parentBoneId}`));
           if ((c as Cube).children?.length) walk((c as Cube).children, parentBoneId);
         }
       }
