@@ -245,6 +245,26 @@ test('UV/纹理变化改变对象指纹', () => {
   const faces2 = { north: { uv: [0, 0, 16, 8], rotation: 0, enabled: true } };
   assert.notEqual(fp(faces2, false), fp(faces, false), 'UV 矩形变化必须使指纹变化');
   assert.notEqual(fp(faces, 'skin'), fp(faces, false), '纹理变化必须使指纹变化');
+  const faces3 = { north: { uv: [0, 0, 8, 8], rotation: 0, enabled: false } };
+  assert.notEqual(fp(faces3, false), fp(faces, false), '面启用状态变化必须使指纹变化');
+});
+
+test('face 级 texture 为 Texture 对象 → 指纹可计算且与 uuid 字符串等价', () => {
+  // 回归（2026-08-07）：facesSig 曾用 JSON.stringify(c.faces)——face.texture
+  // 是 Texture 对象时递归序列化 canvas/image 大字段、键序不稳，极端循环引用
+  // 抛 TypeError 让 objectFingerprints 挂掉 → detectAndPush catch 吞异常 →
+  // 同步静默失效。改为显式字段（FACE_DIRS 固定序 + uv/rotation/enabled/uuid）。
+  const tex = new MockTexture({ name: 'skin' });
+  type FaceLike = { uv: number[]; rotation: number; enabled: boolean; texture?: string | MockTexture };
+  const make = (faces: Record<string, FaceLike> | undefined) => {
+    reset();
+    Outliner.root = [new MockCube({ from: [0, 0, 0], to: [8, 8, 8], faces })];
+    return [...objectFingerprints().values()][0];
+  };
+  const fObj = make({ north: { uv: [0, 0, 8, 8], rotation: 0, enabled: true, texture: tex } });
+  assert.ok(fObj, 'Texture 对象参与签名不抛异常');
+  const fStr = make({ north: { uv: [0, 0, 8, 8], rotation: 0, enabled: true, texture: tex.uuid } });
+  assert.equal(fObj, fStr, 'Texture 对象与 uuid 字符串引用同一纹理 → 签名一致');
 });
 
 test('stretch 变化改变对象指纹', () => {
@@ -552,6 +572,53 @@ test('serializeIncremental 编辑一个 cube → 增量只含它，deleted 空�
   assert.deepEqual(p.cubes.map((c: any) => c.name), ['B'], '只发变化的 cube');
   assert.deepEqual(p.bones, [], '无 group 变化不发 bone（bb_root 合成根不进指纹表）');
   assert.deepEqual(p.animations, []);
+});
+
+test('serializeIncremental 挂 bone 下的 cube 变化 → 父 bone 进 payload（层级锚点）', () => {
+  reset();
+  const g = new MockGroup({ name: 'Arm' });
+  const c = new MockCube({ name: 'Hand' });
+  g.children = [c];
+  Outliner.root = [g];
+  const first = serializeIncremental(new Map());
+  const fps = (first as any).nextFps as Map<string, string>;
+
+  // 只移动 cube（父 bone 未变）→ 增量必须带父 bone：BL 端 parenting 需要
+  // 找到父，否则把 cube 摘挂到根（层级丢失，2026-08-07 修）
+  c.origin = [5, 0, 0];
+  const r2 = serializeIncremental(fps);
+  assert.equal(r2.ok, true);
+  const p = (r2 as { ok: true; payload: any }).payload;
+  assert.deepEqual(p.cubes.map((x: any) => x.name), ['Hand'], '只发变化的 cube');
+  assert.deepEqual(p.bones.map((x: any) => x.name), ['Arm'], '父 bone 作为层级锚点进 payload');
+  assert.equal(p.bones[0].id, g.uuid);
+  assert.equal(p.cubes[0].bone, g.uuid, 'cube 的 bone 指向父');
+});
+
+test('serializeIncremental 嵌套 bone 变化 → 祖先链进 payload', () => {
+  reset();
+  const root = new MockGroup({ name: 'Root' });
+  const mid = new MockGroup({ name: 'Mid', children: [] });
+  const leaf = new MockGroup({ name: 'Leaf', children: [] });
+  root.children = [mid];
+  mid.children = [leaf];
+  Outliner.root = [root];
+  const first = serializeIncremental(new Map());
+  const fps = (first as any).nextFps as Map<string, string>;
+
+  // 只改最内层 bone → 祖先 Root/Mid 作为层级锚点进 payload
+  leaf.origin = [0, 16, 0];
+  const r2 = serializeIncremental(fps);
+  assert.equal(r2.ok, true);
+  const p = (r2 as { ok: true; payload: any }).payload;
+  assert.deepEqual(
+    p.bones.map((x: any) => x.name).sort(),
+    ['Leaf', 'Mid', 'Root'],
+    '变化 bone + 全部祖先进 payload');
+  const byName: Record<string, any> = {};
+  for (const b of p.bones) byName[b.name] = b;
+  assert.equal(byName['Leaf'].parent, mid.uuid, '父链完整');
+  assert.equal(byName['Mid'].parent, root.uuid);
 });
 
 test('serializeIncremental 删除 cube → deleted 含其 id', () => {

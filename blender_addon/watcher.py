@@ -8,7 +8,8 @@ import bpy
 import threading
 import traceback
 from datetime import datetime
-from .serializer import serialize_scene
+from typing import Dict
+from .serializer import serialize_scene, to_incremental
 from .client import SyncClient, next_retry_delay
 from .coord import payload_fingerprint
 from . import debuglog
@@ -29,6 +30,13 @@ _last_acked_fp: str | None = None
 # 模块级：_update_ui 是 _send 的嵌套闭包，看不到 _timer_callback 的局部变量。
 # _sending 保证同一时刻只有一个在途发送，无并发竞争。
 _outgoing_fp: str | None = None
+# 上次成功推送的对象指纹表（BL→BB 增量同步基线）：_update_ui 成功后前移。
+# None/空 = 未推送过（首推全量）；增量 payload 只带变化对象 + deleted。
+# 失败重试不更新 → 重发全部未确认变化（与 BB→BL sentFps 语义对称）。
+_sent_fps: Dict[str, str] | None = None
+# 在途发送的 per-object 指纹表（_start_send 设置，_update_ui 成功时前移 _sent_fps）。
+# 模块级：与 _outgoing_fp 同理（_update_ui 是 _send 的嵌套闭包）。
+_pending_next_fps: Dict[str, str] | None = None
 # 上次同步时的播放范围;变化时强制触发(改 frame_start/end 的 depsgraph 事件
 # 里 id 是 scene 本身,不是 MESH/EMPTY,会被 _has_relevant_change 过滤)
 _last_frame_range: tuple = None
@@ -40,14 +48,18 @@ def ack_fingerprint() -> None:
     之后 watcher 检测到与 BB 推来内容相同的状态（回声）时不推；
     BL 侧真实编辑使指纹变化时才推。成本 = 一次全量序列化
     （操作完成粒度 apply 频率低，可接受）。
+
+    同时前移增量基线 _sent_fps：BB 推来并 apply 后场景内容已变，
+    若基线不动，下次 BL 编辑会把 BB 推来的内容当「变化」重发。
     """
-    global _last_acked_fp
+    global _last_acked_fp, _sent_fps
     scene = bpy.context.scene
     if scene is None:
         return
     payload = _serialize(scene)
     if payload is not None:
         _last_acked_fp = payload_fingerprint(payload)
+        _, _sent_fps = to_incremental(payload, None)
 
 
 def _prefs():
@@ -162,7 +174,11 @@ def _timer_callback():
     _dirty = False
     payload = _serialize(scene)
     if payload is None:
+        # 序列化失败（异常）：本次编辑的 depsgraph 事件已消费，不会再次
+        # 触发——保留 _dirty 并走退避重试，恢复后自动补发，不永久丢编辑。
+        _dirty = True
         _timer = None
+        _schedule_retry()
         return None
     # 方向感知：内容与最后确认（BB 推来并 apply 后）一致 = 回声 → 不推
     fp = payload_fingerprint(payload)
@@ -170,6 +186,10 @@ def _timer_callback():
         debuglog.log(f"[BL→BB] 回声/幂等，跳过推送 fp={fp[:8]}")
         _timer = None
         return None
+    # BL→BB 增量同步（2026-08-07，与 BB→BL sentFps 对称）：
+    # 只发指纹变化的对象 + deleted，大场景每次编辑不再全量序列化+全量 POST。
+    # 首推（_sent_fps 为空）→ 全量（不带 deleted，接收端差集删除）。
+    inc_payload, next_fps = to_incremental(payload, _sent_fps)
     # 动画域推送时清理插件管理的孤儿 action（无引用 + 有 blockblend_id）
     from .serializer import prune_orphan_actions
     try:
@@ -177,7 +197,8 @@ def _timer_callback():
     except Exception:
         pass
     port = _port()
-    if not _start_send(payload, port):
+    # outgoing_fp 传全量指纹（ack 基线语义，回声检测用）；inc_payload 是传输内容
+    if not _start_send(inc_payload, port, next_fps=next_fps, outgoing_fp=fp):
         # 竞争窗口（_sending 刚置 True）：本次序列化结果不发送。
         # 保留 _dirty 让 _update_ui 完成后补发——在途 payload 不含本次变更，
         # 直接丢弃会永久丢失这些编辑。
@@ -185,13 +206,16 @@ def _timer_callback():
         _timer = None
         return None
     debuglog.log(f"[BL→BB] 推送 scene={payload.get('scene_id')} "
-                 f"bones={len(payload.get('bones') or [])} cubes={len(payload.get('cubes') or [])} "
-                 f"animations={len(payload.get('animations') or [])} fp={fp[:8]}")
+                 f"bones={len(inc_payload.get('bones') or [])} "
+                 f"cubes={len(inc_payload.get('cubes') or [])} "
+                 f"animations={len(inc_payload.get('animations') or [])} "
+                 f"deleted={len(inc_payload.get('deleted') or [])} "
+                 f"{'增量' if 'deleted' in inc_payload else '全量'} fp={fp[:8]}")
     # 短周期再跑一次，把期间产生的新变更吃掉
     return max(0.001, _debounce_ms() / 1000.0)
 
 
-def _start_send(payload, port) -> bool:
+def _start_send(payload, port, next_fps=None, outgoing_fp=None) -> bool:
     """起一个发送线程；已有在途发送时返回 False。
 
     全量快照幂等，跳过不会丢数据：被跳过的变更已在 _dirty 里，
@@ -201,12 +225,18 @@ def _start_send(payload, port) -> bool:
     _outgoing_fp 在这里统一设置（所有发送入口：防抖/重试/立即同步），
     在途时不覆盖——_update_ui 成功时用它前移 ack 基线，若入口漏设会
     把基线前移到旧值/None（回声推回或漏推，见 sync_now/_retry_callback）。
+
+    next_fps：本次发送内容的 per-object 指纹表（增量基线）。成功时
+    _update_ui 前移 _sent_fps；失败不更新 → 重发全部未确认变化。
+    outgoing_fp：ack 基线指纹。增量发送时传全量指纹（回声检测语义），
+    缺省回退 payload 指纹（全量发送场景一致）。
     """
-    global _sending, _outgoing_fp
+    global _sending, _outgoing_fp, _pending_next_fps
     if _sending:
         return False
     _sending = True
-    _outgoing_fp = payload_fingerprint(payload)
+    _outgoing_fp = outgoing_fp if outgoing_fp is not None else payload_fingerprint(payload)
+    _pending_next_fps = next_fps
     threading.Thread(target=_send, args=(payload, port), daemon=True).start()
     return True
 
@@ -217,7 +247,7 @@ def _send(payload, port):
     ok, error, warnings = client.post_sync(payload)
 
     def _update_ui():
-        global _retry_attempt, _retry_timer, _sending, _timer
+        global _retry_attempt, _retry_timer, _sending, _timer, _sent_fps
         s = bpy.context.scene
         # 已停止：丢弃飞行中线程的结果，不覆盖「已停止」状态；
         # 仍清 in-flight 标志，避免停止后同步被永久跳过
@@ -236,6 +266,9 @@ def _send(payload, port):
             # 推送成功 → ack 基线前移（本内容已确认；失败重试基线不动，重发不丢）
             global _last_acked_fp
             _last_acked_fp = _outgoing_fp
+            # 增量基线前移：下次只发新变化；失败不更新 → 重发全部未确认变化
+            if _pending_next_fps is not None:
+                _sent_fps = _pending_next_fps
             # BB 端应用时的非致命警告（动画引用不存在的 bone 等）追加到提示框
             if warnings:
                 base = s.blockblend_anim_warning
@@ -276,9 +309,14 @@ def _retry_callback():
         return None
     payload = _serialize(scene)
     if payload is None:
+        # 序列化失败：继续退避重试（同网络失败路径；恢复后自动补发）
+        _schedule_retry()
         return None
+    # 增量发送（与防抖路径一致）：重发全部未确认变化（_sent_fps 未前移）
+    inc_payload, next_fps = to_incremental(payload, _sent_fps)
+    fp = payload_fingerprint(payload)
     port = _port()
-    if not _start_send(payload, port):
+    if not _start_send(inc_payload, port, next_fps=next_fps, outgoing_fp=fp):
         # 有在途发送：放弃本次重试。在途发送失败时 _update_ui 会重新
         # 排重试，成功则无需重试
         return None
@@ -316,9 +354,11 @@ def sync_now():
     payload = _serialize(scene)
     if payload is None:
         return
+    # 手动对齐：增量基线重置为全量（对齐语义，后续增量从此刻状态 diff）；
+    # 在途时静默跳过（在途快照即对齐快照，幂等）
+    _, next_fps = to_incremental(payload, None)
     port = _port()
-    # 手动对齐：在途时静默跳过（在途快照即对齐快照，幂等）
-    _start_send(payload, port)
+    _start_send(payload, port, next_fps=next_fps)
 
 
 _HANDLER_ATTR = "_blockblend_depsgraph_handler"

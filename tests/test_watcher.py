@@ -123,8 +123,146 @@ def test_timer_callback_sends_and_schedules_next(fake_bpy):
             mock.patch.object(watcher, "_port", return_value=32456), \
             mock.patch.object(watcher, "_debounce_ms", return_value=80), \
             mock.patch.object(watcher, "_start_send",
-                              side_effect=lambda p, port: sent.append((p, port)) or True):
+                              side_effect=lambda p, port, next_fps=None, outgoing_fp=None: sent.append((p, port)) or True):
         result = watcher._timer_callback()
     assert result == pytest.approx(0.08)
     assert len(sent) == 1
     assert sent[0][1] == 32456
+
+
+def test_timer_callback_serialize_failure_keeps_dirty_and_retries(fake_bpy):
+    """序列化失败（异常）：_dirty 必须保留 + 走退避重试，不永久丢编辑。
+
+    回归（2026-08-07）：_dirty = False 在 _serialize 之前清除，失败后
+    depsgraph 事件已消费不会再次触发 → 本次编辑静默丢失。
+    """
+    from blender_addon import watcher
+    watcher._timer = object()
+    watcher._dirty = True
+    watcher._sending = False
+    watcher._last_acked_fp = None
+    watcher._outgoing_fp = None
+
+    with mock.patch.object(watcher, "_serialize", return_value=None), \
+            mock.patch.object(watcher, "_schedule_retry") as retry:
+        result = watcher._timer_callback()
+    assert result is None
+    assert watcher._timer is None
+    assert watcher._dirty is True  # 保留，恢复后补发
+    retry.assert_called_once()  # 走退避重试（不依赖新的 depsgraph 事件）
+
+
+def test_retry_callback_serialize_failure_keeps_retrying(fake_bpy):
+    """重试路径序列化失败：继续排下一次重试，不静默放弃。"""
+    from blender_addon import watcher
+    watcher._retry_timer = None
+    watcher._retry_attempt = 0
+
+    with mock.patch.object(watcher, "_serialize", return_value=None), \
+            mock.patch.object(watcher, "_schedule_retry") as retry:
+        result = watcher._retry_callback()
+    assert result is None
+    retry.assert_called_once()
+
+
+# ── BL→BB 增量同步（2026-08-07）──────────────────────────────────────
+
+FULL_PAYLOAD = {"protocol": "blockblend", "version": 3, "source": "blender",
+                "scene_id": "m", "scale": 1.0,
+                "bones": [{"id": "bb_root", "name": "bb_root", "parent": None,
+                           "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
+                          {"id": "b1", "name": "B", "parent": "bb_root",
+                           "pivot": [1, 2, 3], "rotation": [0, 0, 0]}],
+                "cubes": [{"id": "c1", "name": "C", "bone": "b1",
+                           "origin": [0, 0, 0], "size": [1, 1, 1],
+                           "pivot": [1, 2, 3], "rotation": [0, 0, 0],
+                           "inflate": 0.0, "uv": None, "texture": None}],
+                "animations": []}
+
+
+def test_timer_callback_first_push_is_full(fake_bpy):
+    """首推（_sent_fps 为空）→ 全量发送（不带 deleted），基线更新为全量指纹表。"""
+    from blender_addon import watcher
+    watcher._timer = object()
+    watcher._dirty = True
+    watcher._sending = False
+    watcher._last_acked_fp = None
+    watcher._sent_fps = None
+    watcher._outgoing_fp = None
+    sent = []
+    with mock.patch.object(watcher, "_serialize", return_value=FULL_PAYLOAD), \
+            mock.patch.object(watcher, "_port", return_value=32456), \
+            mock.patch.object(watcher, "_debounce_ms", return_value=80), \
+            mock.patch.object(watcher, "_start_send",
+                              side_effect=lambda p, port, **kw: sent.append((p, port, kw)) or True):
+        result = watcher._timer_callback()
+    assert result == pytest.approx(0.08)
+    assert len(sent) == 1
+    payload, port, kw = sent[0]
+    assert "deleted" not in payload, "首推全量不带 deleted"
+    assert kw["outgoing_fp"] is not None, "outgoing_fp = 全量指纹（ack 基线语义）"
+    assert kw["next_fps"] is not None, "next_fps = 全量指纹表（增量基线）"
+    assert "b:b1" in kw["next_fps"] and "c:c1" in kw["next_fps"]
+
+
+def test_timer_callback_incremental_after_first(fake_bpy):
+    """已推送过（_sent_fps 非空）→ 只发变化对象 + deleted。"""
+    from blender_addon.serializer import to_incremental
+    from blender_addon import watcher
+    _, prev_fps = to_incremental(FULL_PAYLOAD, None)
+    watcher._timer = object()
+    watcher._dirty = True
+    watcher._sending = False
+    watcher._last_acked_fp = None
+    watcher._sent_fps = prev_fps
+    watcher._outgoing_fp = None
+    # b1 移动（pivot 变化），c1 不变
+    moved = dict(FULL_PAYLOAD)
+    moved["bones"] = [
+        {"id": "bb_root", "name": "bb_root", "parent": None,
+         "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
+        {"id": "b1", "name": "B", "parent": "bb_root",
+         "pivot": [9, 9, 9], "rotation": [0, 0, 0]}]
+    sent = []
+    with mock.patch.object(watcher, "_serialize", return_value=moved), \
+            mock.patch.object(watcher, "_port", return_value=32456), \
+            mock.patch.object(watcher, "_debounce_ms", return_value=80), \
+            mock.patch.object(watcher, "_start_send",
+                              side_effect=lambda p, port, **kw: sent.append((p, port, kw)) or True):
+        result = watcher._timer_callback()
+    assert len(sent) == 1
+    payload, _, kw = sent[0]
+    assert "deleted" in payload, "增量 payload 带 deleted 字段"
+    assert [b["id"] for b in payload["bones"]] == ["b1"], "只发变化的 bone"
+    assert payload["cubes"] == [], "未变化 cube 不带"
+    assert kw["outgoing_fp"] is not None, "ack 基线 = 全量指纹（非增量指纹）"
+
+
+def test_start_send_failure_keeps_sent_fps(fake_bpy):
+    """发送失败：_sent_fps 不动（重发全部未确认变化），成功才前移。"""
+    from blender_addon import watcher
+    watcher._sending = False
+    watcher._sent_fps = {"b:b1": "old"}
+    watcher._outgoing_fp = None
+    with mock.patch.object(watcher, "threading") as thr:
+        ok = watcher._start_send(FULL_PAYLOAD, 32456, next_fps={"b:b1": "new"})
+    assert ok is True
+    # 失败路径（_update_ui 不更新 _sent_fps）：模拟未成功
+    assert watcher._sent_fps == {"b:b1": "old"}  # 直到成功才前移
+
+
+def test_sync_now_resets_incremental_baseline(fake_bpy):
+    """手动对齐（sync_now）：全量发送 + 增量基线重置为当前全量指纹表。"""
+    from blender_addon import watcher
+    watcher._sending = False
+    watcher._sent_fps = {"b:stale": "x"}  # 旧基线
+    sent = []
+    with mock.patch.object(watcher, "_serialize", return_value=FULL_PAYLOAD), \
+            mock.patch.object(watcher, "_port", return_value=32456), \
+            mock.patch.object(watcher, "_start_send",
+                              side_effect=lambda p, port, **kw: sent.append((p, kw)) or True):
+        watcher.sync_now()
+    assert len(sent) == 1
+    payload, kw = sent[0]
+    assert "deleted" not in payload, "手动对齐 = 全量"
+    assert "b:b1" in kw["next_fps"] and "b:stale" not in kw["next_fps"], "基线重置为当前全量"

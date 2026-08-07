@@ -198,7 +198,13 @@ class Applier {
         warnings: [],
       };
     }
-    const diff = computeDiff(this.lastPayload, payload);
+    // 增量 payload（BL 推来带 deleted 字段）：只 upsert payload 内对象 + 删
+    // deleted 显式列出的 id，不做差集删除——全量 diff 会把「本次未发送的未变化
+    // 对象」当 removed 误删。与 importer 端 is_incremental 语义一致
+    //（payload.deleted 存在即增量，缺失即全量）。
+    const diff = payload.deleted !== undefined
+      ? this.incrementalDiff(payload)
+      : computeDiff(this.lastPayload, payload);
     // 先恢复持久化绑定：重启后内存反查表为空，正向查找链靠 idMap 兜底
     this.loadIdMap(payload.scene_id);
     const uuidBones = this.indexUuidBones();
@@ -233,6 +239,20 @@ class Applier {
       const msg = e instanceof Error ? e.message : String(e);
       return { ok: false, error: msg, applied: { bones: 0, cubes: 0 }, warnings: [] };
     }
+  }
+
+  // 增量 payload → diff：payload 内对象全部视为 added（applyBones/applyCubes
+  // 内部有复用链，已有节点会走更新路径，不重复创建），deleted 显式删除。
+  // 关键：不推断 removed——增量 payload 只含变化对象，差集推断会把
+  // 「上次全量有、本次增量没发」的未变化对象误删。
+  private incrementalDiff(payload: SyncPayload): Diff {
+    const removed = [...(payload.deleted ?? [])];
+    return {
+      sceneChanged: this.lastPayload !== null && this.lastPayload.scene_id !== payload.scene_id,
+      bones: { added: payload.bones, removed, updated: [] },
+      cubes: { added: payload.cubes, removed, updated: [] },
+      animations: { added: payload.animations ?? [], removed, updated: [] },
+    };
   }
 
   // 全树索引：payload id == 节点 uuid 时复用既有节点（BB 原生工程 / 插件

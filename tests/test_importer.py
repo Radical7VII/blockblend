@@ -1150,6 +1150,38 @@ def test_incremental_animation_uses_unchanged_bone_from_scene():
         "未变化 bone 的动画通道必须更新（回退场景查找）"
 
 
+def test_incremental_cube_move_keeps_bone_parent():
+    """增量移动挂 bone 下的 cube：父 bone（未变化）作为层级锚点进 payload →
+    BL 端 parenting 找到父，cube 不摘挂到根。
+
+    回归（2026-08-07）：增量 payload 只含变化对象，旧实现连父 bone 都不带，
+    BL 端 bone_objs 无父 → _parent_bone(parent=None) 把 cube 挂到根
+    （层级丢失 + location 错当世界坐标）。BB 端 serializeIncremental 现已
+    把变化对象的父链展开进 bones 过滤集。
+    """
+    scene = FakeScene()
+    data = FakeData()
+    # 全量：bone B + cube C（挂 B 下）
+    apply_snapshot(scene, _payload(
+        bones=[_bone("bb_root"), _bone("b1", name="B")],
+        cubes=[_cube("c1", bone="b1")]), 16.0, data=data)
+    b = next(o for o in scene.objects if o.blockblend_id == "b1")
+    c = next(o for o in scene.objects if o.blockblend_id == "c1")
+    assert c.parent is b, "全量后 cube 挂在 bone 下"
+
+    # 增量：只发变化的 cube（带父 bone b1 作锚点），B 的 pivot 不变
+    inc = _payload(
+        bones=[_bone("bb_root"), _bone("b1", name="B")],
+        cubes=[_cube("c1", bone="b1", origin=(16.0, 0.0, 0.0))],
+        deleted=[])
+    apply_snapshot(scene, inc, 16.0, data=data)
+    assert c.parent is b, "增量移动 cube 不得摘挂到根（父链锚点）"
+    # 位置：location = pivot_c − pivot_b（父局部），父 B 在原点
+    # pivot=(8,8,8) → to_bl_vec([8,8,8],16) = (−0.5, 0.5, 0.5)
+    assert all(abs(x - e) < 1e-9 for x, e in zip(c.location, (-0.5, 0.5, 0.5))), \
+        "cube 位置按父局部更新"
+
+
 def test_incremental_cube_keeps_unchanged_bone_parent():
     """增量 cube 的父 bone 不在本轮 payload → 回退场景查找，不摘挂到根。
 

@@ -134,7 +134,20 @@ export function objectFingerprints(): Map<string, string> {
           const texRef = typeof c.texture === 'string' ? c.texture
             : (c.texture && typeof c.texture === 'object'
               ? String((c.texture as Texture).uuid ?? '') : '');
-          const facesSig = JSON.stringify(c.faces ?? null);
+          const facesSig = FACE_DIRS.map((dir) => {
+            const f = (c.faces as any)?.[dir];
+            if (!f) return '';
+            // face.texture 可为 Texture 对象或 uuid 字符串——只用 uuid 参与
+            // 签名（不 JSON.stringify 整个对象：Texture 含 canvas/image 大
+            // 字段、键序不稳，极端循环引用会抛 TypeError 让指纹函数挂掉，
+            // detectAndPush 的 catch 吞异常 → 同步静默失效）。与 payload 的
+            // uv 输出（FACE_DIRS 顺序、{uv, rotation}）逐面对齐，避免
+            // 「指纹变但 payload 没变」的多余推送 / 漏推。
+            const texUuid = typeof f.texture === 'string' ? f.texture
+              : (f.texture && typeof f.texture === 'object'
+                ? String((f.texture as Texture).uuid ?? '') : '');
+            return `${dir}:${f.enabled !== false}:${(f.uv ?? []).join(',')}:${f.rotation ?? 0}:${texUuid}`;
+          }).join('|');
           out.set(`c:${id}`, fnv1a(
             `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${texRef}:${facesSig}:${parentBoneId}`));
           if ((c as Cube).children?.length) walk((c as Cube).children, parentBoneId);
@@ -179,9 +192,83 @@ export type IncrementalResult =
 export function serializeIncremental(
   prevFps: Map<string, string>,
 ): IncrementalResult {
-  const all = serializeAll();
-  if ('error' in all) return { ok: false, error: all.error };
   const currFps = objectFingerprints();
+
+  // 首推（空表）→ 全量：先全量序列化（含 bb_root），不带 deleted
+  if (prevFps.size === 0) {
+    const all = serializeAll();
+    if ('error' in all) return { ok: false, error: all.error };
+    const payload: SyncPayload = {
+      protocol: 'blockblend',
+      version: 3,
+      source: 'blockbench',
+      scene_id: Project?.name ?? 'untitled',
+      scale: 1.0,
+      bones: all.bones,
+      cubes: all.cubes,
+      animations: all.animations,
+    };
+    return { ok: true, payload, nextFps: currFps };
+  }
+
+  // 增量：先 diff 指纹找出变化 id 集，再只序列化这些对象——
+  // 旧实现每次推送都 serializeAll() 全量序列化（含全部动画 keyframe
+  // 提取），大工程每次编辑都白做全量活，改一处动全身。
+  const changedBones = new Set<string>();
+  const changedCubes = new Set<string>();
+  const changedAnims = new Set<string>();
+  const deleted: string[] = [];
+  for (const [key, fp] of currFps) {
+    if (fp !== prevFps.get(key)) {
+      const prefix = key[0];
+      const id = key.slice(2);
+      if (prefix === 'b') changedBones.add(id);
+      else if (prefix === 'c') changedCubes.add(id);
+      else if (prefix === 'a') changedAnims.add(id);
+    }
+  }
+  for (const key of prevFps.keys()) {
+    if (!currFps.has(key)) deleted.push(key.slice(2));
+  }
+
+  // 父链必须进 payload：变化对象的父 bone（及祖先）即使未变化也要带上，
+  // 否则 BL 端 parenting 找不到父 → 把对象摘挂到根（层级丢失 + location
+  // 错当世界坐标，既有 bug，2026-08-07 修）。bone 未变化时 BL 端 upsert
+  // 幂等跳过写入，仅作为层级锚点。
+  const parentOf = new Map<string, string>();
+  const collectParents = (nodes: OutlinerNode[], parentBoneId: string) => {
+    for (const n of nodes ?? []) {
+      if (n.type === 'group') {
+        const g = n as Group;
+        parentOf.set(applier.getBoneId(g) ?? g.uuid, parentBoneId);
+        if (g.children?.length) collectParents(g.children, applier.getBoneId(g) ?? g.uuid);
+      } else if (n.type === 'cube') {
+        const c = n as Cube;
+        parentOf.set(applier.getCubeId(c) ?? c.uuid, parentBoneId);
+        if (c.children?.length) collectParents(c.children, parentBoneId);
+      }
+    }
+  };
+  if (typeof Outliner !== 'undefined' && Array.isArray(Outliner.root)) {
+    collectParents(Outliner.root, ROOT_ID);
+  }
+  const expandedBones = new Set(changedBones);
+  const expandAncestors = (id: string) => {
+    let cur = parentOf.get(id);
+    while (cur && cur !== ROOT_ID) {
+      expandedBones.add(cur);
+      cur = parentOf.get(cur);
+    }
+  };
+  for (const id of changedBones) expandAncestors(id);
+  for (const id of changedCubes) expandAncestors(id);
+
+  const all = serializeAll({
+    bones: expandedBones,
+    cubes: changedCubes,
+    anims: changedAnims,
+  });
+  if ('error' in all) return { ok: false, error: all.error };
 
   const payload: SyncPayload = {
     protocol: 'blockblend',
@@ -192,68 +279,66 @@ export function serializeIncremental(
     bones: all.bones,
     cubes: all.cubes,
     animations: all.animations,
+    deleted,
   };
-
-  if (prevFps.size === 0) {
-    // 首推：全量（不带 deleted）
-    return { ok: true, payload, nextFps: currFps };
-  }
-
-  const changed = (prefix: 'b' | 'c' | 'a', list: { id: string }[]) =>
-    list.filter((x) => {
-      const fp = currFps.get(`${prefix}:${x.id}`);
-      const prev = prevFps.get(`${prefix}:${x.id}`);
-      return fp !== undefined && fp !== prev;
-    });
-
-  payload.bones = changed('b', all.bones);
-  payload.cubes = changed('c', all.cubes);
-  payload.animations = changed('a', all.animations);
-  // 上次有、当前没有的对象 → 显式删除
-  const deleted: string[] = [];
-  for (const key of prevFps.keys()) {
-    if (!currFps.has(key)) deleted.push(key.slice(2));
-  }
-  payload.deleted = deleted;
 
   return { ok: true, payload, nextFps: currFps };
 }
 
-/** 当前全量序列化（bones/cubes/animations），serializeProject 与 serializeIncremental 共用。 */
-function serializeAll():
+/** 当前序列化（bones/cubes/animations），serializeProject 与 serializeIncremental 共用。
+ *
+ * filter（增量模式）：只序列化指纹 diff 出的变化 id 集——旧实现每次编辑都
+ * 全量序列化（含全部动画 keyframe 提取），大工程改一处动全身。过滤后
+ * bb_root 合成根不进 payload（增量语义：bone 无变化即空数组，BL 端
+ * 增量不依赖 bb_root 存在），调试限制（max_cubes）只约束全量对齐，
+ * 增量变化对象必须完整发送（否则永远不同步）。
+ */
+function serializeAll(filter?: {
+  bones: Set<string>; cubes: Set<string>; anims: Set<string>;
+}):
   | { bones: BonePayload[]; cubes: CubePayload[]; animations: AnimationPayload[] }
   | { error: string } {
   if (typeof Format === 'undefined' || Format.id !== 'bedrock') {
     return { error: '当前项目格式不是 Bedrock，请在 Blockbench 切换到 Bedrock 格式' };
   }
 
-  const bones: BonePayload[] = [
-    { id: ROOT_ID, name: ROOT_ID, parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] },
-  ];
+  const bones: BonePayload[] = [];
+  if (!filter) {
+    // 全量模式：合成根恒在（BB 端 rootGroup 引用）
+    bones.push({ id: ROOT_ID, name: ROOT_ID, parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] });
+  }
   const cubes: CubePayload[] = [];
 
   // 递归遍历 outliner:group → bone,cube → mesh;locator/texture_mesh/null_object/mesh 跳过。
   // cube 若有 children 也以同 boneId 递归(防御)。
   // 调试限制：只序列化前 N 个 cube（bones 保留全部，父链完整）。
   // 仅影响本次 payload 内容；接收端配合跳过差集删除（见 applier/importer）。
-  const limitCubes = maxCubes();
+  const limitCubes = filter ? null : maxCubes();
   let cubeCount = 0;
   const walk = (nodes: OutlinerNode[], parentBoneId: string) => {
     for (const node of nodes) {
       if (node.type === 'group') {
         const g = node as Group;
         const id = applier.getBoneId(g) ?? g.uuid;
-        bones.push({
-          id,
-          name: g.name,
-          parent: parentBoneId,
-          pivot: [...g.origin] as [number, number, number],
-          rotation: [...g.rotation] as [number, number, number],
-        });
-        dbg(`[BB→BL] bone ${g.name}(${id}) pivot=${fmt(g.origin)} rot=${fmt(g.rotation)} parent=${parentBoneId}`);
+        // 过滤模式只发变化的 bone；children 仍需递归（子可能变化）
+        if (!filter || filter.bones.has(id)) {
+          bones.push({
+            id,
+            name: g.name,
+            parent: parentBoneId,
+            pivot: [...g.origin] as [number, number, number],
+            rotation: [...g.rotation] as [number, number, number],
+          });
+          dbg(`[BB→BL] bone ${g.name}(${id}) pivot=${fmt(g.origin)} rot=${fmt(g.rotation)} parent=${parentBoneId}`);
+        }
         if (g.children?.length) walk(g.children, id);
       } else if (node.type === 'cube') {
         const c = node as Cube;
+        const id = applier.getCubeId(c) ?? c.uuid;
+        if (filter && !filter.cubes.has(id)) {
+          if (c.children?.length) walk(c.children, parentBoneId);
+          continue;
+        }
         if (limitCubes !== null && cubeCount >= limitCubes) {
           dbg(`[BB→BL] 调试限制：只同步前 ${limitCubes} 个 cube，跳过 ${c.name}`);
           // cube 的 children 仍递归（防御），父链不受影响
@@ -261,7 +346,6 @@ function serializeAll():
           continue;
         }
         cubeCount++;
-        const id = applier.getCubeId(c) ?? c.uuid;
         const tex = resolveTexture(c.texture, c.faces);
         let uv: CubePayload['uv'] = null;
         if (tex) {
@@ -325,6 +409,8 @@ function serializeAll():
 
   const animations: AnimationPayload[] = [];
   for (const anim of AnimationItem.all) {
+    const aid = applier.getAnimId(anim) ?? anim.uuid;
+    if (filter && !filter.anims.has(aid)) continue;
     const bonesByAnim: Record<string, BoneChannel> = {};
     for (const animatorId of Object.keys(anim.animators)) {
       const animator = anim.animators[animatorId];
