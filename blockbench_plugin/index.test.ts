@@ -268,6 +268,46 @@ test('在途窗口内编辑并入推送完成（基线不得吞掉编辑）', as
   });
 });
 
+test('场景切换（load_project）重置增量基线 → 下次推送全量不带 deleted', async () => {
+  // 回归（2026-08-07）：旧工程同步后 sentFps 含旧 id；切工程后若基线不动，
+  // 新工程对象全算新增、旧工程 id 全进 deleted → BL 端按 deleted 误删共享
+  // id 对象（复制场景 blockblend_id 保留）。修复：切工程重置 sentFps 为空表
+  // → serializeIncremental 首推全量（无 deleted 字段），BL 端差集合并安全。
+  fetchQueue = [{ status: 200 }, { status: 200 }];
+  fetchCalls = [];
+  localStorageMock._m.clear();
+  resetListeners();
+  resetOutliner();
+  await withPlugin(async () => {
+    // 工程 A：同步一次（sentFps 前移为 A 的指纹表）
+    addBone('BoneA');
+    markDirty();
+    await sleep(700);
+    assert.equal(fetchCalls.length, 1, '工程 A 首次推送');
+    assert.equal(fetchCalls[0].body.deleted, undefined, '首推全量不带 deleted');
+
+    // 切工程：load_project 事件 → 旧基线作废，下次必须全量首推
+    resetOutliner();
+    addBone('BoneB');  // 新工程内容
+    (listeners['load_project'] ?? []).forEach((cb) => cb());
+    await sleep(700);
+    assert.equal(fetchCalls.length, 2, '切工程后应推送一次');
+    assert.equal(fetchCalls[1].body.deleted, undefined,
+      '切工程后首推必须全量（不带 deleted）——旧工程 id 不得进 deleted 被误删');
+    assert.ok(fetchCalls[1].body.bones.some((b: any) => b.name === 'BoneB'),
+      '推送内容为新工程');
+
+    // 后续编辑恢复增量语义
+    const g = (globalThis as any).Outliner.root[0];
+    g.name = 'BoneB2';
+    markDirty();
+    await sleep(700);
+    assert.equal(fetchCalls.length, 3);
+    assert.ok(Array.isArray(fetchCalls[2].body.deleted),
+      '切工程后的后续编辑恢复增量（deleted 数组存在）');
+  });
+});
+
 test('fetch 超时（BL 无响应）→ abort → 退避重试，不永久卡死 pushing', async () => {
   // 回归（2026-08-07）：pushSnapshot 的 fetch 无超时——BL 进程挂起/崩溃但
   // 端口未关时 fetch 永久 pending → pushing 卡 True → 后续编辑只进
