@@ -1337,3 +1337,40 @@ def test_to_incremental_uv_texture_change_invalidates_cube_fp():
     cube_tex = dict(cube, texture="grass")
     inc, _ = to_incremental(_inc_payload([], [cube_tex], []), prev_fps)
     assert [c["id"] for c in inc["cubes"]] == ["c1"]
+
+
+def test_to_incremental_cross_scene_prev_fps_pollutes_deleted():
+    """跨场景 diff：旧场景指纹表会让新场景全部对象进 deleted（误删风险）。
+
+    场景 A 推送后切换到场景 B（复制场景时 blockblend_id 保留）：B 的对象
+    与 A 完全不同，但 prev_fps 还是 A 的——B 的新对象全算「新增」（正确），
+    A 的旧对象全算「删除」进 deleted（错误：B 里根本没有这些 id，BB 端若
+    按 blockblend_id 删会误删仍存在的共享对象）。watcher 已按 scene_id
+    强制全量首推（见 test_watcher），此处验证 to_incremental 的原始行为
+    暴露该风险，防止未来误用旧基线。
+    """
+    from blender_addon.serializer import to_incremental
+    payload_a = _inc_payload(
+        bones=[{"id": "bb_root", "name": "bb_root", "parent": None,
+                "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
+               {"id": "boneA", "name": "A", "parent": "bb_root",
+                "pivot": [0, 16, 0], "rotation": [0, 0, 0]}],
+        cubes=[{"id": "cubeA", "name": "CA", "bone": "boneA",
+                "origin": [0, 0, 0], "size": [16, 16, 16],
+                "pivot": [8, 8, 8], "rotation": [0, 0, 0], "inflate": 0}],
+        animations=[])
+    _, prev_fps = to_incremental(payload_a, None)
+
+    payload_b = _inc_payload(
+        bones=[{"id": "bb_root", "name": "bb_root", "parent": None,
+                "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
+               {"id": "boneB", "name": "B", "parent": "bb_root",
+                "pivot": [0, 0, 0], "rotation": [0, 0, 0]}],
+        cubes=[{"id": "cubeB", "name": "CB", "bone": "boneB",
+                "origin": [0, 0, 0], "size": [8, 8, 8],
+                "pivot": [4, 4, 4], "rotation": [0, 0, 0], "inflate": 0}],
+        animations=[])
+    inc, _ = to_incremental(payload_b, prev_fps)
+    # 缺陷暴露：deleted 含场景 A 的 id（boneA/cubeA）——B 场景里没有它们
+    assert "boneA" in inc["deleted"], "旧场景对象被误判为删除"
+    assert "cubeA" in inc["deleted"]

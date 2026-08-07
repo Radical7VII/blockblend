@@ -40,6 +40,13 @@ class BlockBlendPanel(bpy.types.Panel):
         box = layout.box()
         icon = 'LINKED' if scene.blockblend_status == "已连接" else 'UNLINKED'
         box.label(text=f"状态: {scene.blockblend_status}", icon=icon)
+        # 接收端启动失败（端口被占）：BB→BL 推送静默失效，必须在面板明示
+        try:
+            from . import receiver
+            if receiver.start_error:
+                box.label(text=receiver.start_error, icon='ERROR')
+        except Exception:
+            pass
         if scene.blockblend_last_error:
             # Blender label 无 tooltip 参数（报错重灾区）；错误串来自 client.py 均较短，完整显示
             box.label(text=scene.blockblend_last_error, icon='ERROR')

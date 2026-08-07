@@ -31,6 +31,11 @@ _timer = None
 _server = None
 _thread = None
 _last_seq = 0          # 已接受的最大推送序号（BB→BL 乱序/重试去重；锁内读写）
+# 启动失败原因（端口占用等）：addon register 时无 scene 上下文写不了面板
+# 属性，存模块级供 ui 面板读取展示——否则 BB 推送静默失效用户完全无感知
+# （2026-08-07：端口被常驻 Blender 占用时，BB 端 fetch 失败退避重试，
+#  面板只显示「未连接」，不说明为什么）。stop() 清空。
+start_error: str = ""
 
 
 def _scale() -> float:
@@ -201,13 +206,17 @@ def _tick():
 
 def start() -> bool:
     """启动接收端（addon 启用时调用）。端口被占时记录错误并返回 False。"""
-    global _server, _thread, _timer
+    global _server, _thread, _timer, start_error
     if _server is not None:
+        start_error = ""
         return True
     try:
         _server = ThreadingHTTPServer(('127.0.0.1', RECEIVER_PORT), _Handler)
+        start_error = ""
     except OSError as e:
-        print(f"[blockblend] 接收端口 {RECEIVER_PORT} 被占用: {e}")
+        start_error = (f"接收端口 {RECEIVER_PORT} 被占用，Blockbench→Blender "
+                       f"推送不可用（退出占用该端口的 Blender 后重新启用 addon）: {e}")
+        print(f"[blockblend] {start_error}")
         return False
     _thread = threading.Thread(target=_server.serve_forever, daemon=True)
     _thread.start()
@@ -218,7 +227,7 @@ def start() -> bool:
 
 def stop() -> None:
     """停止接收端（addon 卸载时调用）。"""
-    global _server, _thread, _timer
+    global _server, _thread, _timer, start_error
     if _timer is not None:
         import bpy
         try:
@@ -234,3 +243,4 @@ def stop() -> None:
             pass
         _server = None
     _thread = None
+    start_error = ""

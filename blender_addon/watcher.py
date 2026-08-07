@@ -34,9 +34,15 @@ _outgoing_fp: str | None = None
 # None/空 = 未推送过（首推全量）；增量 payload 只带变化对象 + deleted。
 # 失败重试不更新 → 重发全部未确认变化（与 BB→BL sentFps 语义对称）。
 _sent_fps: Dict[str, str] | None = None
+# _sent_fps 所属的 scene_id：场景切换（scene_id 变化）时旧场景指纹表不能
+# 当新场景的 diff 基线——新场景对象全部算「新增」本无碍，但旧场景对象
+# 会全部进 deleted 被 BB 端误删（复制场景时 blockblend_id 保留 → 共享 id
+# 对象被删）。切场景强制回退全量首推（2026-08-07 修）。
+_sent_fps_scene_id: str | None = None
 # 在途发送的 per-object 指纹表（_start_send 设置，_update_ui 成功时前移 _sent_fps）。
 # 模块级：与 _outgoing_fp 同理（_update_ui 是 _send 的嵌套闭包）。
 _pending_next_fps: Dict[str, str] | None = None
+_pending_next_fps_scene_id: str | None = None
 # 上次同步时的播放范围;变化时强制触发(改 frame_start/end 的 depsgraph 事件
 # 里 id 是 scene 本身,不是 MESH/EMPTY,会被 _has_relevant_change 过滤)
 _last_frame_range: tuple = None
@@ -52,7 +58,7 @@ def ack_fingerprint() -> None:
     同时前移增量基线 _sent_fps：BB 推来并 apply 后场景内容已变，
     若基线不动，下次 BL 编辑会把 BB 推来的内容当「变化」重发。
     """
-    global _last_acked_fp, _sent_fps
+    global _last_acked_fp, _sent_fps, _sent_fps_scene_id
     scene = bpy.context.scene
     if scene is None:
         return
@@ -60,6 +66,7 @@ def ack_fingerprint() -> None:
     if payload is not None:
         _last_acked_fp = payload_fingerprint(payload)
         _, _sent_fps = to_incremental(payload, None)
+        _sent_fps_scene_id = payload.get("scene_id")
 
 
 def _prefs():
@@ -189,6 +196,13 @@ def _timer_callback():
     # BL→BB 增量同步（2026-08-07，与 BB→BL sentFps 对称）：
     # 只发指纹变化的对象 + deleted，大场景每次编辑不再全量序列化+全量 POST。
     # 首推（_sent_fps 为空）→ 全量（不带 deleted，接收端差集删除）。
+    # 场景切换（scene_id 变）：旧场景指纹表不能当 diff 基线（旧对象全部进
+    # deleted 被误删）→ 强制全量首推并更新归属 scene_id。
+    scene_id = payload.get("scene_id")
+    global _sent_fps, _sent_fps_scene_id
+    if scene_id != _sent_fps_scene_id:
+        _sent_fps = None
+        _sent_fps_scene_id = scene_id
     inc_payload, next_fps = to_incremental(payload, _sent_fps)
     # 动画域推送时清理插件管理的孤儿 action（无引用 + 有 blockblend_id）
     from .serializer import prune_orphan_actions
@@ -231,12 +245,13 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None) -> bool:
     outgoing_fp：ack 基线指纹。增量发送时传全量指纹（回声检测语义），
     缺省回退 payload 指纹（全量发送场景一致）。
     """
-    global _sending, _outgoing_fp, _pending_next_fps
+    global _sending, _outgoing_fp, _pending_next_fps, _pending_next_fps_scene_id
     if _sending:
         return False
     _sending = True
     _outgoing_fp = outgoing_fp if outgoing_fp is not None else payload_fingerprint(payload)
     _pending_next_fps = next_fps
+    _pending_next_fps_scene_id = payload.get("scene_id")
     threading.Thread(target=_send, args=(payload, port), daemon=True).start()
     return True
 
@@ -247,7 +262,7 @@ def _send(payload, port):
     ok, error, warnings = client.post_sync(payload)
 
     def _update_ui():
-        global _retry_attempt, _retry_timer, _sending, _timer, _sent_fps
+        global _retry_attempt, _retry_timer, _sending, _timer, _sent_fps, _sent_fps_scene_id
         s = bpy.context.scene
         # 已停止：丢弃飞行中线程的结果，不覆盖「已停止」状态；
         # 仍清 in-flight 标志，避免停止后同步被永久跳过
@@ -269,6 +284,7 @@ def _send(payload, port):
             # 增量基线前移：下次只发新变化；失败不更新 → 重发全部未确认变化
             if _pending_next_fps is not None:
                 _sent_fps = _pending_next_fps
+                _sent_fps_scene_id = _pending_next_fps_scene_id
             # BB 端应用时的非致命警告（动画引用不存在的 bone 等）追加到提示框
             if warnings:
                 base = s.blockblend_anim_warning
