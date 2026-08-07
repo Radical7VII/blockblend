@@ -3,6 +3,10 @@
 连接复用：SyncClient.shared(port) 返回按 (host, port) 缓存的单例，实例内
 持有一条 HTTP/1.1 keep-alive 连接（threading.Lock 串行化）。80ms 防抖同步
 下不再每次三次握手；server 重启/空闲断开时自动重建连接重试一次。
+
+默认超时 3s（2026-08-07 从 1s 调大）：超时同时作用于连接与读响应，BB 端
+apply 大 payload（几何+动画重建、UV 求解）可能 >1s，1s 会把「服务器仍在
+处理」误判为失败 → 面板误报未连接 + 重试风暴（幂等全量重复 apply）。
 """
 import json
 import threading
@@ -43,7 +47,7 @@ class SyncClient:
 
     _shared: Dict[Tuple[str, int], 'SyncClient'] = {}
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 32456, timeout: float = 1.0):
+    def __init__(self, host: str = "127.0.0.1", port: int = 32456, timeout: float = 3.0):
         self._host = host
         self._port = port
         self._timeout = timeout
@@ -52,7 +56,7 @@ class SyncClient:
 
     @classmethod
     def shared(cls, port: int, host: str = "127.0.0.1",
-               timeout: float = 1.0) -> 'SyncClient':
+               timeout: float = 3.0) -> 'SyncClient':
         """按 (host, port) 缓存单例：watcher 推送与面板拉取共用一条连接。"""
         key = (host, port)
         c = cls._shared.get(key)

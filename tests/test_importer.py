@@ -77,6 +77,10 @@ class FakeMatrix:
     def to_translation(self):
         return self._t
 
+    def to_euler(self, order):
+        """零旋转（仅平移模型）；供 serializer._matrix_parts 读局部旋转用。"""
+        return (0.0, 0.0, 0.0)
+
 
 class FakeObj:
     def __init__(self, name, otype='EMPTY', blockblend_id='', mesh=None):
@@ -92,6 +96,7 @@ class FakeObj:
         self.empty_display_size = 1.0
         self.animation_data = None
         self.data = mesh
+        self.dimensions = (1.0, 1.0, 1.0)
         self.matrix_parent_inverse = FakeMatrix()
         self._custom = {}
 
@@ -1103,3 +1108,78 @@ def test_incremental_animations_still_applied():
     assert stats["animations"] == 1
     assert any(getattr(a, "blockblend_id", "") == "anim1"
                for a in data.actions)
+
+
+def test_incremental_animation_uses_unchanged_bone_from_scene():
+    """增量动画引用「未变化 bone」（不在本轮 payload bones）→ 回退场景查找。
+
+    回归（2026-08-07）：增量 payload 的 bones 只含变化对象，动画却是全量
+    序列化的（含全部 bone 通道）。最典型的形态是**纯动画编辑**——几何无
+    变化时 payload.bones 为空数组，旧实现 bone_objs 全空 → 动画每个通道都
+    报「bone 不存在，跳过」→ 用户 keyframe 编辑完全丢失（实测复现：值
+    1.0 不更新为 5.0）。
+    """
+    scene = FakeScene()
+    data = FakeData()
+    anim = lambda v: {  # noqa: E731
+        "id": "anim1", "name": "Walk", "length": 2.0, "loop": "once",
+        "fps": 24,
+        "bones": {
+            "a1": {"rotation": [],
+                    "position": [{"time": 0.5, "value": [v, 0, 0],
+                                   "interpolation": "linear"}],
+                    "scale": []},
+        }}
+    # 首次全量：建 A + 动画（A 通道值 1.0 → fcurve -1/16）
+    apply_snapshot(scene, _payload(
+        bones=[_bone("bb_root"), _bone("a1", name="A")],
+        cubes=[], animations=[anim(1.0)]), 16.0, data=data)
+    a1 = next(o for o in scene.objects if o.blockblend_id == "a1")
+    act = a1.animation_data.action
+    loc_fc = next(f for f in act.fcurves if f.data_path == "location")
+    assert loc_fc.keyframe_points[0].co[1] == -1.0 / 16.0
+
+    # 增量：几何无变化（bones 空），动画 A 的 keyframe 改为 5.0
+    stats, warnings = apply_snapshot(scene, _payload(
+        bones=[_bone("bb_root")], cubes=[], animations=[anim(5.0)],
+        deleted=[]), 16.0, data=data)
+    assert stats["animations"] == 1
+    assert not any("不存在" in w for w in warnings), f"不应报 bone 缺失: {warnings}"
+    loc_fc = next(f for f in act.fcurves if f.data_path == "location")
+    assert loc_fc.keyframe_points[0].co[1] == -5.0 / 16.0, \
+        "未变化 bone 的动画通道必须更新（回退场景查找）"
+
+
+def test_incremental_cube_keeps_unchanged_bone_parent():
+    """增量 cube 的父 bone 不在本轮 payload → 回退场景查找，不摘挂到根。
+
+    回归（2026-08-07，39fd966 补全丢失）：BB 增量 payload 只带变化对象，
+    cube 移动而其父 bone 未变化时 bones 为空数组 → 旧实现 parenting 阶段
+    parent = bone_objs.get(bone_id) = None → 子对象被 _parent_bone(obj, None)
+    摘挂到根、location 变绝对 pivot → BL 场景错位 → 回声序列化出
+    bone='bb_root'、origin 偏移（用户实测：同步后 BB 被反向同步且错位）。
+    """
+    scene = FakeScene()
+    data = FakeData()
+    # 首次全量：bone1(父, 原点) + c1(挂 bone1)
+    apply_snapshot(scene, _payload(
+        bones=[_bone("bb_root"), _bone("bone1", pivot=(0.0, 0.0, 0.0))],
+        cubes=[_cube("c1", bone="bone1", origin=(0.0, 0.0, 0.0),
+                     size=(16.0, 16.0, 16.0), pivot=(8.0, 8.0, 8.0))]),
+        16.0, data=data)
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    assert by_id["c1"].parent is by_id["bone1"]
+
+    # 增量：cube 移动（origin/pivot 变），bones 空（父 bone 未变化不发送）
+    stats, warnings = apply_snapshot(scene, _payload(
+        bones=[_bone("bb_root")],
+        cubes=[_cube("c1", bone="bone1", origin=(8.0, 0.0, 0.0),
+                     size=(16.0, 16.0, 16.0), pivot=(16.0, 8.0, 8.0))],
+        deleted=[]), 16.0, data=data)
+    by_id = {o.blockblend_id: o for o in scene.objects}
+    assert by_id["c1"].parent is by_id["bone1"], \
+        "父 bone 不在 payload 时必须从场景找回，不得摘挂到根"
+    assert not warnings, f"不应有警告: {warnings}"
+    # 父链保持：世界位置 = 绝对 pivot（标准 parent 下仍跟随 bone1；
+    # pivot (16,8,8)@scale16 → Blender [-1, 0.5, 0.5]）
+    assert abs(by_id["c1"].matrix_world.to_translation()[2] - 0.5) < 1e-9

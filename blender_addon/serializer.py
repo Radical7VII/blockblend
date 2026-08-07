@@ -716,13 +716,18 @@ def serialize_animations(scene: Any, scale: float = 16.0,
 
 
 def serialize_scene(scene: Any, scale: float = 16.0,
-                    time_mode: str = 'frame') -> Dict[str, Any]:
+                    time_mode: str = 'frame',
+                    return_ignored: bool = False):
     """序列化一个 Blender 场景为 BlockBlend payload（全量：几何 + 动画）。
 
     scale 为 Blender 米 → Blockbench 像素的换算系数，默认 16（1m=16px=1 格）。
     所有坐标（pivot、size、origin）在序列化时统一乘入 scale，接收端无需再乘。
 
     time_mode 见 serialize_animations：'frame'(帧号直映,默认) / 'normalized'(归一化)。
+
+    return_ignored=True 时返回 (payload, ignored_mesh)——watcher 面板警告
+    需要 ignored 计数，单独再调 serialize_animations 会重复算动画指纹
+    （_anim_fingerprint 遍历全部 fcurve），大动画时每次推送多一份开销。
 
     scene 预期有 .objects（可迭代）与 .name；兼容 dict 形式 {"objects":[...], "name":...}。
     """
@@ -747,8 +752,8 @@ def serialize_scene(scene: Any, scale: float = 16.0,
             _geom_cache.clear()
         _geom_cache[fp] = (bones, cubes)
 
-    animations, _ = serialize_animations(scene, scale, time_mode)
-    return {
+    animations, ignored_mesh = serialize_animations(scene, scale, time_mode)
+    payload = {
         "protocol": "blockblend",
         "version": 3,
         "source": "blender",
@@ -758,3 +763,6 @@ def serialize_scene(scene: Any, scale: float = 16.0,
         "cubes": cubes,
         "animations": animations,
     }
+    if return_ignored:
+        return payload, ignored_mesh
+    return payload
