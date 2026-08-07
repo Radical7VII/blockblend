@@ -258,6 +258,9 @@ test('face 级 texture 为 Texture 对象 → 指纹可计算且与 uuid 字符�
   type FaceLike = { uv: number[]; rotation: number; enabled: boolean; texture?: string | MockTexture };
   const make = (faces: Record<string, FaceLike> | undefined) => {
     reset();
+    // 真实 BB 语义：纹理必在 Project.textures（resolveTexture 按 uuid 解析
+    // name/尺寸进 texSig——对象与 uuid 字符串必须解析到同一纹理才等价）
+    (Project as any).textures = [tex];
     Outliner.root = [new MockCube({ from: [0, 0, 0], to: [8, 8, 8], faces })];
     return [...objectFingerprints().values()][0];
   };
@@ -265,6 +268,26 @@ test('face 级 texture 为 Texture 对象 → 指纹可计算且与 uuid 字符�
   assert.ok(fObj, 'Texture 对象参与签名不抛异常');
   const fStr = make({ north: { uv: [0, 0, 8, 8], rotation: 0, enabled: true, texture: tex.uuid } });
   assert.equal(fObj, fStr, 'Texture 对象与 uuid 字符串引用同一纹理 → 签名一致');
+});
+
+test('纹理改名/改尺寸改变对象指纹', () => {
+  // 回归（2026-08-07）：texSig 曾只用 uuid——纹理改名/改尺寸时 uuid 不变
+  // → 指纹不变 → 增量同步漏推 → BL 端材质名/纹理尺寸不更新。
+  // 现在 name/width/height 进签名，改名或改尺寸都必须触发推送。
+  const make = (opts: any) => {
+    reset();
+    (Project as any).textures = [new MockTexture(opts)];
+    Outliner.root = [new MockCube({
+      from: [0, 0, 0], to: [8, 8, 8], texture: (Project as any).textures[0].uuid,
+      origin: [0, 4, 0], rotation: [0, 0, 0],
+    })];
+    return [...objectFingerprints().values()][0];
+  };
+  const base = make({ name: 'skin', width: 64, height: 32 });
+  assert.notEqual(make({ name: 'skin2', width: 64, height: 32 }), base,
+                  '纹理改名必须使指纹变化（否则 BL 端材质名不更新）');
+  assert.notEqual(make({ name: 'skin', width: 128, height: 32 }), base,
+                  '纹理尺寸变化必须使指纹变化（否则 BL 端 UV 归一化错）');
 });
 
 test('stretch 变化改变对象指纹', () => {

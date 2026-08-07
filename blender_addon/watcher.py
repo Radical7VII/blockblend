@@ -43,6 +43,13 @@ _sent_fps_scene_id: str | None = None
 # 模块级：与 _outgoing_fp 同理（_update_ui 是 _send 的嵌套闭包）。
 _pending_next_fps: Dict[str, str] | None = None
 _pending_next_fps_scene_id: str | None = None
+# 发送代际：_start_send 每次递增并捕获进 _send 线程；stop/unregister 时递增
+# 使所有在途线程的结果作废——否则 stop→start 快速切换时，旧线程的
+# _update_ui 会把新发送的 _outgoing_fp/_pending_next_fps 当作自己的成功
+# 结果（ack 基线错乱、增量基线前移到错误内容），且误清新发送的 _sending
+# 标志导致并发发送（2026-08-07 竞态修复）。
+_send_id = 0
+_active_send_id = 0
 # 上次同步时的播放范围;变化时强制触发(改 frame_start/end 的 depsgraph 事件
 # 里 id 是 scene 本身,不是 MESH/EMPTY,会被 _has_relevant_change 过滤)
 _last_frame_range: tuple = None
@@ -245,24 +252,33 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None) -> bool:
     outgoing_fp：ack 基线指纹。增量发送时传全量指纹（回声检测语义），
     缺省回退 payload 指纹（全量发送场景一致）。
     """
-    global _sending, _outgoing_fp, _pending_next_fps, _pending_next_fps_scene_id
+    global _sending, _outgoing_fp, _pending_next_fps, _pending_next_fps_scene_id, _send_id, _active_send_id
     if _sending:
         return False
     _sending = True
     _outgoing_fp = outgoing_fp if outgoing_fp is not None else payload_fingerprint(payload)
     _pending_next_fps = next_fps
     _pending_next_fps_scene_id = payload.get("scene_id")
-    threading.Thread(target=_send, args=(payload, port), daemon=True).start()
+    # 代际递增：stop/unregister 后旧线程的 _update_ui 与本代际不符 → 作废
+    _send_id += 1
+    _active_send_id = _send_id
+    threading.Thread(target=_send, daemon=True).start()
     return True
 
 
-def _send(payload, port):
+def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id):
     # shared 实例：跨发送复用 keep-alive 连接（实例内锁串行化）
     client = SyncClient.shared(port)
     ok, error, warnings = client.post_sync(payload)
 
     def _update_ui():
         global _retry_attempt, _retry_timer, _sending, _timer, _sent_fps, _sent_fps_scene_id
+        # 代际作废：stop→start 快速切换后，旧发送线程的 _update_ui 仍在
+        # timer 队列。若继续执行会把**新**发送的 _outgoing_fp/_pending_next_fps
+        # 当作自己发送的结果前移基线（内容不匹配 → 回声检测错乱），且误清
+        # 新发送的 _sending 标志（并发发送）。send_id 不匹配 = 已作废，丢弃。
+        if send_id != _active_send_id:
+            return None
         s = bpy.context.scene
         # 已停止：丢弃飞行中线程的结果，不覆盖「已停止」状态；
         # 仍清 in-flight 标志，避免停止后同步被永久跳过
@@ -277,14 +293,14 @@ def _send(payload, port):
             s.blockblend_status = "已连接"
             s.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
             s.blockblend_last_error = ""
-            debuglog.log(f"[BL→BB] 推送成功 fp={_outgoing_fp[:8] if _outgoing_fp else '?'}")
+            debuglog.log(f"[BL→BB] 推送成功 fp={outgoing_fp[:8] if outgoing_fp else '?'}")
             # 推送成功 → ack 基线前移（本内容已确认；失败重试基线不动，重发不丢）
             global _last_acked_fp
-            _last_acked_fp = _outgoing_fp
+            _last_acked_fp = outgoing_fp
             # 增量基线前移：下次只发新变化；失败不更新 → 重发全部未确认变化
-            if _pending_next_fps is not None:
-                _sent_fps = _pending_next_fps
-                _sent_fps_scene_id = _pending_next_fps_scene_id
+            if next_fps is not None:
+                _sent_fps = next_fps
+                _sent_fps_scene_id = scene_id
             # BB 端应用时的非致命警告（动画引用不存在的 bone 等）追加到提示框
             if warnings:
                 base = s.blockblend_anim_warning
@@ -328,7 +344,15 @@ def _retry_callback():
         # 序列化失败：继续退避重试（同网络失败路径；恢复后自动补发）
         _schedule_retry()
         return None
-    # 增量发送（与防抖路径一致）：重发全部未确认变化（_sent_fps 未前移）
+    # 增量发送（与防抖路径一致）：重发全部未确认变化（_sent_fps 未前移）。
+    # 场景切换（scene_id 变）同样要重置基线：重试可能发生在用户切换场景
+    # 之后，旧场景指纹表会让新场景对象全进 deleted 被误删（与
+    # _timer_callback 同逻辑，2026-08-07 修）。
+    scene_id = payload.get("scene_id")
+    global _sent_fps, _sent_fps_scene_id
+    if scene_id != _sent_fps_scene_id:
+        _sent_fps = None
+        _sent_fps_scene_id = scene_id
     inc_payload, next_fps = to_incremental(payload, _sent_fps)
     fp = payload_fingerprint(payload)
     port = _port()
@@ -345,7 +369,10 @@ def stop():
     由「停止」按钮调用。飞行中的发送线程不会回写状态（_update_ui 有
     enabled 守卫）；depsgraph 监听保持挂载，但 enabled=False 时直接短路。
     """
-    global _timer, _dirty, _retry_timer, _retry_attempt, _sending
+    global _timer, _dirty, _retry_timer, _retry_attempt, _sending, _active_send_id
+    # 代际作废：在途线程的 _update_ui 与本代际不符 → 直接丢弃，不碰
+    # _sending/基线。否则 stop→start 快速切换时旧线程结果污染新发送状态。
+    _active_send_id += 1
     for t in (_timer, _retry_timer):
         if t is not None:
             try:
@@ -400,7 +427,8 @@ def unregister():
             bpy.app.handlers.depsgraph_update_post.remove(h)
         except ValueError:
             pass
-    global _timer, _retry_timer, _sending
+    global _timer, _retry_timer, _sending, _active_send_id
+    _active_send_id += 1
     for t in (_timer, _retry_timer):
         if t is not None:
             try:

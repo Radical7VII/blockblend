@@ -215,6 +215,7 @@ def test_timer_callback_incremental_after_first(fake_bpy):
     watcher._sending = False
     watcher._last_acked_fp = None
     watcher._sent_fps = prev_fps
+    watcher._sent_fps_scene_id = "m"  # 与 FULL_PAYLOAD 同场景：不触发切换重置
     watcher._outgoing_fp = None
     # b1 移动（pivot 变化），c1 不变
     moved = dict(FULL_PAYLOAD)
@@ -314,3 +315,117 @@ def test_timer_callback_scene_switch_resets_baseline(fake_bpy):
                               side_effect=lambda p, port, **kw: sent.append((p, kw)) or True):
         result = watcher._timer_callback()
     assert "deleted" in sent[0][0], "同场景恢复增量语义"
+
+
+def test_update_ui_stale_generation_discarded(fake_bpy):
+    """代际作废：stop→start 后旧发送线程的 _update_ui 不碰新发送状态。
+
+    回归（2026-08-07）：_update_ui 读模块级 _outgoing_fp/_pending_next_fps，
+    stop() 清 _sending 后快速重新开启（sync_now 新发送）时，旧线程的
+    _update_ui 会把新发送的指纹/增量基线当作自己的成功结果前移（内容不匹配
+    → 回声检测错乱），且误清新发送的 _sending 标志（并发发送）。修复：
+    _start_send 递增代际并捕获进线程，_update_ui 先比对代际，不匹配即丢弃。
+    这里直接同步调用 _send（patch post_sync），捕获其注册的 _update_ui。
+    """
+    from blender_addon import watcher
+    registered = []
+    # 必须 patch watcher.bpy（模块加载时绑定的 fake），而非 fixture 的
+    # fake_bpy：watcher.bpy 引用固定到首个 import 时的实例，后续 fixture
+    # 是不同 fake，side_effect 设到它上会被 _send 忽略（2026-08-07 测试修正）。
+    with mock.patch.object(
+            watcher.bpy.app.timers, "register",
+            side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        watcher._sending = False
+        watcher._active_send_id = 0
+        watcher._last_acked_fp = None
+        watcher._sent_fps = None
+        watcher._sent_fps_scene_id = None
+        watcher._outgoing_fp = None
+        watcher._pending_next_fps = None
+
+        fake_client = mock.MagicMock(post_sync=mock.MagicMock(return_value=(True, "", [])))
+        # 代际 1 发送（线程 A 逻辑同步执行）
+        with mock.patch.object(watcher.SyncClient, "shared", return_value=fake_client):
+            watcher._send(PAYLOAD, 32456, send_id=1, outgoing_fp="fp-old",
+                          next_fps={"b:old": "x"}, scene_id="sceneA")
+        cb_old = registered[0]
+        # stop→start：代际推进到 2，新发送在途
+        watcher._active_send_id = 2
+        watcher._sending = True
+        watcher._outgoing_fp = "fp-new"
+        watcher._pending_next_fps = {"b:new": "y"}
+        # 线程 A 成功回写（迟到）：必须被丢弃
+        cb_old()
+        assert watcher._sending is True, "旧线程不得误清新发送的 _sending"
+        assert watcher._last_acked_fp is None, "旧线程不得污染 ack 基线"
+        assert watcher._sent_fps is None, "旧线程不得污染增量基线"
+
+        # 代际 2 发送成功：正常前移基线
+        with mock.patch.object(watcher.SyncClient, "shared", return_value=fake_client):
+            watcher._send(PAYLOAD, 32456, send_id=2, outgoing_fp="fp-new",
+                          next_fps={"b:new": "y"}, scene_id="sceneA")
+        cb_new = registered[1]
+        cb_new()
+        assert watcher._last_acked_fp == "fp-new", "新发送成功前移 ack 基线"
+        assert watcher._sent_fps == {"b:new": "y"}, "新发送成功前移增量基线"
+        assert watcher._sent_fps_scene_id == "sceneA"
+
+
+def test_update_ui_uses_captured_context_not_module_globals(fake_bpy):
+    """_update_ui 用闭包捕获的发送上下文（fp/next_fps/scene_id），不读模块级。
+
+    模块级 _outgoing_fp/_pending_next_fps 只由 _start_send 设置（供调试/测试
+    观察）；成功回写必须用本次发送捕获的值——否则 stop→start 后新发送的
+    模块级值被旧发送结果引用（内容不匹配，2026-08-07 修）。
+    """
+    from blender_addon import watcher
+    registered = []
+    with mock.patch.object(
+            watcher.bpy.app.timers, "register",
+            side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        watcher._sending = False
+        watcher._active_send_id = 1
+        watcher._last_acked_fp = None
+        watcher._sent_fps = None
+        watcher._sent_fps_scene_id = None
+        # 模块级变量被其他入口污染（模拟 stop→start 后新发送设置的值）
+        watcher._outgoing_fp = "fp-module-new"
+        watcher._pending_next_fps = {"b:module": "new"}
+
+        fake_client = mock.MagicMock(post_sync=mock.MagicMock(return_value=(True, "", [])))
+        with mock.patch.object(watcher.SyncClient, "shared", return_value=fake_client):
+            watcher._send(dict(FULL_PAYLOAD), 32456, send_id=1, outgoing_fp="fp-send-1",
+                          next_fps={"b:b1": "fp1"}, scene_id="m")
+        cb = registered[0]
+        cb()
+        assert watcher._last_acked_fp == "fp-send-1", "用本次发送捕获的 fp，而非模块级"
+        assert watcher._sent_fps == {"b:b1": "fp1"}, "用本次发送捕获的 next_fps，而非模块级"
+        assert watcher._sent_fps_scene_id == "m"
+
+
+def test_retry_callback_scene_switch_resets_baseline(fake_bpy):
+    """重试路径场景切换：_retry_callback 也必须重置增量基线（与 _timer_callback 对齐）。
+
+    回归（2026-08-07）：重试可能发生在用户切换场景之后；若旧场景指纹表继续
+    当 diff 基线，新场景对象全算新增本无碍，但旧场景对象会全部进 deleted
+    被 BB 端误删（复制场景时 blockblend_id 保留 → 共享 id 对象被删）。
+    """
+    from blender_addon import watcher
+    watcher._retry_timer = None
+    watcher._retry_attempt = 0
+    watcher._sent_fps = {"b:oldbone": "x", "c:oldcube": "y"}  # 场景 A 基线
+    watcher._sent_fps_scene_id = "sceneA"
+    other_scene = dict(FULL_PAYLOAD, scene_id="sceneB")
+    sent = []
+    with mock.patch.object(watcher, "_serialize", return_value=other_scene), \
+            mock.patch.object(watcher, "_port", return_value=32456), \
+            mock.patch.object(watcher, "_start_send",
+                              side_effect=lambda p, port, **kw: sent.append((p, kw)) or True):
+        result = watcher._retry_callback()
+    assert result is None
+    assert len(sent) == 1
+    payload, kw = sent[0]
+    assert "deleted" not in payload, "重试路径场景切换必须全量（旧对象不能进 deleted）"
+    assert watcher._sent_fps_scene_id == "sceneB", "归属 scene_id 已更新"
+    assert "b:b1" in kw["next_fps"]
+    assert "b:oldbone" not in kw["next_fps"]
