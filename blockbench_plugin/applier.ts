@@ -346,6 +346,13 @@ class Applier {
         g.name = b.name;
         g.origin = [...b.pivot] as [number, number, number];
         g.rotation = [...b.rotation] as [number, number, number];
+        // 无条件校正挂载（同 updateCube）：换父必须重挂，否则 BB 端
+        // Group 留在旧父下，位置+层级都错。bone 换父的 depsgraph 事件
+        // 里 bone 自身必变 → 指纹变 → 进 payload；父可能是未变化的既有
+        // bone（增量时不在 payload 里），topoOrder 前已由历史同步建好。
+        const want = b.parent ? this.boneNodes[b.parent] : this.rootGroup();
+        const target = want ?? 'root';
+        if (g.parent !== target) g.addTo(target, 0);
         dbg(`[BL→BB] 复用 bone ${b.name}(${b.id}) pivot=${fmt(b.pivot)} rot=${fmt(b.rotation)} parent=${b.parent ?? 'root'}`);
       }
       this.boneNodes[b.id] = g;

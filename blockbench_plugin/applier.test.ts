@@ -37,7 +37,7 @@ class MockGroup {
     groups.set(this.uuid, this);
     if (globalThis.Outliner) { Outliner.root.push(this); Outliner.nodes.push(this); }
   }
-  addTo(parent, idx) { return this; }
+  addTo(parent, idx) { this.parent = parent; return this; }
   init() { return this; }
   remove() { groups.delete(this.uuid); }
 }
@@ -556,6 +556,28 @@ test('增量 payload 未变化对象不被误删（无差集删除）', () => {
   assert.equal(r.ok, true);
   assert.equal(cubes.size, 2, 'deleted 空 → 未发送对象保留');
   assert.equal(groups.size, 2, 'bone 保留');
+});
+
+test('bone 换父（复用路径）→ BB Group 重挂新父，不留在旧父下', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const full = fullPayload(); full.scene_id = 'reparent-test';
+  applier.apply(full);
+  assert.equal(groups.size, 2);
+  const b1 = applier.boneNodes['b1'];
+  const b2 = applier.boneNodes['b2'];
+  assert.ok(b1 && b2, '两个 bone 都应存在');
+  assert.equal(b1.parent, 'root', '初始 b1 挂在根');
+
+  // 增量：b1 换父到 b2（b2 未变化，不在 payload——复用路径必须能校正挂载）
+  const inc = fullPayload(); inc.scene_id = 'reparent-test';
+  inc.bones = [{
+    id: 'b1', name: 'B', parent: 'b2', pivot: [0, 8, 0], rotation: [0, 0, 0],
+  }];
+  inc.cubes = [];
+  inc.deleted = [];
+  const r = applier.apply(inc);
+  assert.equal(r.ok, true);
+  assert.equal(b1.parent, b2, 'b1 应重挂到 b2 下');
 });
 
 test('增量动画：只有 deleted 里的动画被删，未发送动画保留', () => {

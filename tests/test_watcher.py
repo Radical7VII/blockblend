@@ -100,7 +100,7 @@ def test_timer_callback_echo_skips_push(fake_bpy):
             mock.patch.object(watcher, "payload_fingerprint",
                               return_value="fp-echo"), \
             mock.patch.object(watcher, "_start_send",
-                              side_effect=lambda p, port: sent.append(port) or True):
+                              side_effect=lambda p, port, **kw: sent.append((p, port)) or True):
         result = watcher._timer_callback()
     assert result is None
     assert sent == []  # 未发送
@@ -266,3 +266,51 @@ def test_sync_now_resets_incremental_baseline(fake_bpy):
     payload, kw = sent[0]
     assert "deleted" not in payload, "手动对齐 = 全量"
     assert "b:b1" in kw["next_fps"] and "b:stale" not in kw["next_fps"], "基线重置为当前全量"
+
+
+def test_timer_callback_scene_switch_resets_baseline(fake_bpy):
+    """场景切换（scene_id 变）→ 旧场景指纹表作废，强制全量首推。
+
+    回归（2026-08-07）：_sent_fps 未绑定 scene_id，切场景后旧场景对象
+    全部进 deleted 被 BB 端误删（复制场景时 blockblend_id 保留 → 共享 id
+    对象被删）。切换后必须重置基线为 None（全量语义）。
+    """
+    from blender_addon import watcher
+    watcher._timer = object()
+    watcher._dirty = True
+    watcher._sending = False
+    watcher._last_acked_fp = None
+    watcher._outgoing_fp = None
+    watcher._sent_fps = {"b:oldbone": "x", "c:oldcube": "y"}  # 场景 A 的基线
+    watcher._sent_fps_scene_id = "sceneA"
+    other_scene = dict(FULL_PAYLOAD, scene_id="sceneB")
+    sent = []
+    with mock.patch.object(watcher, "_serialize", return_value=other_scene), \
+            mock.patch.object(watcher, "_port", return_value=32456), \
+            mock.patch.object(watcher, "_debounce_ms", return_value=80), \
+            mock.patch.object(watcher, "_start_send",
+                              side_effect=lambda p, port, **kw: sent.append((p, kw)) or True):
+        result = watcher._timer_callback()
+    assert result == pytest.approx(0.08)
+    assert len(sent) == 1
+    payload, kw = sent[0]
+    assert "deleted" not in payload, \
+        "场景切换必须全量（旧场景对象不能进 deleted 被误删）"
+    assert payload.get("scene_id") == "sceneB"
+    assert "b:b1" in kw["next_fps"], "新场景全量指纹表"
+    assert watcher._sent_fps_scene_id == "sceneB", "归属 scene_id 已更新"
+    # 模拟第一次推送成功（_update_ui 前移基线）后同场景再次推送 → 走增量
+    from blender_addon.serializer import to_incremental
+    _, next_fps = to_incremental(other_scene, None)
+    watcher._sent_fps = next_fps
+    watcher._dirty = True
+    watcher._timer = object()
+    watcher._last_acked_fp = None
+    sent.clear()
+    with mock.patch.object(watcher, "_serialize", return_value=other_scene), \
+            mock.patch.object(watcher, "_port", return_value=32456), \
+            mock.patch.object(watcher, "_debounce_ms", return_value=80), \
+            mock.patch.object(watcher, "_start_send",
+                              side_effect=lambda p, port, **kw: sent.append((p, kw)) or True):
+        result = watcher._timer_callback()
+    assert "deleted" in sent[0][0], "同场景恢复增量语义"
