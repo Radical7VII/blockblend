@@ -17,7 +17,8 @@ import math
 from typing import Any, Dict, List, Tuple
 from . import coord
 from . import debuglog
-from .serializer import BB_ROOT, _apply_rot_inv
+from .serializer import (BB_ROOT, _apply_rot_inv, _model_position,
+                         _find_empty_ancestor as _ser_find_empty_ancestor)
 
 # Blockbench 插值 → Blender fcurve 插值
 _BB_INTERP = {
@@ -907,7 +908,14 @@ def _apply_animations(scene: Any, data: Any, animations: List[Dict[str, Any]],
         action = None
         for bone_id, channels in (anim.get("bones") or {}).items():
             empty = bone_objs.get(bone_id)
-            if empty is None:
+            if empty is None and is_incremental:
+                # 增量模式：payload 的 bones 只含变化对象，动画通道可能引用
+                # 未变化的 bone（动画是全量序列化的，含全部 bone 通道）——
+                # 回退场景查找（blockblend_id），否则该 bone 的动画通道被
+                # 跳过、fcurve 停在旧值（2026-08-07 修）。全量模式 bones
+                # 覆盖全部对象，不回退（避免命中删除竞态里的旧对象）。
+                empty = _find_by_id(scene, bone_id)
+            if empty is None or getattr(empty, "type", None) != 'EMPTY':
                 warnings.append(f"动画 {anim_name}: bone {bone_id} 不存在，跳过")
                 continue
             ad = getattr(empty, "animation_data", None)
@@ -995,12 +1003,38 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
         pivots[b["id"]] = coord.to_bl_vec(b["pivot"], scale)
     for c in cubes:
         pivots[c["id"]] = coord.to_bl_vec(c["pivot"], scale)
+
+    def _bone_ctx(bone_id: str):
+        """增量模式下父 bone 可能不在本轮 payload（bones 只带变化）：
+        从场景已有 Empty 找回（bone_objs + pivots 补全），否则子对象会被
+        摘挂到根、location 变绝对 pivot → BL 场景错位 → 回声污染 BB。
+        动画引用的 bone 同样兜底（_apply_animations 阶段复用 bone_objs）。
+        """
+        if bone_id in bone_objs:
+            return bone_objs[bone_id]
+        existing = _find_by_id(scene, bone_id)
+        if existing is not None and existing.type == 'EMPTY':
+            anc = _ser_find_empty_ancestor(existing)
+            # _model_position 返回 Blender 分量的模型坐标（与 pivots 其他
+            # 条目同单位）；pivot_from_translation 会再乘 scale → 混用错位
+            wt = _model_position(existing, anc, scale)
+            bone_objs[bone_id] = existing
+            pivots[bone_id] = tuple(wt)
+            return existing
+        return None
+
+    # 动画引用的 bone 也纳入 _bone_ctx 补全（增量时 animations 可能引用
+    # 未变化的 bone；动画阶段直接读 bone_objs，需先补齐）
+    for anim in animations:
+        for bone_id in (anim.get("bones") or {}):
+            _bone_ctx(bone_id)
+
     for b in bones:
         if b.get("id") == BB_ROOT:
             continue
         empty = bone_objs.get(b["id"])
         parent_id = b.get("parent")
-        parent = (bone_objs.get(parent_id)
+        parent = (_bone_ctx(parent_id)
                   if parent_id and parent_id != BB_ROOT else None)
         if empty is not None:
             _parent_bone(empty, parent, pivots[b["id"]],
@@ -1008,7 +1042,7 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
     for c in cubes:
         obj = cube_objs.get(c["id"])
         bone_id = c.get("bone")
-        parent = (bone_objs.get(bone_id)
+        parent = (_bone_ctx(bone_id)
                   if bone_id and bone_id != BB_ROOT else None)
         if obj is not None:
             _parent_bone(obj, parent, pivots[c["id"]],
@@ -1047,5 +1081,11 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
             cur = float(getattr(scene, "frame_end", 250) or 250)
             if need > cur:
                 scene.frame_end = math.ceil(need)
+
+    # 8. 所有修改后再次刷新矩阵：receiver 在 apply 返回后立即 ack_fingerprint
+    #    （序列化读 matrix_world），若矩阵未反映 parenting/删除/动画 rest 的
+    #    最终状态，ack 基线 ≠ watcher 后续序列化指纹 → BL 把 apply 结果当
+    #    「新编辑」回声推回 BB（用户实测：同步过后 BB 被反向同步一次）。
+    _refresh_matrices()
 
     return stats, warnings

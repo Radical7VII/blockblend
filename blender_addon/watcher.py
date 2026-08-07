@@ -127,15 +127,13 @@ def _serialize(scene):
     双向同步 v2（2026-08-04）：全量序列化（几何+动画），不再做域裁剪。
     """
     try:
-        payload = serialize_scene(scene, scale=_scale(),
-                                  time_mode=scene.blockblend_time_mode)
+        payload, ignored = serialize_scene(scene, scale=_scale(),
+                                           time_mode=scene.blockblend_time_mode,
+                                           return_ignored=True)
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
         print(f"[blockblend] 序列化失败: {e}\n{traceback.format_exc()}")
         return None
-    from .serializer import serialize_animations
-    _, ignored = serialize_animations(scene, scale=_scale(),
-                                      time_mode=scene.blockblend_time_mode)
     scene.blockblend_anim_warning = (
         f"{ignored} 个 mesh 动画未同步(Bedrock cube 不能动画)"
         if ignored else "")

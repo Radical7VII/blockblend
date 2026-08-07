@@ -2,6 +2,7 @@
 import { BlockBlendServer } from './server.ts';
 import { applier } from './applier.ts';
 import { serializeProject, objectFingerprints, serializeIncremental, projectFingerprint, decidePush } from './snapshot.ts';
+import { fnv1a } from './diff.ts';
 import type { SyncPayload } from './types.ts';
 import { dbg } from './log.ts';
 
@@ -138,7 +139,11 @@ async function pushSnapshot() {
         dbg('[BB→BL] 推送 stale（已被更新推送覆盖）');
       } else {
         sentFps = r.nextFps;             // 增量基线前移
-        pushBaseline = projectFingerprint(); // 推送成功 → 基线前移
+        // 基线 = 本次已推送 payload 的工程指纹（序列化快照时刻），不是完成时的
+        // projectFingerprint()：推送在途期间的编辑若并入基线，静默检测会把它
+        // 误判为「已推送」→ 该编辑永久丢失（2026-08-07 修，真实场景：fetch 在途
+        // 几十 ms 内用户继续编辑）。与 BL 端 _outgoing_fp（payload 快照指纹）语义一致。
+        pushBaseline = fnv1a([...r.nextFps.values()].join('|'));
         clearRetry();
         dbg('[BB→BL] 推送成功');
       }

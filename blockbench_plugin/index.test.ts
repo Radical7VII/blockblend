@@ -225,3 +225,33 @@ test('fetch 在途去重：在途期间的编辑完成后自动重推', async ()
     assert.equal(fetchCalls[1].body.seq, 2);
   });
 });
+
+test('在途窗口内编辑并入推送完成（基线不得吞掉编辑）', async () => {
+  fetchQueue = [{ pending: true }, { status: 200 }];
+  fetchCalls = [];
+  localStorageMock._m.clear();
+  resetListeners();
+  resetOutliner();
+  await withPlugin(async () => {
+    const g = addBone('BoneA');
+    markDirty();
+    await sleep(700); // fetch#1 发出（pending）
+    assert.equal(fetchCalls.length, 1);
+
+    // 编辑 E2 在 fetch#1 在途期间发生，且 resolve 先于 E2 的静默窗口到期：
+    // 旧实现 pushBaseline = 完成时的 projectFingerprint()（含 E2）→
+    // 500ms 后 detectAndPush 判 fp == baseline → E2 永久丢失。
+    // 修复：基线 = 序列化快照时刻指纹（含 E1 不含 E2）→ E2 被补推。
+    renameBone(g, 'BoneB');
+    markDirty();
+    pendingResolvers.shift()!(
+      new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await sleep(50); // fetch#1 完成（此时 E2 静默窗口未到）
+    assert.equal(fetchCalls.length, 1, 'fetch#1 完成后不应立即补推（repushPending 未设）');
+
+    await sleep(700); // E2 静默窗口 → detectAndPush：fp ≠ 基线 → 补推
+    assert.equal(fetchCalls.length, 2, '在途编辑不得被基线吞掉');
+    assert.equal(fetchCalls[1].body.seq, 2);
+    assert.equal(fetchCalls[1].body.bones[0].name, 'BoneB', '补推内容含 E2 变化');
+  });
+});
