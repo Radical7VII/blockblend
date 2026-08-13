@@ -156,8 +156,10 @@ export function objectFingerprints(): Map<string, string> {
                 ? String((f.texture as Texture).uuid ?? '') : '');
             return `${dir}:${f.enabled !== false}:${(f.uv ?? []).join(',')}:${f.rotation ?? 0}:${texUuid}`;
           }).join('|');
+          // visibility 进指纹：只在 BB 里点了眼睛时几何毫无变化，不进指纹
+          // 就检测不到「有变化」，增量同步直接漏推（与 BL 端 _uv_sig 对称）。
           out.set(`c:${id}`, fnv1a(
-            `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${texSig}:${facesSig}:${parentBoneId}`));
+            `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${texSig}:${facesSig}:${c.visibility !== false}:${parentBoneId}`));
           if ((c as Cube).children?.length) walk((c as Cube).children, parentBoneId);
         }
       }
@@ -407,6 +409,8 @@ function serializeAll(filter?: {
           uv,
           texture: tex ? tex.name : null,
           texture_size: tex ? [tex.width, tex.height] : null,
+          // BB 大纲的眼睛 → BL 端对象隐藏（两端都是「藏起来」的原生开关）
+          visibility: c.visibility !== false,
         });
         dbg(`[BB→BL] cube ${c.name}(${id}) origin=${fmt(gorigin)} size=${fmt(gsize)} pivot=${fmt(c.origin)} rot=${fmt(c.rotation)} bone=${parentBoneId}`);
         if (c.children?.length) walk(c.children, parentBoneId);

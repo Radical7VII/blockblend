@@ -179,6 +179,18 @@ class FakeObj:
         self.parent = parent
         # 对象空间 8 角（mesh 顶点 = 角点 − pivot）；None = 无（回退 pivot−size/2）
         self.bound_box = bound_box
+        # 自定义属性（真实 bpy 对象支持 obj["key"] 读写；序列化用它读
+        # blockblend_texture_size / blockblend_inflate 这类无原生载体的字段）
+        self._props = {}
+
+    def __getitem__(self, key):
+        return self._props[key]
+
+    def __setitem__(self, key, value):
+        self._props[key] = value
+
+    def get(self, key, default=None):
+        return self._props.get(key, default)
 
     def as_pointer(self):
         """模拟 bpy 对象指针（会话内稳定标识的回退路径）。"""
@@ -1421,3 +1433,265 @@ def test_to_incremental_cross_scene_prev_fps_pollutes_deleted():
     # 缺陷暴露：deleted 含场景 A 的 id（boneA/cubeA）——B 场景里没有它们
     assert "boneA" in inc["deleted"], "旧场景对象被误判为删除"
     assert "cubeA" in inc["deleted"]
+
+
+# ── 正向 UV / 材质（Blender 原生 UV 编辑 → Blockbench）────────────────
+
+from blender_addon import coord as _coord
+from blender_addon.serializer import _cube_uv, _material_name, _texture_size
+
+# BB 面名 → Blender 局部法线（BL_AXIS_TO_FACE 的逆）
+_FACE_NORMAL = {
+    'west': (1.0, 0.0, 0.0), 'east': (-1.0, 0.0, 0.0),
+    'south': (0.0, 1.0, 0.0), 'north': (0.0, -1.0, 0.0),
+    'up': (0.0, 0.0, 1.0), 'down': (0.0, 0.0, -1.0),
+}
+
+
+class _V:
+    def __init__(self, co):
+        self.co = co
+
+
+class _Poly:
+    def __init__(self, normal, loop_indices, vertices):
+        self.normal = normal
+        self.loop_indices = loop_indices
+        self.vertices = vertices
+
+
+class _UVCell:
+    def __init__(self, uv):
+        self.uv = uv
+
+
+class _Layer:
+    def __init__(self, data):
+        self.data = data
+
+
+class _Layers:
+    def __init__(self, data):
+        self.active = _Layer(data)
+
+
+class _Mat:
+    def __init__(self, name, image_size=None):
+        self.name = name
+        self.node_tree = None
+        if image_size is not None:
+            img = type("I", (), {"size": image_size})()
+            node = type("N", (), {"image": img})()
+            self.node_tree = type("T", (), {"nodes": [node]})()
+
+
+class _FwdMesh:
+    """Blender 忠实 mesh 桩：vertices(.co) / polygons(.normal,.loop_indices,
+    .vertices) / uv_layers.active.data(.uv) / materials。"""
+    def __init__(self, vertices, polygons, uvs, materials=None):
+        self.vertices = vertices
+        self.polygons = polygons
+        self.uv_layers = _Layers(uvs) if uvs is not None else None
+        self.materials = materials or []
+
+
+def _build_bl_cube_mesh(origin, size, pivot, uv_rects, tex_size, scale=1.0,
+                        materials=None):
+    """按 importer 建网格的同一规则造一个 Blender cube（顶点 + 六面 + UV 层）。
+
+    这样 `_cube_uv` 的输出就能与原始 BB 矩形直接对照——正向必须是反向的
+    严格逆，任何一端改了角表/轴映射，round-trip 立刻失配。
+    """
+    w, h = float(tex_size[0]), float(tex_size[1])
+    verts = []
+    for i in range(8):
+        p = [origin[j] + (size[j] if i & (1 << j) else 0.0) for j in range(3)]
+        d = [p[j] - pivot[j] for j in range(3)]
+        verts.append(_V(_coord.to_bl_vec(d, scale)))
+    polys, uvs = [], []
+    table = _coord.face_corner_uv_map()
+    for idx, side in enumerate(_coord.FACE_SIDES_MESH):
+        if side not in uv_rects:
+            continue
+        vids = _coord.CUBE_MESH_FACES[idx]
+        base = len(uvs)
+        polys.append(_Poly(_FACE_NORMAL[side], list(range(base, base + 4)), list(vids)))
+        rect = uv_rects[side]["uv"]
+        rot = int(uv_rects[side].get("rotation", 0) or 0)
+        for vi in vids:
+            bits = (vi & 1, (vi >> 1) & 1, (vi >> 2) & 1)
+            a, b = _coord.rot_uv_corner(table[side][bits], rot // 90)
+            u = rect[0] if a == 0 else rect[2]
+            v = rect[1] if b == 0 else rect[3]
+            uvs.append(_UVCell((u / w, 1.0 - v / h)))   # importer 写 UV 的公式
+    return _FwdMesh(verts, polys, uvs, materials)
+
+
+def test_forward_uv_recovers_bb_rects_and_rotation():
+    """Blender UV 层 → BB 每面矩形 + rotation，与原始 BB 数据逐面相等。
+
+    这是「在 Blender 里展 UV 能同步到 Blockbench」的核心契约：正向提取必须
+    是 importer 写 UV 的严格逆（含 rotation），否则 BB→BL→BB 一圈 UV 就变了。
+    """
+    tex_size = [64, 32]
+    rects = {
+        'north': {"uv": [0, 0, 8, 8]},
+        'south': {"uv": [8, 0, 16, 8], "rotation": 90},
+        'east': {"uv": [16, 4, 24, 20], "rotation": 180},
+        'west': {"uv": [24, 0, 32, 8], "rotation": 270},
+        'up': {"uv": [2, 6, 10, 30]},
+        'down': {"uv": [32, 0, 40, 8]},
+    }
+    mesh = _build_bl_cube_mesh([0, 0, 0], [8, 8, 8], [4, 4, 4], rects, tex_size)
+    obj = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
+    got = _cube_uv(obj, mesh, tex_size)
+    assert got is not None, "有 UV 层必须产出 uv 数据"
+    assert set(got) == set(rects), "六面齐全"
+    for side, want in rects.items():
+        assert got[side]["uv"] == pytest.approx(want["uv"]), f"{side} 矩形"
+        assert got[side].get("rotation", 0) == want.get("rotation", 0), f"{side} 旋转"
+
+
+def test_forward_uv_only_enabled_faces_present():
+    """只展了部分面 → payload 只含这些面（接收端据此把其余面 enabled=false）。"""
+    tex_size = [64, 64]
+    rects = {'north': {"uv": [0, 0, 8, 8]}, 'up': {"uv": [8, 8, 16, 16]}}
+    mesh = _build_bl_cube_mesh([0, 0, 0], [8, 8, 8], [4, 4, 4], rects, tex_size)
+    obj = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
+    got = _cube_uv(obj, mesh, tex_size)
+    assert set(got) == {'north', 'up'}
+
+
+def test_forward_uv_none_without_layer_or_texture_size():
+    """无 UV 层 / 无纹理尺寸 → uv 必须是 None。
+
+    None 是给接收端的信号：完全不碰 BB 的面数据。若这里误返回 {} 或全零
+    矩形，用户在 Blockbench 里展好的 UV 会被一次纯几何同步抹掉。
+    """
+    obj = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
+    rects = {'north': {"uv": [0, 0, 8, 8]}}
+    mesh_no_layer = _build_bl_cube_mesh([0, 0, 0], [8, 8, 8], [4, 4, 4], rects, [64, 64])
+    mesh_no_layer.uv_layers = None
+    assert _cube_uv(obj, mesh_no_layer, [64, 64]) is None
+    mesh = _build_bl_cube_mesh([0, 0, 0], [8, 8, 8], [4, 4, 4], rects, [64, 64])
+    assert _cube_uv(obj, mesh, None) is None, "无纹理尺寸无法把 0..1 还原成像素"
+
+
+def test_forward_uv_survives_arbitrary_face_order():
+    """面序/环序任意（用户自建的 Blender cube 与 importer 建的完全不同）
+    仍能正确归位——面靠法线定位、角靠 BB 空间极值定位，不依赖下标。"""
+    tex_size = [64, 32]
+    rects = {s: {"uv": [i * 4, 0, i * 4 + 4, 8]}
+             for i, s in enumerate(_coord.FACE_SIDES_MESH)}
+    mesh = _build_bl_cube_mesh([0, 0, 0], [8, 8, 8], [4, 4, 4], rects, tex_size)
+    mesh.polygons = list(reversed(mesh.polygons))   # 打乱面序
+    obj = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
+    got = _cube_uv(obj, mesh, tex_size)
+    for side, want in rects.items():
+        assert got[side]["uv"] == pytest.approx(want["uv"]), f"{side} 面序无关"
+
+
+def test_texture_name_and_size_sources():
+    """材质名 → texture；尺寸优先取材质图像，回退对象自定义属性。"""
+    obj = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
+    obj._props = {}
+    mesh = _FwdMesh([], [], None, materials=[_Mat("skin", image_size=(128, 64))])
+    assert _material_name(mesh) == "skin"
+    assert _texture_size(obj, mesh) == [128, 64], "优先用材质里的图像尺寸"
+    # 无图像 → 回退自定义属性（BB→BL 导入时记下的原始尺寸）
+    mesh_noimg = _FwdMesh([], [], None, materials=[_Mat("skin")])
+    obj2 = FakeObj("Cube", "u2", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
+    obj2["blockblend_texture_size"] = (64, 32)
+    assert _texture_size(obj2, mesh_noimg) == [64, 32]
+    # 都没有 → None
+    obj3 = FakeObj("Cube", "u3", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
+    assert _texture_size(obj3, mesh_noimg) is None
+    assert _material_name(_FwdMesh([], [], None)) is None
+
+
+def test_forward_visibility_follows_blender_hide():
+    """在 Blender 里隐藏对象（H 键 / 显示器图标）→ BB cube visibility=false。
+
+    两个原生开关任一为真即隐藏：hide_get() 是大纲眼睛（按 H 走这条），
+    hide_viewport 是显示器图标（随 .blend 保存）。
+    """
+    from blender_addon.serializer import _cube_visible
+
+    obj = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
+    obj.hide_viewport = False
+    obj.hide_get = lambda: False
+    assert _cube_visible(obj) is True
+
+    obj.hide_get = lambda: True          # 按 H 隐藏
+    assert _cube_visible(obj) is False
+
+    obj.hide_get = lambda: False
+    obj.hide_viewport = True             # 关显示器图标
+    assert _cube_visible(obj) is False
+
+    # hide_get 不可用（无 view layer）→ 只看 hide_viewport，不炸
+    obj.hide_viewport = False
+    obj.hide_get = lambda: (_ for _ in ()).throw(RuntimeError("no view layer"))
+    assert _cube_visible(obj) is True
+
+
+def test_cube_payload_carries_visibility_inflate_and_texture():
+    """cube payload 必须带 visibility / inflate / texture 三个原生属性字段。
+
+    回归：这些字段以前要么不产出（uv/texture/texture_size 全缺），要么恒为
+    固定值（inflate 硬编码 0），Blender 侧对应的原生操作全部同步不出去。
+    """
+    cube = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)),
+                   dims=(1.0, 1.0, 1.0))
+    cube.hide_viewport = True                 # 隐藏
+    cube["blockblend_inflate"] = 2.5
+    c = serialize_scene({"objects": [cube], "name": "x"}, scale=1.0)["cubes"][0]
+    assert c["visibility"] is False, "隐藏对象必须同步为不可见"
+    assert c["inflate"] == pytest.approx(2.5), "inflate 走对象自定义属性"
+    assert "uv" in c and "texture" in c and "texture_size" in c
+
+
+def test_visibility_and_uv_change_object_fingerprint():
+    """切换可见性 / 改 inflate 必须让指纹变化，否则增量同步漏推。
+
+    这两项都不改变矩阵和 dimensions——不进指纹的话，在 Blender 里按 H 或
+    调 inflate，watcher 认为「无变化」，编辑静默丢失。
+    """
+    from blender_addon.serializer import _obj_sig
+
+    def make():
+        o = FakeObj("Cube", "u1", 'MESH', FakeMatrix((0.0, 0.0, 0.0)),
+                    dims=(1.0, 1.0, 1.0))
+        o.hide_viewport = False
+        return o
+
+    base = _obj_sig(make())
+    hidden = make()
+    hidden.hide_viewport = True
+    assert _obj_sig(hidden) != base, "可见性变化必须改指纹"
+    inflated = make()
+    inflated["blockblend_inflate"] = 1.0
+    assert _obj_sig(inflated) != base, "inflate 变化必须改指纹"
+
+
+def test_incremental_fingerprint_covers_new_cube_fields():
+    """增量指纹覆盖 uv/texture/texture_size/visibility：任一变化都要重推。"""
+    from blender_addon.serializer import object_fingerprints
+
+    def payload(**over):
+        c = {"id": "c1", "name": "C", "bone": "bb_root",
+             "origin": [0, 0, 0], "size": [1, 1, 1], "pivot": [0, 0, 0],
+             "rotation": [0, 0, 0], "inflate": 0.0, "uv": None,
+             "texture": None, "texture_size": None, "visibility": True}
+        c.update(over)
+        return {"bones": [], "cubes": [c], "animations": []}
+
+    base = object_fingerprints(payload())["c:c1"]
+    for field, val in (
+            ("visibility", False),
+            ("inflate", 3.0),
+            ("texture", "skin"),
+            ("texture_size", [64, 32]),
+            ("uv", {"north": {"uv": [0, 0, 8, 8]}})):
+        assert object_fingerprints(payload(**{field: val}))["c:c1"] != base, \
+            f"{field} 变化必须改增量指纹"

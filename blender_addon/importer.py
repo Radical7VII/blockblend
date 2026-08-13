@@ -31,30 +31,13 @@ _BB_INTERP = {
 # mcblend 面名（SyncPayload uv 键与 Bedrock 一致）
 _MC_SIDES = ('north', 'south', 'east', 'west', 'up', 'down')
 
-# ── cube 网格拓扑（与 _rebuild_mesh 的 faces 定义一一对应）──────────────
-# from_pydata faces 顺序：north(z0), south(z1), down(y0), up(y1), west(x0), east(x1)
-_FACE_SIDES = ('north', 'south', 'down', 'up', 'west', 'east')
-
-# 每面 4 个 loop（faces 顶点顺序）各取 UV 矩形的哪个角。
-# 角索引 (u_idx, v_idx)：u_idx 0/1 → 矩形左/右；v_idx 0/1 → 顶/底（BB 纹理
-# 坐标左上原点、v 向下）。推导自 Blockbench CubeFace.UVToLocal（渲染权威，
-# 与 mcblend 的 MC_MAPPING_UV_ORDERS 交叉验证一致）。
-_FACE_UV_CORNERS = {
-    'north': ((1, 1), (0, 1), (0, 0), (1, 0)),
-    'south': ((1, 1), (1, 0), (0, 0), (0, 1)),
-    'east': ((1, 1), (0, 1), (0, 0), (1, 0)),
-    'west': ((0, 1), (0, 0), (1, 0), (1, 1)),
-    'up': ((0, 0), (1, 0), (1, 1), (0, 1)),
-    'down': ((0, 1), (0, 0), (1, 0), (1, 1)),
-}
-
-
-def _rot_uv_corner(corner: Tuple[int, int], quarter_turns: int) -> Tuple[int, int]:
-    """UV 角随 face.rotation 旋转（内容顺时针，等价 BB UVToLocal 的 lerp 交换）。"""
-    a, b = corner
-    for _ in range(quarter_turns % 4):
-        a, b = 1 - b, a
-    return a, b
+# ── cube 网格拓扑与 UV 角表：唯一事实源在 coord（正向 serializer 要用它的
+# 逆来提取 UV，两份表各自维护迟早会漂）。此处保留模块级别名，改动只需改
+# coord 一处。from_pydata faces 顺序：north(z0), south(z1), down(y0),
+# up(y1), west(x0), east(x1)。
+_FACE_SIDES = coord.FACE_SIDES_MESH
+_FACE_UV_CORNERS = coord.FACE_UV_CORNERS
+_rot_uv_corner = coord.rot_uv_corner
 
 
 def _refresh_matrices():
@@ -561,8 +544,7 @@ def _rebuild_mesh_legacy(mesh: Any, cube: Dict[str, Any], scale: float) -> None:
         d = [p[j] - pivot[j] for j in range(3)]
         # 顶点相对对象原点（= 枢轴映射处）：[-dx, dz, dy] / scale
         verts.append(coord.to_bl_vec(d, scale))
-    all_faces = [(0, 1, 3, 2), (5, 7, 6, 4), (0, 4, 5, 1),
-                 (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    all_faces = coord.CUBE_MESH_FACES  # 与正向 face_corner_uv_map 同源
     faces = []
     corners = []  # 与 faces 平行的 UV 角序列
     for idx, side in keep:
@@ -695,6 +677,7 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
         _rebuild_mesh(mesh, obj, cube, scale)
         _apply_material(data, mesh, cube)
         obj["blockblend_geom_sig"] = str(_cube_geom_sig(cube))
+        _store_roundtrip_props(obj, cube)
         mesh.name = cube["name"]
         debuglog.log(f"[BB→BL] 新建 cube {cube['name']}({cid}) "
                      f"origin={debuglog.fmt(cube['origin'])} size={debuglog.fmt(cube['size'])} "
@@ -731,12 +714,47 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
             _rebuild_mesh(mesh, obj, cube, scale)
             _apply_material(data, mesh, cube)
             obj["blockblend_geom_sig"] = str(_cube_geom_sig(cube))
+        # 无条件写：visibility / inflate / texture_size 都不进 _cube_geom_sig，
+        # 放在 geom_same 分支里的话「只在 BB 里切了可见性」会被整个跳过。
+        # 幂等且便宜，不必为它扩几何签名（扩了反而会触发无谓的网格重建）。
+        _store_roundtrip_props(obj, cube)
         debuglog.log(f"[BB→BL] 复用 cube {cube['name']}({cid}) "
                      f"origin={debuglog.fmt(cube['origin'])} size={debuglog.fmt(cube['size'])} "
                      f"pivot={debuglog.fmt(cube['pivot'])} rot={debuglog.fmt(cube['rotation'])} → "
                      f"loc={debuglog.fmt(obj.location)} euler={debuglog.fmt(obj.rotation_euler)} "
                      f"(XZY, geom_same={geom_same})")
     return obj
+
+
+def _store_roundtrip_props(obj: Any, cube: Dict[str, Any]) -> None:
+    """把只存在于 BB 协议、Blender 里没有原生载体的字段记到对象自定义属性。
+
+    - `blockblend_texture_size`：正向序列化把 Blender 的 0..1 UV 还原成 BB
+      像素坐标需要纹理尺寸。BB 只发纹理名不发位图，Blender 侧材质因此没有
+      图像可读尺寸——不记下来的话，BB 建的模型经 Blender 转一圈推回去就会
+      因为拿不到尺寸而整个 UV 丢失。用户后续在 Blender 里指定了真实贴图时，
+      `serializer._texture_size` 优先用图像实际尺寸，这里只作兜底。
+    - `blockblend_inflate`：Bedrock 的外扩像素数，Blender 无对应概念。
+    """
+    tex_size = cube.get("texture_size")
+    try:
+        if tex_size and len(tex_size) >= 2:
+            obj["blockblend_texture_size"] = (int(tex_size[0]), int(tex_size[1]))
+    except (TypeError, ValueError):
+        pass
+    try:
+        obj["blockblend_inflate"] = float(cube.get("inflate") or 0.0)
+    except (TypeError, ValueError):
+        pass
+    # visibility → Blender 原生隐藏开关（缺失 = 可见，兼容旧端）。
+    # 写 hide_viewport 而非 hide_set()：前者随 .blend 保存且不依赖 view
+    # layer；正向 _cube_visible 两个开关都看，round-trip 一致。
+    vis = cube.get("visibility")
+    if vis is not None:
+        try:
+            obj.hide_viewport = not bool(vis)
+        except (AttributeError, TypeError):
+            pass
 
 
 def _fcurves_for(action: Any, obj: Any):

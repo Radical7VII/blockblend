@@ -7,6 +7,21 @@ const cubes = new Map();
 const groups = new Map();
 let cubeSeq = 0, groupSeq = 0;
 
+// 真实 CubeFace：uv 是纹理像素矩形，rotation/enabled/texture 逐面独立，
+// 只能通过 extend() 局部覆盖（未传的键保持原值）——applier 依赖这个语义
+// 来「找不到纹理时不动原纹理」。
+const FACE_DIRS = ['north', 'east', 'south', 'west', 'up', 'down'];
+class MockCubeFace {
+  constructor(direction) {
+    this.direction = direction;
+    this.uv = [0, 0, 0, 0];
+    this.rotation = 0;
+    this.enabled = true;
+    this.texture = false;
+  }
+  extend(data) { Object.assign(this, data); }
+}
+
 class MockCube {
   constructor(opts) {
     this.type = 'cube';
@@ -16,8 +31,16 @@ class MockCube {
     this.to = opts.to;
     this.origin = opts.origin;
     this.rotation = opts.rotation;
+    // 真实 Cube 构造接受 inflate/visibility（CubeOptions）。桩不复制的话
+    // 「applier 是否真的应用了它们」永远测不出来——桩比现实宽松正是同类
+    // bug 的藏身处（2026-08-13）。
+    this.inflate = opts.inflate ?? 0;
+    this.visibility = opts.visibility !== false;
     this.parent = null;
     this.children = [];
+    // 真实 Cube 构造时六面齐全（默认启用、UV 全 0）
+    this.faces = {};
+    for (const dir of FACE_DIRS) this.faces[dir] = new MockCubeFace(dir);
     cubes.set(this.uuid, this);
     if (globalThis.Outliner) { Outliner.root.push(this); Outliner.nodes.push(this); }
   }
@@ -51,6 +74,8 @@ globalThis.Undo = {
 };
 globalThis.Canvas = { updateAll() {}, updateView() {} };
 globalThis.Blockbench = { showQuickMessage() {} };
+// Project.textures：applier 按 name 查找纹理（Blender 只发材质名）
+globalThis.Project = { textures: [] };
 
 // localStorage mock：跨"重启"持久化反查绑定（模拟插件重载后存储仍保留）
 const lsStore = new Map();
@@ -693,4 +718,167 @@ test('重载后增量：动画引用未变化 bone 的通道不丢 keyframe', ()
   const animator = anim.getBoneAnimator(boneB1);
   assert.equal(animator.keyframes.length, 1, 'keyframe 未丢失');
   assert.deepEqual(animator.keyframes[0].data_points[0], { x: 0, y: 30, z: 0 });
+});
+
+// ── BL→BB 正向 UV / 纹理（协议 cube.uv / texture / texture_size）────────
+//
+// 旧实现完全忽略这三个字段：用户在 Blender 展好的 UV、指定的材质，一个字节
+// 都到不了 Blockbench。以下测试锁定新语义，其中「uv 为 null 不碰面数据」是
+// 最关键的一条（否则纯几何同步会抹掉 BB 侧已展好的 UV）。
+
+function uvPayload(sceneId, uv, texture = null, x = 0) {
+  return {
+    protocol: 'blockblend', version: 3, source: 'blender', scene_id: sceneId, scale: 1,
+    bones: [{ id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] }],
+    cubes: [{
+      id: 'uvCube', name: 'Cube', bone: 'bb_root',
+      origin: [x, 0, 0], size: [1, 1, 1], pivot: [0, 0, 0], rotation: [0, 0, 0], inflate: 0,
+      uv, texture, texture_size: texture ? [64, 64] : null,
+    }],
+    animations: [],
+  };
+}
+
+const fullUV = () => ({
+  north: { uv: [0, 0, 4, 4], rotation: 0 },
+  east: { uv: [4, 0, 8, 4], rotation: 90 },
+  south: { uv: [8, 0, 12, 4], rotation: 0 },
+  west: { uv: [12, 0, 16, 4], rotation: 180 },
+  up: { uv: [0, 4, 4, 8], rotation: 0 },
+  down: { uv: [4, 4, 8, 8], rotation: 270 },
+});
+
+function resetUvEnv() {
+  cubes.clear(); groups.clear(); resetAnimMocks();
+  Outliner.root = []; Outliner.nodes = [];
+  Project.textures = [];
+}
+
+test('新建 cube：payload uv 写入六面 uv/rotation 且全部启用', () => {
+  resetUvEnv();
+  const r = applier.apply(uvPayload('uv-add', fullUV()));
+  assert.equal(r.ok, true);
+  const cube = [...cubes.values()][0];
+  assert.deepEqual(cube.faces.north.uv, [0, 0, 4, 4]);
+  assert.equal(cube.faces.north.rotation, 0);
+  assert.deepEqual(cube.faces.east.uv, [4, 0, 8, 4]);
+  assert.equal(cube.faces.east.rotation, 90);
+  assert.deepEqual(cube.faces.down.uv, [4, 4, 8, 8]);
+  assert.equal(cube.faces.down.rotation, 270);
+  for (const dir of FACE_DIRS) assert.equal(cube.faces[dir].enabled, true, `${dir} 应启用`);
+});
+
+test('payload uv 缺少某面 → 该面 enabled=false，其余面照常写入', () => {
+  resetUvEnv();
+  const uv = fullUV();
+  delete uv.up; delete uv.down;
+  applier.apply(uvPayload('uv-partial', uv));
+  const cube = [...cubes.values()][0];
+  assert.equal(cube.faces.up.enabled, false, '未出现在 uv 里的面 = 禁用');
+  assert.equal(cube.faces.down.enabled, false);
+  assert.deepEqual(cube.faces.up.uv, [0, 0, 0, 0], '禁用面不写 UV');
+  assert.equal(cube.faces.north.enabled, true);
+  assert.deepEqual(cube.faces.north.uv, [0, 0, 4, 4]);
+});
+
+test('uv 为 null → BB 已有面数据完全不变（不清空用户在 BB 展好的 UV）', () => {
+  resetUvEnv();
+  applier.apply(uvPayload('uv-null', fullUV()));
+  const cube = [...cubes.values()][0];
+  // 模拟用户随后在 BB 里手工展 UV / 关掉一面 / 挂了张贴图
+  cube.faces.north.extend({ uv: [1, 2, 3, 4], rotation: 180, texture: 'tex_manual' });
+  cube.faces.up.extend({ enabled: false });
+  const before = JSON.parse(JSON.stringify(cube.faces));
+
+  // 纯几何同步：Blender 对象没有 UV 层 → uv/texture 均为 null，位置变了走 updated
+  const r = applier.apply(uvPayload('uv-null', null, null, 5));
+  assert.equal(r.ok, true);
+  assert.deepEqual(cube.from, [5, 0, 0], '几何仍然应用（确认确实走了 updateCube）');
+  assert.deepEqual(JSON.parse(JSON.stringify(cube.faces)), before, 'uv 为 null 时面数据必须一字不动');
+});
+
+test('texture 名在 Project.textures 里找得到 → 指派给启用面', () => {
+  resetUvEnv();
+  Project.textures = [{ name: 'skin', uuid: 'tex_skin', width: 64, height: 64 }];
+  const uv = fullUV();
+  delete uv.down;
+  const r = applier.apply(uvPayload('uv-tex-hit', uv, 'skin'));
+  const cube = [...cubes.values()][0];
+  assert.equal(cube.faces.north.texture, 'tex_skin');
+  assert.equal(cube.faces.up.texture, 'tex_skin');
+  assert.equal(cube.faces.down.texture, false, '禁用面不指派纹理');
+  assert.deepEqual(r.warnings, [], '命中不应有 warning');
+});
+
+test('texture 名找不到 → 保留原有纹理，不清空不报错，只给一条 warning', () => {
+  resetUvEnv();
+  Project.textures = [{ name: 'other', uuid: 'tex_other', width: 64, height: 64 }];
+  applier.apply(uvPayload('uv-tex-miss', fullUV(), 'skin'));
+  const cube = [...cubes.values()][0];
+  cube.faces.north.extend({ texture: 'tex_manual' });
+
+  const r = applier.apply(uvPayload('uv-tex-miss', fullUV(), 'skin', 5));
+  assert.equal(r.ok, true, '找不到纹理不应报错');
+  assert.equal(cube.faces.north.texture, 'tex_manual', '原有纹理必须保留');
+  assert.deepEqual(cube.faces.north.uv, [0, 0, 4, 4], 'UV 仍然应用');
+  assert.equal(r.warnings.length, 1, '每个缺失纹理名只提示一次');
+  assert.match(r.warnings[0], /skin/);
+});
+
+test('更新路径同样应用 uv（第二次 payload 改 UV 生效）', () => {
+  resetUvEnv();
+  applier.apply(uvPayload('uv-update', fullUV()));
+  const cube = [...cubes.values()][0];
+  const next = fullUV();
+  next.north = { uv: [16, 16, 20, 20], rotation: 90 };
+  delete next.south;
+  applier.apply(uvPayload('uv-update', next, null, 5));
+  assert.equal(cubes.size, 1, '不应新建 cube');
+  assert.deepEqual(cube.faces.north.uv, [16, 16, 20, 20]);
+  assert.equal(cube.faces.north.rotation, 90);
+  assert.equal(cube.faces.south.enabled, false, '本次未发送的面被禁用');
+});
+
+// ── inflate / visibility（Blender 原生属性 → BB）─────────────────────
+
+function cubeWith(extra) {
+  return {
+    protocol: 'blockblend', version: 3, source: 'blender',
+    scene_id: 'nativeprops', scale: 1,
+    bones: [{ id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] }],
+    cubes: [Object.assign({
+      id: 'np1', name: 'C', bone: 'bb_root', origin: [0, 0, 0], size: [8, 8, 8],
+      pivot: [4, 4, 4], rotation: [0, 0, 0], inflate: 0, uv: null,
+      texture: null, texture_size: null,
+    }, extra)],
+    animations: [],
+  };
+}
+
+test('inflate 应用到新建与更新两条路径', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  lsStore.clear(); simulatePluginRestart();
+  applier.apply(cubeWith({ inflate: 2.5 }));
+  let cube = [...cubes.values()][0];
+  assert.equal(cube.inflate, 2.5, '新建路径应用 inflate');
+  applier.apply(cubeWith({ inflate: -1 }));
+  cube = [...cubes.values()][0];
+  assert.equal(cube.inflate, -1, '更新路径应用 inflate（负值 = 内缩）');
+});
+
+test('visibility 应用；字段缺失按可见处理（旧端兼容）', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  lsStore.clear(); simulatePluginRestart();
+  applier.apply(cubeWith({ visibility: false }));
+  let cube = [...cubes.values()][0];
+  assert.equal(cube.visibility, false, 'Blender 里隐藏 → BB 不可见');
+
+  applier.apply(cubeWith({ visibility: true }));
+  cube = [...cubes.values()][0];
+  assert.equal(cube.visibility, true, '取消隐藏 → BB 可见');
+
+  // 旧端不发 visibility：绝不能当成 false 把所有 cube 藏起来
+  applier.apply(cubeWith({}));
+  cube = [...cubes.values()][0];
+  assert.equal(cube.visibility, true, 'visibility 缺失必须按可见处理');
 });

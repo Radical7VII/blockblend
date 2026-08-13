@@ -156,6 +156,150 @@ def dims_from_bb_size(size_bb: Vec3, scale: float) -> List[float]:
     return [float(size_bb[0]) / s, float(size_bb[2]) / s, float(size_bb[1]) / s]
 
 
+# ── cube 面 / UV 映射（正反向共用的唯一事实源）──────────────────────
+#
+# 这些表原本只在 importer.py 里（反向 BB→BL 建网格用）。正向 BL→BB 要提取
+# UV 时必须是它的**严格逆**，两份表各自维护迟早会漂。放在 coord（纯函数、
+# 无 bpy）后：importer 与 serializer 同源，且可离线单测 round-trip 恒等。
+
+# Bedrock/BB 六面名。BB 语义：north=-Z, south=+Z, east=+X, west=-X,
+# up=+Y, down=-Y（Minecraft 约定）。
+FACE_SIDES_MESH = ('north', 'south', 'down', 'up', 'west', 'east')
+
+# cube 网格拓扑：顶点索引 i 的位编码 = BB 轴的哪一端
+#   bit0 → BB X（0=origin 侧, 1=origin+size 侧），bit1 → BB Y，bit2 → BB Z
+# 与 importer._rebuild_mesh_legacy 的 all_faces 逐项对应。
+CUBE_MESH_FACES = ((0, 1, 3, 2), (5, 7, 6, 4), (0, 4, 5, 1),
+                   (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))
+
+# 每面 4 个 loop（按 CUBE_MESH_FACES 的顶点顺序）各取 UV 矩形的哪个角。
+# 角索引 (u_idx, v_idx)：u_idx 0/1 → 矩形左/右；v_idx 0/1 → 顶/底（BB 纹理
+# 坐标左上原点、v 向下）。推导自 Blockbench CubeFace.UVToLocal（渲染权威，
+# 与 mcblend 的 MC_MAPPING_UV_ORDERS 交叉验证一致）。
+FACE_UV_CORNERS = {
+    'north': ((1, 1), (0, 1), (0, 0), (1, 0)),
+    'south': ((1, 1), (1, 0), (0, 0), (0, 1)),
+    'east': ((1, 1), (0, 1), (0, 0), (1, 0)),
+    'west': ((0, 1), (0, 0), (1, 0), (1, 1)),
+    'up': ((0, 0), (1, 0), (1, 1), (0, 1)),
+    'down': ((0, 1), (0, 0), (1, 0), (1, 1)),
+}
+
+# Blender 局部轴 → BB 面名。由 to_bb_vec（[-x, z, y]）推出：
+#   BL +X → BB -X = west      BL -X → BB +X = east
+#   BL +Y → BB +Z = south     BL -Y → BB -Z = north
+#   BL +Z → BB +Y = up        BL -Z → BB -Y = down
+# 正向识别面用：用户自建的 Blender cube 面序/环序任意，只能靠法线定位，
+# 不能像反向那样依赖 CUBE_MESH_FACES 的固定索引。
+BL_AXIS_TO_FACE = {
+    (0, 1): 'west', (0, -1): 'east',
+    (1, 1): 'south', (1, -1): 'north',
+    (2, 1): 'up', (2, -1): 'down',
+}
+
+
+def rot_uv_corner(corner, quarter_turns: int):
+    """UV 角随 face.rotation 旋转（内容顺时针，等价 BB UVToLocal 的 lerp 交换）。"""
+    a, b = corner
+    for _ in range(int(quarter_turns) % 4):
+        a, b = 1 - b, a
+    return a, b
+
+
+def face_corner_uv_map() -> Dict[str, Dict[tuple, tuple]]:
+    """{面名: {顶点 BB 位编码 (bx,by,bz): (u_idx, v_idx)}}。
+
+    由 FACE_SIDES_MESH / CUBE_MESH_FACES / FACE_UV_CORNERS 三张表推导而非
+    手写：正向按几何位置定位角点（自建网格的环序任意），需要「BB 空间的哪个
+    角 → UV 矩形的哪个角」，而反向的表是按 loop 序号索引的。派生保证两个
+    方向永远同源，改一处即同步。
+    """
+    out: Dict[str, Dict[tuple, tuple]] = {}
+    for idx, side in enumerate(FACE_SIDES_MESH):
+        table: Dict[tuple, tuple] = {}
+        for off, vi in enumerate(CUBE_MESH_FACES[idx]):
+            bits = (vi & 1, (vi >> 1) & 1, (vi >> 2) & 1)
+            table[bits] = FACE_UV_CORNERS[side][off]
+        out[side] = table
+    return out
+
+
+def face_from_local_normal(normal: Vec3) -> str:
+    """Blender 局部法线 → BB 面名（取绝对值最大的轴）。
+
+    盒子六面的法线严格沿 ±X/±Y/±Z；非盒子网格会落到最接近的轴（调用方
+    自行判断是否可信）。全零法线（退化面）→ 'north' 兜底不抛。
+    """
+    n = [float(normal[0]), float(normal[1]), float(normal[2])]
+    axis = max(range(3), key=lambda i: abs(n[i]))
+    if abs(n[axis]) == 0.0:
+        return 'north'
+    return BL_AXIS_TO_FACE[(axis, 1 if n[axis] > 0 else -1)]
+
+
+def bl_uv_to_bb(u: float, v: float, tex_w: float, tex_h: float) -> tuple:
+    """Blender UV（0..1，v 向上）→ BB 纹理像素坐标（v 向下）。
+
+    反向 importer 写的是 `(u/w, 1 - v/h)`，这里是它的逆。
+    """
+    return (float(u) * float(tex_w), (1.0 - float(v)) * float(tex_h))
+
+
+def solve_face_uv(side: str, corners: Sequence[tuple],
+                  tol: float = 1e-4):
+    """从一个面的 4 个角求 BB UV 矩形与 face.rotation。
+
+    corners: [(bits, (u_px, v_px)), ...]，bits = 顶点的 BB 位编码 (bx,by,bz)，
+    (u_px, v_px) = 该角的 BB 像素 UV（已由 bl_uv_to_bb 换算）。
+
+    返回 (rect, rotation)：rect = [u0, v0, u1, v1]，rotation ∈ {0,90,180,270}。
+    解不出（UV 非轴对齐矩形，例如用户在 UV 编辑器里任意旋转/扭曲了岛）时
+    返回 (包围矩形, 0) —— 视觉上仍是最接近的近似，不抛异常打断整次同步。
+
+    做法：对 4 种 rotation 候选，用 face_corner_uv_map 反查每个角应该取
+    矩形的哪条边（u0/u1、v0/v1），若同一条边上的角像素值一致即命中。
+    这是 importer 写 UV 的严格逆运算，保证 BB→BL→BB round-trip 不漂。
+
+    **表示二义性**：rotation 180° 与「矩形 u0↔u1、v0↔v1 对调」产生完全相同
+    的 UV（rot_uv_corner 转两次 = 两个下标都取反），270° 与 90° 同理。故 4
+    个候选里通常有 2 个成立。规范化取**未翻转矩形**（u0≤u1 且 v0≤v1）——
+    BB 自己的 UV 编辑器就产出这种形式，选它才能让 BB→BL→BB 原样还原；否则
+    每次 round-trip 都把 rot=180 改写成翻转矩形，指纹变化触发一次多余推送。
+    真正镜像的面（BB 负尺寸 cube）没有未翻转解，此时回退首个成立的候选。
+    """
+    table = face_corner_uv_map().get(side)
+    if not table or not corners:
+        us = [c[1][0] for c in corners] or [0.0]
+        vs = [c[1][1] for c in corners] or [0.0]
+        return ([min(us), min(vs), max(us), max(vs)], 0)
+    matches = []
+    for quarter in range(4):
+        # edges[0]=u0 候选值集合, [1]=u1, [2]=v0, [3]=v1
+        edges: List[List[float]] = [[], [], [], []]
+        ok = True
+        for bits, (u_px, v_px) in corners:
+            base = table.get(tuple(bits))
+            if base is None:
+                ok = False
+                break
+            u_idx, v_idx = rot_uv_corner(base, quarter)
+            edges[0 if u_idx == 0 else 1].append(u_px)
+            edges[2 if v_idx == 0 else 3].append(v_px)
+        if not ok or any(len(e) == 0 for e in edges):
+            continue
+        if any(max(e) - min(e) > tol for e in edges):
+            continue  # 同一条边上的角像素值不一致 → 该 rotation 不成立
+        rect = [sum(e) / len(e) for e in (edges[0], edges[2], edges[1], edges[3])]
+        matches.append((rect, quarter * 90))
+    if matches:
+        for rect, rot in matches:
+            if rect[0] <= rect[2] and rect[1] <= rect[3]:
+                return (rect, rot)
+        return matches[0]
+    us = [c[1][0] for c in corners]
+    vs = [c[1][1] for c in corners]
+    return ([min(us), min(vs), max(us), max(vs)], 0)
+
 # 向后兼容旧名（测试与外部调用可能仍用）
 swizzle_xzy = to_bb_vec
 rotation_from_xzy_euler = rotation_from_blender_euler

@@ -70,6 +70,9 @@ BL (add-on)                        BB (plugin)
 - **时间模式**：动画 keyframe 时间映射——「帧号」= 相对 Blender 播放范围起点偏移（frame_start 映射到 Blockbench 帧 0，默认）；「时间换算」= 动画首帧归一化到 0。
 - **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **对象 ID 自动管理**：无需手动指定。同步时插件为每个对象自动生成稳定 BlockBlend ID（随 .blend 保存，跨会话/重开文件不变），两端按 id 增删改，不会因重开文件产生重复节点。
+- **检查模型**：按 Bedrock 约束扫描场景并列出问题——非盒子网格（球/圆柱/细分过的会被按包围盒近似）、一个 mesh 里有多个分离部分（只会导出一个大包围盒，建议按 P 拆开）、mesh 挂了动画（Bedrock 只有 bone 能动画，会被忽略）、尺寸不在像素网格上（提示，不是错误）。面板平时只跑便宜检查，点按钮才做完整扫描（含连通分量）。
+- **吸附像素网格**：把选中对象（未选中则全场景 mesh）的位置与尺寸吸附到 Bedrock 像素网格（步长 1/缩放系数），消除 0.37 这类小数尺寸。会把某个分量吸附成 0 的情况保留原值，不会把对象压成平面。
+- **cube 属性（选中 mesh 时显示）**：**inflate**（Bedrock 沿法线整体外扩的像素数，做盔甲层/外套层用；存对象自定义属性，随 .blend 保存）与**隐藏**开关（Blender 里隐藏 → Blockbench 里同步为不可见）。
 
 ### 偏好设置（Preferences > Add-ons > BlockBlend）
 
@@ -99,9 +102,14 @@ BL (add-on)                        BB (plugin)
 
 同步正确性审计与修复（2026-08-13）：全链路审计发现并修复 11 个缺陷，其中 1 个致命——`watcher._start_send` 启动发送线程时漏传 `args`，`_send` 的 6 个必填参数缺失 → 线程 TypeError、`_sending` 永久卡 True，**BL→BB 同步在首次编辑后彻底静默**（旧测试 mock 掉 `Thread.start` 故漏检）。其余：applier 父/子/动画的 bone 引用缺持久化回退（BB 插件重载后增量同步把层级摘挂到根）、增量删 action 漏解绑（删除被回环复活）、材质槽不替换（改纹理后材质名不跟随）、BB 端 `onunload` 漏清退避定时器与在途标志、工程切换碰上在途推送导致基线错乱、server 缺 `on('error')`（端口占用无提示）、序列化失败静默丢变化、supersede 回 500 触发冗余重试、非法 JSON 回 500。每项均配回归测试（注入原 bug 必失败）。自动化测试：Python 201 + TypeScript 81 全过（3 个 importer 用例需真实 Blender，离线跳过）；跨语言联调（真线程 + 真 socket → BlockBlendServer）推送成功、ack/增量基线正确前移。
 
+Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-bb`）：补齐 BL→BB 长期缺失的一整块——协议早就定义了 cube 的 `uv`/`texture`/`texture_size`，但**正向两端都没实现**（serializer 不产出、applier 不消费），在 Blender 里展 UV、指定材质全部同步不出去。现在正向 UV 提取是 importer 写 UV 的严格逆：72 组（6 面 × 3 矩形 × 4 旋转）round-trip 逐一验证互逆，面靠局部法线定位故与网格面序无关，镜像面与扭曲 UV 均有兜底。同时新增 inflate、可见性（Blender 按 H 隐藏 → BB 不可见）的双向映射，以及建模校验器与像素网格吸附算子。修掉两个「改了不同步」缺陷：`diff.cubeSig` 全量 diff 漏比 UV/纹理/可见性、`_uv_sig` 把对象级属性和 mesh 存在性耦合。自动化测试：Python 267 + TypeScript 91 全过；跨语言联调（真线程 + 真 socket → BlockBlendServer）确认 UV/rotation/纹理/面启用逐面正确落地。
+
 ## 已知限制
 
-- 仅同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）、UV 层与材质名、Empty 动画。**纹理位图不随快照传输**（体积/URL 不可靠）：材质名与 UV 已精确还原，贴图需在 Blender 里手动指定图像文件；per-face 纹理差异（BB 高级用法）暂按 cube 主纹理归一化。
+- 仅同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）、UV 层与材质名、inflate、可见性、Empty 动画。**纹理位图不随快照传输**（体积/URL 不可靠）：材质名与 UV 已精确还原，贴图需在 Blender 里手动指定图像文件；per-face 纹理差异（BB 高级用法）暂按 cube 主纹理归一化。
+- **一个 Blender mesh 对象 = 一个 Bedrock cube**：`size` 取 `dimensions`、`origin` 从 `bound_box` 反推，**不看网格拓扑**。所以编辑模式里挤出/环切/细分、或一个 mesh 里放多个分离盒子，都只会得到一个轴对齐包围盒。要多个 cube 就用多个对象（编辑模式按 P 拆分）。「检查模型」按钮会把这些情况列出来，不再静默变形。
+- **正向 UV 需要纹理尺寸**：Blender 的 UV 是 0..1 归一化的，换算成 Bedrock 像素坐标需要知道纹理尺寸。优先读材质里图像纹理节点的实际尺寸；没有图像时回退对象属性 `blockblend_texture_size`（BB→BL 导入时自动记下）。两者都没有时正向发 `uv: null`，Blockbench 端**保持原有 UV 不动**（不会被清空）。
+- **inflate 会在 BB→BL 方向被烘焙**：Blockbench 序列化时把 inflate 烘进 origin/size 并发 `inflate: 0`。所以在 Blender 设了 inflate 推给 BB 后，若再从 BB 推回来，该值会变成几何尺寸、`blockblend_inflate` 归零。视觉结果始终一致，只是失去参数化手柄。
 - **动画仅 Empty（bone）可同步**：Bedrock 格式只有 bone 能动画，mesh 的动画被忽略并在面板提示（Blockbench 官方约束）。
 - 动画只读活动 action（NLA 多轨道不展开）；共享 action 的多个 Empty 合并为一个 Blockbench Animation。**动画 id = `action.blockblend_id`**（首次序列化生成 uuid 写回，随 .blend 保存）——改名不删旧建新；反向按同一 id 复用 action。无引用的插件管理 action 在动画推送时自动清理（`prune_orphan_actions`）；用户自建 action（无 blockblend_id）不碰。
 - **动画 length 跟随 Blender 播放范围**（`(frame_end−frame_start)/fps`），不是 keyframe 覆盖范围；改 Blender 时间轴起止帧会触发重新同步。keyframe 时间相对播放范围起点偏移（帧 0 < frame_start 时 clamp 到 0）。

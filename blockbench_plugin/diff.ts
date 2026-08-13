@@ -18,7 +18,14 @@ function boneSig(b: BonePayload): string {
   return [b.name, b.parent ?? '', b.pivot.join(','), b.rotation.join(',')].join('|');
 }
 function cubeSig(c: CubePayload): string {
-  return [c.name, c.bone, c.origin.join(','), c.size.join(','), c.pivot.join(','), c.rotation.join(','), c.inflate].join('|');
+  // uv/texture/texture_size/visibility 必须进签名：只改 UV 或只切可见性时
+  // 几何字段一个都没变，漏了就会被 diffSet 判成「未变化」→ 既不进 added
+  // 也不进 updated → updateCube 从不被调用，编辑静默丢失（2026-08-13）。
+  // uv 是小对象（至多 6 面），stringify 成本可忽略。
+  return [c.name, c.bone, c.origin.join(','), c.size.join(','), c.pivot.join(','),
+          c.rotation.join(','), c.inflate,
+          JSON.stringify(c.uv ?? null), c.texture ?? '',
+          (c.texture_size ?? []).join(','), c.visibility !== false].join('|');
 }
 
 function diffSet<T extends { id: string }>(

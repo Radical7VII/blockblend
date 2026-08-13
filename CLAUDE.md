@@ -27,6 +27,11 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **`mesh.from_pydata` 是追加语义**：重建前必须 `mesh.clear_geometry()`。
 - **删 action 前必须先 `_unassign_action`**：真实 bpy 对 users>0 的 action `remove()` 抛 `RuntimeError: must have zero users`，而 `_remove_action` 把它静默吞掉 → 动画在 BL 端没删，下次正向推送又序列化回 BB，**删除被回环复活**。增量删除（`_delete_named_actions`）与全量差集删除都要解绑。测试桩必须模拟 users 计数，否则这类 bug 离线不可见。
 - **`_apply_material` 材质槽非空要替换不是跳过**：改纹理经 `_cube_geom_sig` 触发重建，但 `clear_geometry()` 不清材质槽 → 只在空槽 append 会留下「UV 是新纹理、材质槽是旧纹理名」的不一致。
+- **正向 cube 的 `uv`/`texture`/`texture_size`/`visibility` 都要发**：协议早有这些字段，但一度只有反向实现，正向不产出、applier 也不消费 → 在 Blender 里展 UV、指定材质、按 H 隐藏全部同步不出去。正向 UV 提取（`serializer._cube_uv`）**必须是 importer 写 UV 的严格逆**：面靠**局部法线**定位（`coord.face_from_local_normal`，用户自建 cube 的面序/环序与 importer 建的完全不同，按下标取面必错），角点靠顶点在 BB 空间的极值位定位，矩形与 rotation 由 `coord.solve_face_uv` 反解。角表/拓扑的唯一事实源在 `coord`（`FACE_SIDES_MESH`/`CUBE_MESH_FACES`/`FACE_UV_CORNERS`），importer 只做别名——两份表各自维护必漂。
+- **UV rotation 有表示二义性**：rotation 180° 与「矩形 u0↔u1、v0↔v1 对调」产生完全相同的 UV（270° 与 90° 同理），4 个候选里通常有 2 个成立。规范化取**未翻转矩形**（BB 自己的 UV 编辑器就产出这种形式），否则每次 round-trip 都把 rot=180 改写成翻转矩形，指纹变化触发多余推送。真正镜像的面没有未翻转解，回退首个候选。
+- **`uv=None` 是「别碰」信号，不是「清空」**：Blender 对象没有 UV 层/拿不到纹理尺寸时正向发 `uv: null`，applier 必须**完全跳过面数据**——否则一次纯几何同步就把用户在 Blockbench 里展好的 UV 抹掉。`texture` 查不到同名纹理时同样保持原纹理不动（位图不过协议）。
+- **纹理尺寸要记回对象属性**（`blockblend_texture_size`）：BB 只发纹理名不发位图，Blender 侧材质没有图像可读尺寸，不记的话 BB 建的模型经 Blender 转一圈推回去 UV 整个丢失。用户真指定了贴图时优先用图像实际尺寸。`blockblend_inflate` 同理（Bedrock 概念，Blender 无原生载体）。这两项**不进 `_cube_geom_sig`**，所以 `_store_roundtrip_props` 必须在 `geom_same` 判断**之外**无条件调用，否则「只切了可见性」会被整个跳过。
+- **改 cube payload 字段必须同步四处签名**，漏一处就是「改了不同步」：BL `serializer._obj_sig`（含 `_uv_sig`；inflate/可见性是**对象级**属性，不能并进 `_uv_sig`——那边无 mesh 会提前返回 `()` 把它们一起吞掉）、BL `object_fingerprints`（增量）、BB `snapshot.objectFingerprints`（增量）、BB `diff.cubeSig`（**全量** diff——只比几何会让「只改 UV / 只切可见性」既不进 added 也不进 updated，applier 从不更新）。
 - **BB 端 snapshot id 优先 applier 反查**，回退节点 uuid；applier apply 同样 uuid 回退（`indexUuidBones/Cubes` 全树索引），否则每次同步复制一份。
 - **applier 里所有 bone 引用都走 `resolveBone`**（会话表 → uuid → 持久化 idMap 三级回退），不只对象自身：父挂载（bone/cube）与动画通道同样要回退。BB 插件重载后会话表清空而 BL 不感知（`_sent_fps` 仍在）继续发增量，未变化的父 bone 不在 payload 里 → 只查 `boneNodes` 必 miss → `addTo('root')` 把整个层级摘挂到根，且错误层级被下一次 BB→BL 推送回灌 Blender（双向污染），直到 BL 重推全量才自愈。
 - **发送链路**：同刻至多 1 个发送线程（`_sending` 去重，在途保留 `_dirty` 不丢变更）；**`_outgoing_fp`/`_sent_fps` 统一在 `_start_send` 设置**（入口漏设 → ack 基线错位回声）；**`_send` 线程捕获发送上下文不读模块级**（用 `_send_id` 代际丢弃 stop 后旧线程的 `_update_ui`）——**捕获值必须经 `Thread(args=...)` 显式传入**，漏传则线程体 TypeError、`_sending` 永久卡 True，之后所有推送被静默跳过，同步彻底死掉（2026-08-13 回归；测试 mock 掉 `Thread.start` 时看不见，必须有真线程+真 socket 的端到端用例）；序列化失败保留 `_dirty` + 退避重试（不清则编辑静默丢失）；client 超时 3s（BB apply 大 payload >1s）。
@@ -60,10 +65,10 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。翻 X（用户 2026-08-04
 ## 常用命令
 
 ```bash
-# Python 测试（201 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
+# Python 测试（267 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
 .venv/bin/python -m pytest tests/
 
-# TS 测试（81 个，无需 Blockbench）
+# TS 测试（91 个，无需 Blockbench）
 cd blockbench_plugin && node --test --experimental-strip-types *.test.ts
 
 # 构建 Blockbench 插件 → dist/blockblend.js
