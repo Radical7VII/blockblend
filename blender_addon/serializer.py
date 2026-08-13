@@ -273,6 +273,26 @@ def _local_matrix_scale(obj: Any, ancestor: Any):
         return tuple(s)
 
 
+def _world_scale(obj: Any):
+    """物体世界缩放 (sx, sy, sz)，与 `obj.dimensions` 同一口径。
+
+    Blender 的 `dimensions` = bound_box 尺寸 × `matrix_world.to_scale()`，
+    而 `bound_box` 本身是局部空间原始网格角点、不含缩放。cube 的 size 走
+    dimensions、origin 走 bound_box，两者必须用同一缩放口径，否则用 S 缩放
+    物体后盒子尺寸变了、最小角却不动 → BB 里整体偏移（2026-08-13 修）。
+    用世界缩放（非局部）：父 Empty 被缩放时 dimensions 同样含父缩放。
+    取不到矩阵（离线 fake/异常对象）→ 回退 1，退化为旧行为不崩。
+    """
+    mw = getattr(obj, "matrix_world", None)
+    if mw is None or not hasattr(mw, "to_scale"):
+        return (1.0, 1.0, 1.0)
+    try:
+        s = mw.to_scale()
+        return (float(s[0]), float(s[1]), float(s[2]))
+    except Exception:
+        return (1.0, 1.0, 1.0)
+
+
 def _collect_action_frames(action: Any, obj: Any = None) -> List[float]:
     """action 全部 keyframe 帧号并集,去重排序。
 
@@ -536,10 +556,13 @@ def _serialize_bones_cubes(objects: Any, scale: float):
         size = coord.cube_size_from_dims(d, scale)
         # origin = 实际角点（bound_box 反推，pivot 非中心时无损）；
         # 无 bound_box（离线 fake/异常对象）回退 pivot−size/2（旧公式）。
+        # bound_box 不含物体缩放而 dimensions 含 → 必须把世界缩放传进去，
+        # 否则 S 缩放后 size 对、origin 不动，BB 里盒子整体偏移。
         bb = getattr(obj, "bound_box", None)
         if bb is not None:
             try:
-                origin = coord.cube_origin_from_bbox(bb, pivot, scale)
+                origin = coord.cube_origin_from_bbox(
+                    bb, pivot, scale, _world_scale(obj))
             except Exception:
                 origin = coord.cube_origin_from_pivot_size(pivot, size)
         else:

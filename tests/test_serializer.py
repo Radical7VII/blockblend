@@ -315,6 +315,53 @@ def test_serialize_cube_origin_from_bbox():
     assert c["size"] == [8.0, 8.0, 8.0]
 
 
+def _unit_bbox():
+    """默认 2m 立方体的 bound_box：局部空间 ±1，**不含物体缩放**（Blender 语义）。"""
+    return [
+        [-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, 1.0],
+    ]
+
+
+def test_object_scale_grows_cube_without_shifting_it():
+    """用 S 缩放物体：BB 盒子尺寸跟着变，且仍以 pivot 居中（不跑位）。
+
+    回归（2026-08-13）：size 走 obj.dimensions（含物体缩放），origin 走
+    obj.bound_box（局部原始网格，**不含**缩放）。只缩 size 不缩角点 →
+    缩放 2 倍时盒子 size 从 2 变 4 但最小角仍停在 −1，BB 里盒子范围
+    −1..3 而非 −2..2，整体偏移半个身位。这是「缩放尺寸对应 BB 大小」
+    这条最常用路径上的错位。
+    """
+    for obj_scale in (0.5, 1.0, 2.0, 3.0):
+        cube = FakeObj(
+            "Cube", "u1", 'MESH',
+            FakeMatrix((0.0, 0.0, 0.0), scale_xyz=(obj_scale,) * 3),
+            dims=(2.0 * obj_scale,) * 3,   # Blender: dimensions 含缩放
+            bound_box=_unit_bbox())        # Blender: bound_box 不含缩放
+        c = serialize_scene({"objects": [cube], "name": "x"}, scale=1.0)["cubes"][0]
+        half = obj_scale
+        assert c["size"] == [2.0 * obj_scale] * 3
+        assert c["origin"] == [-half] * 3, f"缩放 {obj_scale} 下角点未跟随"
+        # 不变量：盒子中心 == pivot
+        center = [c["origin"][i] + c["size"][i] / 2.0 for i in range(3)]
+        assert all(abs(center[i] - c["pivot"][i]) < 1e-9 for i in range(3))
+
+
+def test_non_uniform_object_scale_maps_per_axis():
+    """非等比缩放（S X 2 之类）：各轴独立换算，轴映射后仍对齐 BB 轴。"""
+    cube = FakeObj(
+        "Cube", "u1", 'MESH',
+        FakeMatrix((0.0, 0.0, 0.0), scale_xyz=(2.0, 3.0, 4.0)),
+        dims=(4.0, 6.0, 8.0),          # bound_box 2m × 缩放
+        bound_box=_unit_bbox())
+    c = serialize_scene({"objects": [cube], "name": "x"}, scale=1.0)["cubes"][0]
+    # BL 尺寸 (4,6,8) → BB size [dx, dz, dy] = [4, 8, 6]
+    assert c["size"] == [4.0, 8.0, 6.0]
+    assert c["origin"] == [-2.0, -4.0, -3.0]
+    center = [c["origin"][i] + c["size"][i] / 2.0 for i in range(3)]
+    assert all(abs(center[i] - c["pivot"][i]) < 1e-9 for i in range(3))
+
+
 def test_serialize_cube_origin_fallback_without_bbox():
     # 无 bound_box（离线 fake/异常对象）→ 回退 pivot−size/2（旧行为，不崩）
     cube = FakeObj("Cube", "u1", 'MESH', FakeMatrix((4.0, 0.0, 0.0)), dims=(2.0, 2.0, 2.0))

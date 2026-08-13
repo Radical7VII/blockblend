@@ -74,7 +74,8 @@ def cube_origin_from_pivot_size(pivot: Vec3, size: Vec3) -> List[float]:
 
 
 def cube_origin_from_bbox(bbox_bl: Sequence[Sequence[float]],
-                          pivot: Vec3, scale: float = 1.0) -> List[float]:
+                          pivot: Vec3, scale: float = 1.0,
+                          obj_scale: Vec3 = (1.0, 1.0, 1.0)) -> List[float]:
     """BB cube 最小角点（模型坐标）从 Blender bound_box 反推。
 
     Blender 端 mesh 顶点 = 角点 − pivot（对象空间，obj 原点在 pivot 处），
@@ -85,8 +86,16 @@ def cube_origin_from_bbox(bbox_bl: Sequence[Sequence[float]],
     与 cube_origin_from_pivot_size 的区别：pivot 不在盒子中心（BB 允许任意
     拖动 pivot）时，pivot−size/2 会改写角点 → 双向同步乒乓（round-trip
     不收敛）。bound_box 反推无损还原实际角点。
+
+    obj_scale = 物体世界缩放（`matrix_world.to_scale()`）。**必须传**：
+    `bound_box` 是局部空间原始网格角点，**不含物体缩放**，而 size 走的
+    `obj.dimensions` **含**缩放（= bound_box 尺寸 × 世界缩放）。只缩 size
+    不缩角点 → 用 S 缩放物体后盒子尺寸对、最小角不动，BB 里整体偏移
+    （缩放 2 倍偏 +half，0.5 倍偏 −half；2026-08-13 修）。
+    带符号相乘后再取 min：负缩放（镜像）下仍能取到真实最小角。
     """
-    rel = [to_bb_vec(v) for v in bbox_bl]
+    sx, sy, sz = (float(obj_scale[0]), float(obj_scale[1]), float(obj_scale[2]))
+    rel = [to_bb_vec((v[0] * sx, v[1] * sy, v[2] * sz)) for v in bbox_bl]
     mn = [min(float(p[i]) for p in rel) for i in range(3)]
     s = float(scale)
     return [float(pivot[i]) + mn[i] * s for i in range(3)]

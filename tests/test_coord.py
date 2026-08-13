@@ -91,6 +91,65 @@ def test_cube_origin_from_bbox_x_flip_uses_bb_min_not_bl_min():
     assert origin == [0.0, -4.0, -4.0]
 
 
+def test_cube_origin_from_bbox_applies_object_scale():
+    """物体缩放必须作用到角点：bound_box 不含缩放，dimensions 含。
+
+    回归（2026-08-13）：size 走 obj.dimensions（含物体缩放），origin 走
+    obj.bound_box（局部原始网格，不含缩放）。只缩 size 不缩角点 → 用 S
+    缩放物体后盒子尺寸对、最小角不动，BB 里整体偏移（缩放 2 倍偏 +half）。
+    """
+    # 默认 2m 立方体、原点在几何中心：bound_box = ±1（不含缩放）
+    bbox = [
+        [-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, 1.0],
+    ]
+    pivot = [0.0, 0.0, 0.0]
+    # 缩放 1：角点 ±1
+    assert cube_origin_from_bbox(bbox, pivot, 1.0, (1.0, 1.0, 1.0)) == [-1.0, -1.0, -1.0]
+    # 缩放 2：dimensions=4 → size=4，角点必须同步到 ±2（盒子仍以 pivot 居中）
+    assert cube_origin_from_bbox(bbox, pivot, 1.0, (2.0, 2.0, 2.0)) == [-2.0, -2.0, -2.0]
+    # 缩放 0.5
+    assert cube_origin_from_bbox(bbox, pivot, 1.0, (0.5, 0.5, 0.5)) == [-0.5, -0.5, -0.5]
+
+
+def test_cube_origin_from_bbox_non_uniform_scale_maps_per_axis():
+    """非等比缩放：各轴独立换算，且经 to_bb_vec 轴映射后仍对应正确的 BB 轴。"""
+    bbox = [
+        [-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, 1.0],
+    ]
+    # BL 缩放 (2,3,4) → BB 轴序 [-x, z, y] → BB 半长 (2, 4, 3)
+    assert cube_origin_from_bbox(bbox, [0.0, 0.0, 0.0], 1.0, (2.0, 3.0, 4.0)) == [-2.0, -4.0, -3.0]
+
+
+def test_cube_origin_from_bbox_negative_scale_takes_true_min():
+    """负缩放（镜像）：带符号相乘后取 min 仍是真实最小角，不会取反。"""
+    bbox = [
+        [-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, 1.0],
+    ]
+    # 对称盒子镜像后仍对称：最小角不变
+    assert cube_origin_from_bbox(bbox, [0.0, 0.0, 0.0], 1.0, (-2.0, 2.0, 2.0)) == [-2.0, -2.0, -2.0]
+
+
+def test_scaled_cube_stays_centered_on_pivot():
+    """不变量：pivot 在几何中心时，任意缩放下 origin + size/2 == pivot。
+
+    这是「用 S 缩放物体，BB 里盒子大小跟着变且不跑位」的核心契约。
+    """
+    bbox = [
+        [-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, 1.0],
+    ]
+    pivot = [4.0, 16.0, -8.0]
+    for sc in (0.25, 0.5, 1.0, 2.0, 3.7):
+        origin = cube_origin_from_bbox(bbox, pivot, 16.0, (sc, sc, sc))
+        size = cube_size_from_dims((2.0 * sc, 2.0 * sc, 2.0 * sc), 16.0)
+        center = [origin[i] + size[i] / 2.0 for i in range(3)]
+        assert all(abs(center[i] - pivot[i]) < 1e-9 for i in range(3)), \
+            f"缩放 {sc} 下盒子偏离 pivot：center={center} pivot={pivot}"
+
+
 def test_cube_origin_from_pivot_size_matches_bbox_when_centered():
     # 中心 pivot：bound_box 反推与 pivot−size/2 一致（回归 guard）。
     # BL 空间盒子 = BB 偏移 ±4（±size/2）经 to_bl_vec（翻 X）映射。
