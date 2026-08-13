@@ -137,6 +137,9 @@ function resetListeners() {
 
 async function withPlugin(fn: (def: any) => Promise<void> | void) {
   settingsOverrides.pushTimeoutMs = undefined;
+  // 上一测试若有 pending fetch 被 abort（超时用例），其 resolver 会留在队列里，
+  // 下一测试 shift 时拿到的是别人的 resolver → 本测试的 fetch 永不完成。
+  pendingResolvers = [];
   const def = await loadPlugin();
   try {
     await fn(def);
@@ -332,5 +335,147 @@ test('fetch 超时（BL 无响应）→ abort → 退避重试，不永久卡死
     // 重试成功 → 不再重试
     await sleep(1200);
     assert.equal(fetchCalls.length, 2, '成功后不应继续重试');
+  });
+});
+
+test('onunload 清退避定时器：重载后旧退避定时器不得再推送', async () => {
+  // 回归（2026-08-13）：onunload 只清 quietTimer，不清 retryTimer → 推送失败进入
+  // 退避期（1→10s）时用户禁用/重载插件，旧定时器到期仍执行 pushSnapshot 继续
+  // POST，新旧会话叠加并发推送（重载后 unloaded 复位，短路兜不住旧定时器）。
+  fetchQueue = [{ reject: true }, { status: 200 }];
+  fetchCalls = [];
+  localStorageMock._m.clear();
+  resetListeners();
+  resetOutliner();
+  await withPlugin(async (def) => {
+    addBone('BoneA');
+    markDirty();
+    await sleep(700); // 首推 → reject → 退避 1s
+    assert.equal(fetchCalls.length, 1);
+
+    def.onunload(); // 退避期内禁用（withPlugin 的 finally 会再调一次，须幂等）
+    def.onload();   // 用户立刻重新启用插件
+    await sleep(1500); // 旧退避定时器的到期时刻已过
+    assert.equal(fetchCalls.length, 1,
+      '卸载未清退避定时器 → 重载后旧定时器复活推送（新旧会话叠加）');
+  });
+});
+
+test('卸载后在途推送失败不得重新排定重试（unloaded 短路）', async () => {
+  // 回归（2026-08-13）：onunload 清定时器还不够——在途 fetch 的失败分支会在
+  // 卸载之后再次 scheduleRetry（此时 retryTimer 已被清为 null，可自由排定）→
+  // 定时器到期继续 POST。pushSnapshot 入口须按 unloaded 标志短路。
+  fetchQueue = [{ pending: true }, { status: 200 }];
+  fetchCalls = [];
+  localStorageMock._m.clear();
+  resetListeners();
+  resetOutliner();
+  await withPlugin(async (def) => {
+    addBone('BoneA');
+    markDirty();
+    await sleep(700); // fetch#1 发出（pending）
+    assert.equal(fetchCalls.length, 1);
+
+    def.onunload(); // 在途期间用户禁用插件
+    // 在途 fetch 在卸载之后才返回 500 → 失败分支 scheduleRetry()
+    pendingResolvers.shift()!(
+      new Response(JSON.stringify({ ok: false }), { status: 500 }));
+    await sleep(1500); // 退避 1s 到期
+    assert.equal(fetchCalls.length, 1, '卸载后不得再发起推送');
+  });
+});
+
+test('onunload 重置在途推送标志：重载后首次编辑必须能推送', async () => {
+  // 回归（2026-08-13）：onunload 不重置 pushing/repushPending → 在推送在途时
+  // 禁用插件，pushing 残留 true；重新启用后（同一模块实例）每次编辑都被当成
+  // 「在途」只进 repushPending，永不 POST —— 同步静默失效直到 Blockbench 重启。
+  fetchQueue = [{ pending: true }, { status: 200 }];
+  fetchCalls = [];
+  localStorageMock._m.clear();
+  resetListeners();
+  resetOutliner();
+  await withPlugin(async (def) => {
+    const g = addBone('BoneA');
+    markDirty();
+    await sleep(700); // fetch#1 发出（pending）→ pushing = true
+    assert.equal(fetchCalls.length, 1);
+
+    def.onunload(); // 在途期间禁用
+    def.onload();   // 重新启用（旧 fetch 仍挂着，不得卡住新会话）
+
+    renameBone(g, 'BoneB');
+    markDirty();
+    await sleep(700);
+    assert.equal(fetchCalls.length, 2, '重载后的编辑必须能推送（pushing 未残留）');
+  });
+});
+
+test('工程切换碰上在途推送：旧工程指纹表不得覆盖已清空的 sentFps', async () => {
+  // 回归（2026-08-13）：一次推送在途时用户 load_project → onProjectChange 清空
+  // sentFps，随后在途 fetch 的成功回调把「旧工程的」nextFps 写回 → 新工程首推
+  // 退化为带 deleted 的增量，旧工程 id 全进 deleted 被 BL 端误删，违反
+  // 「切工程首推必须全量」不变量。修复：projectEpoch 变化则丢弃本次基线。
+  fetchQueue = [{ pending: true }, { status: 200 }];
+  fetchCalls = [];
+  localStorageMock._m.clear();
+  resetListeners();
+  resetOutliner();
+  await withPlugin(async () => {
+    addBone('BoneA');
+    markDirty();
+    await sleep(700); // 工程 A 的全量推送在途
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].body.deleted, undefined, '工程 A 首推全量');
+
+    // 在途期间切到工程 B
+    resetOutliner();
+    addBone('BoneB');
+    (listeners['load_project'] ?? []).forEach((cb) => cb());
+    // 旧工程的 fetch 此刻才成功返回（基线已作废）
+    pendingResolvers.shift()!(
+      new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await sleep(100);
+    assert.equal(fetchCalls.length, 1, '在途完成时静默窗口未到，不应立即推送');
+
+    await sleep(700); // 工程 B 静默窗口到期 → 首推
+    assert.equal(fetchCalls.length, 2, '切工程后应推送一次');
+    assert.equal(fetchCalls[1].body.deleted, undefined,
+      '切工程首推必须全量——旧工程 nextFps 不得回写覆盖已清空的 sentFps');
+    assert.ok(fetchCalls[1].body.bones.some((b: { name: string }) => b.name === 'BoneB'),
+      '推送内容为新工程');
+  });
+});
+
+// Format 全局的窄化视图：blockbench-types 的 ModelFormat 在测试里只用得到 id，
+// 这里做一次 as unknown as 换取后续赋值无需逐处 cast。
+const formatGlobal = globalThis as unknown as { Format: { id: string } };
+
+test('序列化失败（退避期切到非 Bedrock）退避重试，不静默丢变化', async () => {
+  // 回归（2026-08-13）：pushSnapshot 的 `if (!r.ok) return` 无日志无重试。
+  // 可达路径：退避重试期间用户切到非 Bedrock 格式 → 定时器直接调 pushSnapshot
+  // （不经 detectAndPush 的 Format 门禁）→ 静默 return，切回 Bedrock 也不补发。
+  fetchQueue = [{ reject: true }, { status: 200 }];
+  fetchCalls = [];
+  localStorageMock._m.clear();
+  resetListeners();
+  resetOutliner();
+  await withPlugin(async () => {
+    addBone('BoneA');
+    markDirty();
+    await sleep(700); // 首推 → reject → 退避 1s
+    assert.equal(fetchCalls.length, 1);
+
+    formatGlobal.Format = { id: 'java_block' }; // 退避期内切格式
+    try {
+      await sleep(1300); // 退避到期 → serializeIncremental 失败
+      assert.equal(fetchCalls.length, 1, '非 Bedrock 期间不应推送');
+    } finally {
+      formatGlobal.Format = { id: 'bedrock' };
+    }
+    // 序列化失败也须排定退避重试（2s）→ 切回 Bedrock 后自动补发
+    await sleep(2500);
+    assert.equal(fetchCalls.length, 2, '序列化失败不得静默丢变化，须自动补发');
+    assert.ok(fetchCalls[1].body.bones.some((b: { name: string }) => b.name === 'BoneA'),
+      '补发内容为未确认变化');
   });
 });

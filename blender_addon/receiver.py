@@ -52,6 +52,9 @@ def validate_payload(payload):
     v3（2026-08-04）：新增增量同步（deleted 字段）。旧端只认 v2，
     收到 v3 会拒绝——保证增量快照不会被旧端当全量误删对象。
     seq（2026-08-07）：BB 端单调递增推送序号，乱序/重试去重用，可选字段。
+    列表字段类型校验（2026-08-13）：deleted/bones/cubes/animations 均为可选
+    （缺失 = 全量 / 无该数据域），但给了就必须是 list——畸形 deleted（如字符串）
+    会被 importer 的 `set(deleted or [])` 拆成单字符 id 删错对象。
     """
     if (not isinstance(payload, dict)
             or payload.get('protocol') != 'blockblend'
@@ -60,6 +63,10 @@ def validate_payload(payload):
     seq = payload.get('seq')
     if seq is not None and (not isinstance(seq, int) or seq < 0):
         return 'invalid seq'
+    for key in ('deleted', 'bones', 'cubes', 'animations'):
+        value = payload.get(key)
+        if value is not None and not isinstance(value, list):
+            return f'invalid {key}'
     return None
 
 
@@ -94,7 +101,13 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0) or 0)
             body = self.rfile.read(length).decode('utf-8', errors='replace')
-            payload = json.loads(body)
+            try:
+                payload = json.loads(body)
+            except ValueError as e:
+                # 非法 JSON 是协议级坏包，不是服务器错误：回 400。
+                # 若回 500，BB 端按「apply 失败」语义对永久坏包无限退避重试。
+                self._respond(400, {"ok": False, "error": f"invalid json: {e}"})
+                return
             err = validate_payload(payload)
             if err:
                 self._respond(400, {"ok": False, "error": err})
@@ -111,10 +124,11 @@ class _Handler(BaseHTTPRequestHandler):
                 holder: dict = {}
                 _pending = (payload, seq, event, holder)
             if old is not None and old[1] is not None:
-                # 旧包仍排队等待 apply 就被更新的推送覆盖：立即失败，
-                # 别让发送端干等 8s 超时才重试（被覆盖的内容已过时，后改者赢）
-                old[3]['ok'] = False
-                old[3]['error'] = 'superseded'
+                # 旧包仍排队等待 apply 就被更新的推送覆盖：立即唤醒，别让发送端
+                # 干等 8s 超时。语义 = stale（内容已被更新推送取代，后改者赢），
+                # 与 _is_stale 分支一致回 200+stale：发送端基线不动且**不重试**。
+                # 回 500 会触发退避重试，重试包又去 supersede 新包，冗余往返级联。
+                old[3]['stale'] = True
                 old[2].set()
             if seq is None:
                 # 旧客户端无 seq：入缓冲即确认（不等待 apply，兼容旧行为）
@@ -124,7 +138,9 @@ class _Handler(BaseHTTPRequestHandler):
             # 500 = 应用失败/禁用/超时（发送端基线不动，退避重试，恢复后补发）
             # —— 杜绝「BB 认为已同步但 BL 没应用」的永久丢失。
             if event.wait(timeout=APPLY_CONFIRM_TIMEOUT):
-                if holder.get('ok') is True:
+                if holder.get('stale'):
+                    self._respond(200, {"ok": True, "stale": True})
+                elif holder.get('ok') is True:
                     self._respond(200, {"ok": True})
                 else:
                     self._respond(500, {"ok": False,

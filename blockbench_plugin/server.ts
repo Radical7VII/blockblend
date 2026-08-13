@@ -4,6 +4,10 @@ import type { SyncPayload } from './types.ts';
 interface NetServer {
   listen(port: number, host: string, cb?: () => void): void;
   close(cb?: () => void): void;
+  // EADDRINUSE 等启动错误是异步 'error' 事件：无监听器时 EventEmitter 直接抛
+  // 未处理异常，start() 的 Promise 永不 settle → index.ts 的「端口被占用」提示
+  // 永不触发（用户开两个 Blockbench 实例时插件静默失效）。
+  on(event: 'error', cb: (err: Error) => void): void;
 }
 interface NetSocket {
   on(event: 'data', cb: (data: Buffer) => void): void;
@@ -54,6 +58,10 @@ export class BlockBlendServer {
         socket.on('close', () => this.sockets.delete(socket));
         this.handle(socket);
       });
+      // 必须在 listen 之前挂：EADDRINUSE 在 listen 后异步派发。
+      // 启动成功后的运行期 'error' 同样走这里——Promise 已 settle，reject 无副作用，
+      // 但监听器的存在避免 EventEmitter 抛未捕获异常崩溃宿主。
+      this.server.on('error', (e) => reject(e));
       this.server.listen(port, host, () => resolve());
     } catch (e) { reject(e); }
     return promise;

@@ -95,7 +95,9 @@ BL (add-on)                        BB (plugin)
 
 反向同步已在真实 Blender 5.1 冒烟验证（2026-08-01）：BB 快照 → Empty（含 XZY 旋转映射）/Mesh（含非居中枢轴）/action（rest + delta 的 fcurve 值、插值、帧号、循环）全部正确；幂等重放不重复建对象、fcurve 不叠加；stale 对象删除、无 id 对象不动。跨语言联调：Python client GET /snapshot 拉到 BB 快照通过。
 
-双向同步 v2（2026-08-04 ~ 08-07 真实 Blender 5.1 冒烟）：receiver 端到端（POST /sync-reverse → apply → 幂等重放不重复、非法 payload 400、receiver 随 addon 启动 /health 200）；增量 v3 两端对称（GL `_sent_fps`/`to_incremental` ↔ BB `sentFps`/`serializeIncremental`：编辑一个 cube → 增量只含它，删除 → deleted 列表，首推/场景切换全量）；BB→GL 确认协议（单调 seq 防乱序、apply 完成回 200/失败回 500、失败退避重试、fetch 在途去重）；方向感知回环终止（ack 基线，回声不推、GL 编辑推）。父子/坐标语义：标准 parent（子随父移动/旋转，与 BB 一致）+ 模型坐标序列化 + 左乘局部变换（详见 reverse-sync spec §10.11-10.12）；round-trip 无损（移动/旋转/缩放/动画 delta）。自动化测试：Python 195 + TypeScript 79 全过（3 个 importer 用例需真实 Blender，离线跳过）。
+双向同步 v2（2026-08-04 ~ 08-07 真实 Blender 5.1 冒烟）：receiver 端到端（POST /sync-reverse → apply → 幂等重放不重复、非法 payload 400、receiver 随 addon 启动 /health 200）；增量 v3 两端对称（GL `_sent_fps`/`to_incremental` ↔ BB `sentFps`/`serializeIncremental`：编辑一个 cube → 增量只含它，删除 → deleted 列表，首推/场景切换全量）；BB→GL 确认协议（单调 seq 防乱序、apply 完成回 200/失败回 500、失败退避重试、fetch 在途去重）；方向感知回环终止（ack 基线，回声不推、GL 编辑推）。父子/坐标语义：标准 parent（子随父移动/旋转，与 BB 一致）+ 模型坐标序列化 + 左乘局部变换（详见 reverse-sync spec §10.11-10.12）；round-trip 无损（移动/旋转/缩放/动画 delta）。
+
+同步正确性审计与修复（2026-08-13）：全链路审计发现并修复 11 个缺陷，其中 1 个致命——`watcher._start_send` 启动发送线程时漏传 `args`，`_send` 的 6 个必填参数缺失 → 线程 TypeError、`_sending` 永久卡 True，**BL→BB 同步在首次编辑后彻底静默**（旧测试 mock 掉 `Thread.start` 故漏检）。其余：applier 父/子/动画的 bone 引用缺持久化回退（BB 插件重载后增量同步把层级摘挂到根）、增量删 action 漏解绑（删除被回环复活）、材质槽不替换（改纹理后材质名不跟随）、BB 端 `onunload` 漏清退避定时器与在途标志、工程切换碰上在途推送导致基线错乱、server 缺 `on('error')`（端口占用无提示）、序列化失败静默丢变化、supersede 回 500 触发冗余重试、非法 JSON 回 500。每项均配回归测试（注入原 bug 必失败）。自动化测试：Python 201 + TypeScript 81 全过（3 个 importer 用例需真实 Blender，离线跳过）；跨语言联调（真线程 + 真 socket → BlockBlendServer）推送成功、ack/增量基线正确前移。
 
 ## 已知限制
 

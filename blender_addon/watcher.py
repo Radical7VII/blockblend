@@ -262,7 +262,14 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None) -> bool:
     # 代际递增：stop/unregister 后旧线程的 _update_ui 与本代际不符 → 作废
     _send_id += 1
     _active_send_id = _send_id
-    threading.Thread(target=_send, daemon=True).start()
+    # 发送上下文必须显式传参：_send 读捕获值而非模块级（stop→start 快速切换
+    # 时模块级已被新发送覆盖）。args 漏传会让线程直接 TypeError，_sending
+    # 永久卡 True → 同步彻底静默（2026-08-13 回归修复）。
+    threading.Thread(
+        target=_send, daemon=True,
+        args=(payload, port, _active_send_id, _outgoing_fp,
+              _pending_next_fps, _pending_next_fps_scene_id),
+    ).start()
     return True
 
 

@@ -202,15 +202,23 @@ def _delete_named_objects(scene: Any, data: Any, ids: set) -> int:
     return removed
 
 
-def _delete_named_actions(data: Any, ids: set) -> int:
+def _delete_named_actions(scene: Any, data: Any, ids: set) -> int:
     """增量模式：删除 blockblend_id 命中 ids 的 action（BB 端删动画）。
 
     只碰插件管理的 action（有 blockblend_id）；用户自建 action 不受影响。
+
+    必须先解绑再删：真实 bpy 的 `data.actions.remove()` 对仍被
+    `animation_data.action` 引用的 action 抛 `RuntimeError: must have zero
+    users`，而 `_remove_action` 把该异常静默吞掉 → 动画在 BL 端根本没删，
+    下一次 BL→BB 正向推送又把它序列化回 BB，删除被回环复活（stats 还虚
+    增计数）。全量路径 `_apply_animations` 早就先 `_unassign_action` 了，
+    这里对齐（2026-08-13 修）。
     """
     removed = 0
     for act in list(getattr(data, "actions", [])):
         aid = _get_action_id(act)
         if aid and aid in ids:
+            _unassign_action(scene, act)
             _remove_action(data, act)
             removed += 1
     return removed
@@ -618,8 +626,16 @@ def _apply_material(data: Any, mesh: Any, cube: Dict[str, Any]) -> None:
             mat = data_mats.get(texture_name)
         if mat is None:
             mat = data_mats.new(texture_name)
-        if mat is not None and len(mats) == 0:
+        if mat is None:
+            return
+        # 槽非空时**替换**而非跳过：BB 改 cube 纹理（skin → steel）会经
+        # _cube_geom_sig 触发重建，但 clear_geometry() 不清材质槽——只在
+        # 空槽 append 会让 UV 按新纹理重建、材质槽却留着旧纹理名，出现
+        # 「UV 是新的、材质是旧的」不一致（2026-08-13 修）。
+        if len(mats) == 0:
             mats.append(mat)
+        elif mats[0] is not mat:
+            mats[0] = mat
 
 
 def _cube_geom_sig(cube: Dict[str, Any]) -> tuple:
@@ -1062,7 +1078,7 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
 
     # 增量：动画删除（全量对账时由 BB 端不再发送 + BL 端 prune 兜底，此处不处理）
     if is_incremental:
-        stats["deleted"] += _delete_named_actions(data, set(deleted or []))
+        stats["deleted"] += _delete_named_actions(scene, data, set(deleted or []))
 
     # 6. animations → actions
     applied, warns = _apply_animations(scene, data, animations, bone_objs,

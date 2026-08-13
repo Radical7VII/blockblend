@@ -50,12 +50,32 @@ class FakeAction:
         self.blockblend_id = blockblend_id
         self.fcurves = FakeFCurves()
         self.use_cyclic = False
+        # 真实 bpy 的 ID 用户计数：>0 时 data.actions.remove() 抛 RuntimeError。
+        # 由 FakeAnimationData.action 的赋值维护（见下）。
+        self.users = 0
 
 
 class FakeAnimationData:
+    """action 赋值维护 users 计数——真实 bpy 里 action 被 animation_data
+    引用即 users≥1，此时 remove() 抛 RuntimeError: must have zero users。
+    早先的桩不计数、remove 恒成功，导致「删 action 前忘了解绑」这类 bug
+    在离线测试里完全不可见（2026-08-13）。"""
+
     def __init__(self):
-        self.action = None
+        self._action = None
         self.action_slot = None
+
+    @property
+    def action(self):
+        return self._action
+
+    @action.setter
+    def action(self, value):
+        if self._action is not None:
+            self._action.users = max(0, self._action.users - 1)
+        self._action = value
+        if value is not None:
+            value.users += 1
 
 
 class FakeMatrix:
@@ -242,7 +262,7 @@ class FakeData:
     def __init__(self):
         self.objects = FakeObjects()
         self.meshes = self._NamedCollection(lambda n: FakeMesh(n))
-        self.actions = self._NamedCollection(lambda n: FakeAction(n))
+        self.actions = self._ActionCollection(lambda n: FakeAction(n))
         self.materials = self._NamedCollection(lambda n: FakeMaterial(n))
 
     class _NamedCollection:
@@ -267,6 +287,14 @@ class FakeData:
             if isinstance(other, list):
                 return self._holder == other
             return NotImplemented
+
+    class _ActionCollection(_NamedCollection):
+        """真实 bpy 语义：action 仍被引用（users>0）时 remove 抛 RuntimeError。"""
+        def remove(self, item):
+            if getattr(item, "users", 0) > 0:
+                raise RuntimeError(
+                    "Action must have zero users before it can be removed")
+            super().remove(item)
 
 
 class FakeScene:
@@ -539,6 +567,31 @@ def test_cube_without_texture_has_no_uv_layer_or_material():
     mesh = next(o for o in scene.objects if o.blockblend_id == "c1").data
     assert mesh.uv_layers.active is None
     assert mesh.materials == []
+
+
+def test_apply_material_replaces_existing_slot_on_texture_rename():
+    """BB 改 cube 纹理（skin → steel）→ Blender 材质槽必须跟着换。
+
+    回归（2026-08-13）：`_apply_material` 只在 `len(mats)==0` 时 append。
+    改纹理会经 `_cube_geom_sig` 触发 `_rebuild_mesh`，但 `clear_geometry()`
+    不清材质槽 → 槽里还是旧材质，出现「UV 按新纹理重建、材质槽是旧纹理名」
+    的不一致，用户手动指定贴图时看到的是错的名字。
+    直接单测 `_apply_material`：走完整 apply 需要真实 bpy（UV 重建路径）。
+    """
+    from blender_addon.importer import _apply_material
+    data = FakeData()
+    mesh = FakeMesh("c1")
+    _apply_material(data, mesh, {"texture": "skin"})
+    assert [m.name for m in mesh.materials] == ['skin']
+
+    _apply_material(data, mesh, {"texture": "steel"})
+    assert [m.name for m in mesh.materials] == ['steel'], "材质槽跟随纹理改名"
+    assert len(mesh.materials) == 1, "替换而非追加"
+    assert data.materials.get('steel') is mesh.materials[0]
+
+    # 幂等：同名重复应用不新增槽
+    _apply_material(data, mesh, {"texture": "steel"})
+    assert len(mesh.materials) == 1
 
 
 # ── 嵌套层级：标准 parent（location 存父局部，world = 绝对 pivot）──────
@@ -1086,6 +1139,33 @@ def test_incremental_deletes_actions():
     assert stats["deleted"] == 1
     assert owned not in data.actions
     assert user in data.actions, "用户自建 action 不碰"
+
+
+def test_incremental_deletes_action_still_assigned_to_object():
+    """增量删动画：action 仍挂在 Empty 上时也必须真删（先解绑再 remove）。
+
+    回归（2026-08-13）：`_delete_named_actions` 直接 `actions.remove()`，
+    真实 bpy 对 users>0 的 action 抛 RuntimeError，而 `_remove_action`
+    把它静默吞掉 → 动画在 BL 端根本没删；下一次 BL→BB 正向推送又把它
+    序列化回 BB，**删除被回环复活**，stats["deleted"] 还虚增计数。
+    全量路径早就先 `_unassign_action`，这里必须对齐。
+    """
+    scene = FakeScene()
+    data = FakeData()
+    empty = FakeObj("bone", otype='EMPTY', blockblend_id="bone1")
+    scene.objects.append(empty)
+    owned = data.actions.new("Act")
+    owned.blockblend_id = "anim1"
+    # 真实场景：该 action 正挂在 Empty 上（users=1）
+    empty.animation_data_create().action = owned
+    assert owned.users == 1
+
+    stats, _ = apply_snapshot(
+        scene, _payload(bones=[_bone("bb_root")], deleted=["anim1"]),
+        16.0, data=data)
+    assert owned not in data.actions, "被引用的 action 也必须真的删掉"
+    assert empty.animation_data.action is None, "删除前先解绑"
+    assert stats["deleted"] == 1
 
 
 def test_incremental_animations_still_applied():

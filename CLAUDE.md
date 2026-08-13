@@ -25,8 +25,11 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **反向动画 keyframe 值是 rest delta**（BB 源码验证：showDefaultPose 复位后 `bone.rotation += kf值`）。Blender fcurve = rest + 映射(delta)，逐轴。见 reverse-sync spec §5.2。
 - **Blender 5.x：自定义属性用 item 语法**（`action['blockblend_id']=id`，`getattr` 5.x 读不到）；**Action 无 `.fcurves`**（keyframe 在 slots），读写 fcurve 经 `_fcurves_for`（`action_get_channelbag_for_slot`）。
 - **`mesh.from_pydata` 是追加语义**：重建前必须 `mesh.clear_geometry()`。
+- **删 action 前必须先 `_unassign_action`**：真实 bpy 对 users>0 的 action `remove()` 抛 `RuntimeError: must have zero users`，而 `_remove_action` 把它静默吞掉 → 动画在 BL 端没删，下次正向推送又序列化回 BB，**删除被回环复活**。增量删除（`_delete_named_actions`）与全量差集删除都要解绑。测试桩必须模拟 users 计数，否则这类 bug 离线不可见。
+- **`_apply_material` 材质槽非空要替换不是跳过**：改纹理经 `_cube_geom_sig` 触发重建，但 `clear_geometry()` 不清材质槽 → 只在空槽 append 会留下「UV 是新纹理、材质槽是旧纹理名」的不一致。
 - **BB 端 snapshot id 优先 applier 反查**，回退节点 uuid；applier apply 同样 uuid 回退（`indexUuidBones/Cubes` 全树索引），否则每次同步复制一份。
-- **发送链路**：同刻至多 1 个发送线程（`_sending` 去重，在途保留 `_dirty` 不丢变更）；**`_outgoing_fp`/`_sent_fps` 统一在 `_start_send` 设置**（入口漏设 → ack 基线错位回声）；**`_send` 线程捕获发送上下文不读模块级**（用 `_send_id` 代际丢弃 stop 后旧线程的 `_update_ui`）；序列化失败保留 `_dirty` + 退避重试（不清则编辑静默丢失）；client 超时 3s（BB apply 大 payload >1s）。
+- **applier 里所有 bone 引用都走 `resolveBone`**（会话表 → uuid → 持久化 idMap 三级回退），不只对象自身：父挂载（bone/cube）与动画通道同样要回退。BB 插件重载后会话表清空而 BL 不感知（`_sent_fps` 仍在）继续发增量，未变化的父 bone 不在 payload 里 → 只查 `boneNodes` 必 miss → `addTo('root')` 把整个层级摘挂到根，且错误层级被下一次 BB→BL 推送回灌 Blender（双向污染），直到 BL 重推全量才自愈。
+- **发送链路**：同刻至多 1 个发送线程（`_sending` 去重，在途保留 `_dirty` 不丢变更）；**`_outgoing_fp`/`_sent_fps` 统一在 `_start_send` 设置**（入口漏设 → ack 基线错位回声）；**`_send` 线程捕获发送上下文不读模块级**（用 `_send_id` 代际丢弃 stop 后旧线程的 `_update_ui`）——**捕获值必须经 `Thread(args=...)` 显式传入**，漏传则线程体 TypeError、`_sending` 永久卡 True，之后所有推送被静默跳过，同步彻底死掉（2026-08-13 回归；测试 mock 掉 `Thread.start` 时看不见，必须有真线程+真 socket 的端到端用例）；序列化失败保留 `_dirty` + 退避重试（不清则编辑静默丢失）；client 超时 3s（BB apply 大 payload >1s）。
 - **`_sent_fps` 必须绑 scene_id**：切换场景（id 保留）后旧指纹表当 diff 基线 → 旧对象全进 deleted 被误删。scene_id 变化强制 `_sent_fps=None` 全量首推。
 - **错误报告**：Operator 用 `self.report({'ERROR'},...)`（唯一写 Info Editor 的通道）；timer/线程用 `print('[blockblend]...')` + 写 `scene.blockblend_last_error`（面板状态框）；`errors.py` 装 `sys/threading.excepthook` 兜底（子线程不能碰 bpy）。macOS Finder 启动丢 stdout 是平台限制。
 - **scene_id 是稳定 id**（`Scene.blockblend_id`）非场景名：重命名场景不触发 BB 端全清重建。改 scene_id 语义/指纹键时两者同步。
@@ -35,9 +38,12 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 
 - **触发 = 操作完成**：GL 防抖 80ms（无偏好兑底 500）；BB 事件驱动 `finished_edit`（`Undo.finishEdit()` 派发）→ 500ms 静默。不走 Undo 的修改（控制台/脚本/纹理绘制）不触发 BB→GL（已知限制）。BB cube 序列化 origin/size 烘焙 inflate+stretch（源码 `adjustFromAndToForInflateAndStretch` 同式），指纹含 stretch。
 - **回环终止 = 方向感知**：BB apply 后重置 pushBaseline（不推自己 apply 结果）；GL `ack_fingerprint` 基线对比（序列化指纹 == BB 推来内容 → 回声/幂等不推）。**BB 端基线 = 序列化快照时刻指纹**（非完成时指纹，否则吞在途编辑）。GL 端基线前移只在推送成功时。
-- **BB→GL 确认协议**：BB 推送带单调 `seq`（localStorage 持久化），receiver 拒旧包回 `200+stale`（基线不动不重试）；apply 完成回 **200=已应用** / **500=失败/禁用/超时**（`APPLY_CONFIRM_TIMEOUT=8s`）；BB 失败退避重试（1→2→4→8→10s）+ fetch 在途去重（`repushPending`）。
+- **BB→GL 确认协议**：BB 推送带单调 `seq`（localStorage 持久化），receiver 拒旧包回 `200+stale`（基线不动不重试）；apply 完成回 **200=已应用** / **500=失败/禁用/超时**（`APPLY_CONFIRM_TIMEOUT=8s`）；BB 失败退避重试（1→2→4→8→10s）+ fetch 在途去重（`repushPending`）。**「被更新推送覆盖」= stale 不是失败**：排队中的旧包被新包 supersede 时回 `200+stale`（holder 置 `stale` 标志），回 500 会让 BB 端退避重试、重试又去 supersede 新包，白白多轮往返。协议级坏包（非法 JSON / `deleted` 等字段非 list）回 **400**，不是 500——500 会让发送端对永久性坏包无限重试。
 - **增量同步 v3**：`SyncPayload.deleted` 字段存在 = 增量（只 upsert payload 内对象 + 删 deleted，**不做差集**——否则未发送的未变化对象被误删）；缺失 = 全量。旧端 v2 收 v3 → 400 拒绝。**两端对称增量**：GL `_sent_fps`/`to_incremental` ↔ BB `sentFps`/`serializeIncremental`（变化对象 + deleted，首推/场景切换全量）。BB 端增量加父链锚点展开（`expandAncestors`：挂 bone 的 cube 不摘挂根）。cube 指纹含 UV 面/纹理（`texSig`=name+w×h 非 uuid，纹理改名/改尺寸也触发）。
 - **冲突 = 后改者赢**（last-write-wins），无检测/提示。receiver 随 addon register 启动（`__init__.py`，与「开启」开关无关，BB 推送不需 GL 开同步）。分域权威已移除（无 `bb_model_authority`/方向锁/follow.py/导入 JSON UI；`protectModelDomain` 保留兼容旧客户端）。
+- **BB 端生命周期必须清干净**：`onunload` 要清 `retryTimer`（`clearRetry()`）+ 重置 `pushing`/`repushPending`/`dirtySince`，并置 `unloaded` 让 `pushSnapshot` 入口短路。漏清则退避期禁用/重载后定时器到期仍 POST，且在途 fetch 的 `finally` 会再补一次推送；`pushing` 不重置则重载后每次编辑都被判在途、永不推送。
+- **工程切换用 `projectEpoch` 作废在途基线**：`onProjectChange` 清 `sentFps` 的同时自增 epoch，`pushSnapshot` 成功回调发现 epoch 变了就**不前移** `sentFps`/`pushBaseline`。否则在途推送的成功回调会把**旧工程**指纹表写回刚清空的表，`repushPending` 触发的推送变成「带 deleted 的增量」，破坏「切工程首推必须全量」不变量。
+- **server 必须挂 `on('error')`**：`EADDRINUSE` 是异步 error 事件，无监听器时 EventEmitter 抛未捕获异常且 `start()` 的 Promise 永不 settle → 「端口被占用」提示永不出现，用户开第二个 Blockbench 实例时插件静默失效。
 
 ## 坐标系（最容易改错的地方）
 
@@ -54,11 +60,11 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。翻 X（用户 2026-08-04
 ## 常用命令
 
 ```bash
-# Python 测试（195 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
+# Python 测试（201 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
 .venv/bin/python -m pytest tests/
 
-# TS 测试（79 个，无需 Blockbench）
-cd blockbench_plugin && node --test *.test.ts
+# TS 测试（81 个，无需 Blockbench）
+cd blockbench_plugin && node --test --experimental-strip-types *.test.ts
 
 # 构建 Blockbench 插件 → dist/blockblend.js
 cd blockbench_plugin && node build.mjs

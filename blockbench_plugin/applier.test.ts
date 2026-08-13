@@ -598,3 +598,99 @@ test('增量动画：只有 deleted 里的动画被删，未发送动画保留',
   assert.equal(r.ok, true);
   assert.equal(animations.size, 1, 'a2 被删，a1 保留');
 });
+
+// ── 插件重载 + 增量：父/子/动画引用的 bone 回退（2026-08-13 回归）──────
+//
+// BB 插件重载后内存表（boneNodes）清空，但 BL 端不感知（_sent_fps 仍在），
+// 继续发**增量**——增量只含变化对象，未变化的父 bone 不在 payload 里。
+// 旧实现里父/子引用只查 this.boneNodes（对象自身的复用链有 uuid/idMap 三级
+// 回退，父引用没有）→ miss → addTo('root') → 整个层级被摘挂到 outliner 根。
+
+test('重载后增量：cube 的父 bone 不在 payload 里也不摘挂到根', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  lsStore.clear();
+  simulatePluginRestart();
+  const full = fullPayload(); full.scene_id = 'reload-inc-cube';
+  applier.apply(full);
+  assert.equal(groups.size, 2);
+  const boneB1 = [...groups.values()].find((g) => g.name === 'B');
+  const cubeC1 = [...cubes.values()].find((c) => c.name === 'C');
+  assert.equal(cubeC1.parent, boneB1, '首推后 c1 挂在 b1 下');
+
+  // 插件重载：内存表清空，localStorage 的 idMap 保留
+  simulatePluginRestart();
+  // Blender 侧只移动了 c1 → 增量只含 c1，父 bone b1 未变化、不在 payload
+  const inc = fullPayload(); inc.scene_id = 'reload-inc-cube';
+  inc.bones = [];
+  inc.cubes = [{
+    id: 'c1', name: 'C', bone: 'b1', origin: [7, 7, 7], size: [1, 1, 1],
+    pivot: [7.5, 7.5, 7.5], rotation: [0, 0, 0], inflate: 0,
+  }];
+  inc.deleted = [];
+  const r = applier.apply(inc);
+  assert.equal(r.ok, true);
+  assert.equal(cubes.size, 2, '重载后增量不复制 cube');
+  const c1After = [...cubes.values()].find((c) => c.name === 'C');
+  assert.deepEqual(c1After.from, [7, 7, 7], 'c1 已更新');
+  assert.equal(c1After.parent, boneB1, 'c1 仍挂在 b1 下，未被摘到 root');
+});
+
+test('重载后增量：bone 的父 bone 不在 payload 里也不摘挂到根', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  lsStore.clear();
+  simulatePluginRestart();
+  const full = fullPayload(); full.scene_id = 'reload-inc-bone';
+  // b2 挂到 b1 下，构造真正的多级父链
+  full.bones[2].parent = 'b1';
+  applier.apply(full);
+  const boneB1 = [...groups.values()].find((g) => g.name === 'B');
+  const boneB2 = [...groups.values()].find((g) => g.name === 'B2');
+  assert.equal(boneB2.parent, boneB1, '首推后 b2 挂在 b1 下');
+
+  simulatePluginRestart();
+  // 只旋转 b2 → 增量只含 b2，父 b1 未变化、不在 payload
+  const inc = fullPayload(); inc.scene_id = 'reload-inc-bone';
+  inc.bones = [{ id: 'b2', name: 'B2', parent: 'b1', pivot: [0, 16, 0], rotation: [0, 45, 0] }];
+  inc.cubes = [];
+  inc.deleted = [];
+  const r = applier.apply(inc);
+  assert.equal(r.ok, true);
+  assert.equal(groups.size, 2, '重载后增量不复制 bone');
+  const b2After = [...groups.values()].find((g) => g.name === 'B2');
+  assert.deepEqual(b2After.rotation, [0, 45, 0], 'b2 已更新');
+  assert.equal(b2After.parent, boneB1, 'b2 仍挂在 b1 下，未被摘到 root');
+});
+
+test('重载后增量：动画引用未变化 bone 的通道不丢 keyframe', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  lsStore.clear();
+  resetAnimMocks();
+  simulatePluginRestart();
+  const full = fullPayload(); full.scene_id = 'reload-inc-anim';
+  applier.apply(full);
+  const boneB1 = [...groups.values()].find((g) => g.name === 'B');
+
+  simulatePluginRestart();
+  // 纯动画编辑：增量 bones 为空，但动画通道引用 b1（BL 端动画全量序列化）
+  const inc = fullPayload(); inc.scene_id = 'reload-inc-anim';
+  inc.bones = [];
+  inc.cubes = [];
+  inc.deleted = [];
+  inc.animations = [{
+    id: 'a1', name: 'Walk', length: 1, loop: 'once', fps: 24,
+    bones: {
+      b1: {
+        rotation: [{ time: 0, value: [0, 30, 0], interpolation: 'linear' }],
+        position: [], scale: [],
+      },
+    },
+  }];
+  const r = applier.apply(inc);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.warnings, [], 'bone 经持久化反查命中，不应报「bone 不存在」');
+  assert.equal(animations.size, 1);
+  const anim = [...animations.values()][0];
+  const animator = anim.getBoneAnimator(boneB1);
+  assert.equal(animator.keyframes.length, 1, 'keyframe 未丢失');
+  assert.deepEqual(animator.keyframes[0].data_points[0], { x: 0, y: 30, z: 0 });
+});

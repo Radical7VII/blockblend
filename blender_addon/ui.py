@@ -108,6 +108,12 @@ class BlockBlendPullOperator(bpy.types.Operator):
             return {'CANCELLED'}
 
         stats, warnings = apply_snapshot(scene, payload, scale)
+        # 方向感知：与 receiver._tick 对齐——刚 apply 的内容就是 BB 的权威内容，
+        # 不刷 ack 基线的话 depsgraph → 防抖 → 序列化指纹 ≠ _last_acked_fp，
+        # 会把刚拉下来的快照原样推回 BB（一次冗余回声往返）。
+        # 延迟 import：watcher 顶层拉 bpy，且与 ui 互为调用方，避免循环依赖。
+        from . import watcher
+        watcher.ack_fingerprint()
         scene.blockblend_status = "已连接"
         scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
         scene.blockblend_last_error = "; ".join(warnings) if warnings else ""

@@ -39,6 +39,13 @@ let repushPending = false;
 // 推送失败退避重试（BL 未启动/禁用/apply 失败时基线不动，恢复后自动补发）。
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retryAttempt = 0;
+// 卸载标志：onunload 置 true、onload 置 false。退避定时器/在途 fetch 的 finally
+// 仍可能在插件禁用后调到 pushSnapshot——短路防「卸载后继续 POST」与「重载后
+// 新旧会话叠加并发推送」。
+let unloaded = false;
+// 工程代际：load_project/new_project 自增。fetch 在途期间切工程时，成功回调
+// 据此丢弃旧工程基线（见 pushSnapshot 成功分支）。
+let projectEpoch = 0;
 // fetch 超时（毫秒）：BL receiver apply 确认超时 8s，BB 端 fetch 再加缓冲。
 // 否则 BL 进程无响应（挂起/崩溃但端口未关）时 fetch 永久 pending → pushing
 // 卡 True → 后续编辑只进 repushPending 永不推送（同步静默失效，2026-08-07 修）。
@@ -121,14 +128,26 @@ function detectAndPush() {
 }
 
 async function pushSnapshot() {
+  // 卸载后短路：clearRetry 已清定时器，但在途 fetch 的 finally 重推、已排队的
+  // 微任务仍会走到这里 → 禁用/重载插件后继续向 BL POST。
+  if (unloaded) return;
   // 在途去重：上一发送未完成时排队（完成后重推最新增量）。
   // 并发 POST 会被 receiver 后写者赢 + seq 拒绝处理，本地去重更干净。
   if (pushing) { repushPending = true; return; }
   pushing = true;
+  // 本次推送所属的工程代际：成功回调前若切了工程，基线必须作废。
+  const epoch = projectEpoch;
   try {
     // 增量：只带变化对象（自动同步）；手动「同步到 Blender」走 GET /snapshot 全量，不经过这里
     const r = serializeIncremental(sentFps);
-    if (!r.ok) return;
+    if (!r.ok) {
+      // 序列化失败必须退避重试，不能静默 return：退避重试期间用户切到非 Bedrock
+      // 格式时，定时器直接调 pushSnapshot（不经 detectAndPush 的 Format 门禁）→
+      // 静默丢弃，切回 Bedrock 后也不会自动补发（与下方 catch 分支语义一致）。
+      dbg(`[BB→BL] 序列化失败（${r.error}），退避重试`);
+      scheduleRetry();
+      return;
+    }
     r.payload.seq = nextSeq();
     const body = JSON.stringify(r.payload);
     const isInc = r.payload.deleted !== undefined;
@@ -158,6 +177,13 @@ async function pushSnapshot() {
       try { stale = (await res.json()).stale === true; } catch { }
       if (stale) {
         dbg('[BB→BL] 推送 stale（已被更新推送覆盖）');
+      } else if (epoch !== projectEpoch) {
+        // 本次 fetch 在途期间切了工程（onProjectChange 已清空 sentFps）：
+        // 若把旧工程的 nextFps 写回，下次推送退化成「带 deleted 的增量」，
+        // 旧工程 id 全进 deleted → BL 端误删，违反「切工程首推必须全量」。
+        // 丢弃本次基线（sentFps/pushBaseline 均不前移）→ 后续走全量首推。
+        dbg('[BB→BL] 推送成功但工程已切换，丢弃旧工程基线（下次全量首推）');
+        clearRetry();
       } else {
         sentFps = r.nextFps;             // 增量基线前移
         // 基线 = 本次已推送 payload 的工程指纹（序列化快照时刻），不是完成时的
@@ -198,6 +224,7 @@ BBPlugin.register('blockblend', {
   variant: 'desktop',
   version: '0.1.0',
   onload() {
+    unloaded = false;
     const net = (typeof requireNativeModule === 'function')
       ? requireNativeModule('net')
       : undefined;
@@ -282,6 +309,7 @@ BBPlugin.register('blockblend', {
     // deleted），BL 端按全量差集合并，切工程安全。pushBaseline 不动：旧基线
     // 与新工程指纹不同 → detectAndPush 判定变化 → 触发全量首推。
     const onProjectChange = () => {
+      projectEpoch += 1;   // 在途推送的成功回调据此丢弃旧工程基线
       sentFps = new Map();
       markDirty();
     };
@@ -304,6 +332,13 @@ BBPlugin.register('blockblend', {
       clearTimeout(quietTimer);
       quietTimer = null;
     }
+    // 退避定时器与在途推送标志必须一并清：否则退避期（1→10s）内禁用/重载插件，
+    // 定时器到期仍会 POST；pushing 残留 true 还会让重载后的首推被误判为在途。
+    unloaded = true;
+    clearRetry();
+    pushing = false;
+    repushPending = false;
+    dirtySince = 0;
     server?.stop();
     server = null;
   },

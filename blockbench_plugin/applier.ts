@@ -121,6 +121,27 @@ class Applier {
     return undefined;
   }
 
+  // 父/子/动画引用的 bone 解析：与「对象自身复用链」同样的三级回退
+  // （会话表 → 节点 uuid 同名 → 持久化 idMap 反查）。
+  //
+  // 只查 this.boneNodes 是不够的：BB 插件重载后会话表清空，而 BL 端不感知
+  // 重载（_sent_fps 仍在）继续发**增量**——增量只含变化对象，未变化的父
+  // bone 不在 payload 里，也就不会被 applyBones 填回会话表。此时父引用
+  // miss → addTo('root') → 整个层级被摘挂到 outliner 根，位置/旋转随父级
+  // 丢失而错，且错误层级会被下一次 BB→BL 推送回灌 Blender（双向污染），
+  // 直到 BL 重推全量才自愈（2026-08-13 修）。
+  //
+  // 命中回退时把节点补回会话表与 boneIds：后续查找走快路径，persist() 也能
+  // 把绑定写回 idMap。boneNodes 只增不删（删除路径显式 delete），无竞态。
+  private resolveBone(id: string, uuidBones: Map<string, Group>): Group | undefined {
+    const hit = this.boneNodes[id] ?? uuidBones.get(id) ?? this.findBoneById(uuidBones, id);
+    if (hit && !this.boneNodes[id]) {
+      this.boneNodes[id] = hit;
+      this.boneIds.set(hit, id);
+    }
+    return hit;
+  }
+
   private findCubeById(uuidCubes: Map<string, Cube>, id: string): Cube | undefined {
     for (const uuid of Object.keys(this.idMap.cubes)) {
       if (this.idMap.cubes[uuid] === id) {
@@ -217,8 +238,8 @@ class Applier {
         this.clearAll(sceneSwitched);
       }
       this.applyBones(payload, diff, uuidBones);
-      this.applyCubes(diff, uuidCubes);
-      this.applyAnimations(diff);
+      this.applyCubes(diff, uuidCubes, uuidBones);
+      this.applyAnimations(diff, uuidBones);
       this.lastPayload = payload;
       Undo.finishEdit('BlockBlend sync');
       Canvas.updateAll();
@@ -328,16 +349,14 @@ class Applier {
     const ordered = this.topoOrder([...diff.bones.added, ...diff.bones.updated], byId);
     for (const b of ordered) {
       if (b.id === ROOT_ID) continue;
-      let g = this.boneNodes[b.id];
-      if (!g) g = uuidBones.get(b.id);  // BB 原生节点（id == uuid）→ 复用，不复制
-      if (!g) g = this.findBoneById(uuidBones, b.id);  // 重启后 Blender id ≠ 节点 uuid → 持久化反查
+      let g = this.resolveBone(b.id, uuidBones);
       if (!g) {
         g = new Group({
           name: b.name,
           origin: [...b.pivot] as [number, number, number],
           rotation: [...b.rotation] as [number, number, number],
         });
-        const parent = b.parent ? this.boneNodes[b.parent] : this.rootGroup();
+        const parent = b.parent ? this.resolveBone(b.parent, uuidBones) : this.rootGroup();
         // parent 可能为 undefined（顶层 bone 无父 Group）：显式 'root' 走 BB 标准路径
         g.addTo(parent ?? 'root', 0);
         g.init();
@@ -350,7 +369,7 @@ class Applier {
         // Group 留在旧父下，位置+层级都错。bone 换父的 depsgraph 事件
         // 里 bone 自身必变 → 指纹变 → 进 payload；父可能是未变化的既有
         // bone（增量时不在 payload 里），topoOrder 前已由历史同步建好。
-        const want = b.parent ? this.boneNodes[b.parent] : this.rootGroup();
+        const want = b.parent ? this.resolveBone(b.parent, uuidBones) : this.rootGroup();
         const target = want ?? 'root';
         if (g.parent !== target) g.addTo(target, 0);
         dbg(`[BL→BB] 复用 bone ${b.name}(${b.id}) pivot=${fmt(b.pivot)} rot=${fmt(b.rotation)} parent=${b.parent ?? 'root'}`);
@@ -373,7 +392,7 @@ class Applier {
     return out;
   }
 
-  private applyCubes(diff: Diff, uuidCubes: Map<string, Cube>) {
+  private applyCubes(diff: Diff, uuidCubes: Map<string, Cube>, uuidBones: Map<string, Group>) {
     const limited = maxCubes() !== null;
     for (const id of diff.cubes.removed) {
       if (limited) {
@@ -384,21 +403,21 @@ class Applier {
       if (cube) { cube.remove(); this.cubeIds.delete(cube); }
       delete this.cubeNodes[id];
     }
-    for (const c of diff.cubes.added) this.addCube(c, uuidCubes);
-    for (const c of diff.cubes.updated) this.updateCube(c);
+    for (const c of diff.cubes.added) this.addCube(c, uuidCubes, uuidBones);
+    for (const c of diff.cubes.updated) this.updateCube(c, uuidBones);
   }
 
-  private applyAnimations(diff: Diff) {
+  private applyAnimations(diff: Diff, uuidBones: Map<string, Group>) {
     for (const id of diff.animations.removed) {
       const anim = this.animNodes[id];
       if (anim) { anim.remove(false, false); this.animIds.delete(anim); }
       delete this.animNodes[id];
     }
-    for (const a of diff.animations.added) this.addAnimation(a);
-    for (const a of diff.animations.updated) this.updateAnimation(a);
+    for (const a of diff.animations.added) this.addAnimation(a, uuidBones);
+    for (const a of diff.animations.updated) this.updateAnimation(a, uuidBones);
   }
 
-  private addAnimation(a: AnimationPayload) {
+  private addAnimation(a: AnimationPayload, uuidBones: Map<string, Group>) {
     // 复用链：本会话表 → 持久化反查 → AnimationItem uuid 索引（Blender 动画
     // id 已统一为 blockblend_id，首次拉取的 BB 原生动画 id == Animation uuid，
     // 推送时按 uuid 复用既有 Animation，不复制；BB 原生工程/插件重启后同样命中）
@@ -408,28 +427,33 @@ class Applier {
     if (existing) {
       this.animNodes[a.id] = existing;
       this.animIds.set(existing, a.id);
-      this.updateAnimation(a);
+      this.updateAnimation(a, uuidBones);
       return;
     }
     const anim = new Animation({ name: a.name, length: a.length, loop: a.loop });
     anim.add(false);
     this.animNodes[a.id] = anim;
     this.animIds.set(anim, a.id);
-    this.fillAnimation(anim, a);
+    this.fillAnimation(anim, a, uuidBones);
   }
 
-  private updateAnimation(a: AnimationPayload) {
+  private updateAnimation(a: AnimationPayload, uuidBones: Map<string, Group>) {
     const anim = this.animNodes[a.id];
-    if (!anim) { this.addAnimation(a); return; }
+    if (!anim) { this.addAnimation(a, uuidBones); return; }
     // 重建:清空 animators 后按新数据填充(保持同一 Animation 对象)
     for (const uuid of Object.keys(anim.animators)) anim.removeAnimator(uuid);
     anim.extend({ name: a.name, length: a.length, loop: a.loop });
-    this.fillAnimation(anim, a);
+    this.fillAnimation(anim, a, uuidBones);
   }
 
-  private fillAnimation(anim: Animation, a: AnimationPayload) {
+  private fillAnimation(anim: Animation, a: AnimationPayload, uuidBones: Map<string, Group>) {
     for (const boneId of Object.keys(a.bones)) {
-      const group = this.boneNodes[boneId];
+      // 动画通道引用**整条 action 的全部 bone**（BL 端 serialize_animations
+      // 全量序列化），增量 payload 的 bones 只含变化对象——未变化的 bone
+      // 不在 payload 里，重载后会话表也没有 → 只查 boneNodes 会把这些通道
+      // 整段跳过，keyframe 持续丢失到下次全量。走 resolveBone 三级回退
+      // （BB 端 boneNodes 只增不删，无 Blender 端那种删除竞态，可放心回退）。
+      const group = this.resolveBone(boneId, uuidBones);
       // 动画只作用于已同步的 bone(Group);bb_root 从不建 Group(一期决策),
       // 且引用不存在 bone 时显式跳过——不能依赖 getBoneAnimator(undefined)
       // 的返回值,真实 API 对 undefined 参数行为未定义,可能抛异常变 500。
@@ -457,13 +481,13 @@ class Applier {
     }
   }
 
-  private addCube(c: CubePayload, uuidCubes: Map<string, Cube>) {
+  private addCube(c: CubePayload, uuidCubes: Map<string, Cube>, uuidBones: Map<string, Group>) {
     const existing = this.cubeNodes[c.id] ?? uuidCubes.get(c.id) ?? this.findCubeById(uuidCubes, c.id);
     if (existing) {
       // BB 原生 cube（id == uuid）→ 复用并走更新路径，不复制
       this.cubeNodes[c.id] = existing;
       this.cubeIds.set(existing, c.id);
-      this.updateCube(c);
+      this.updateCube(c, uuidBones);
       return;
     }
     const to: [number, number, number] = [
@@ -476,7 +500,7 @@ class Applier {
       origin: [...c.pivot] as [number, number, number],
       rotation: [...c.rotation] as [number, number, number],
     });
-    const parent = this.boneNodes[c.bone] ?? this.rootGroup();
+    const parent = this.resolveBone(c.bone, uuidBones) ?? this.rootGroup();
     cube.addTo(parent ?? 'root', 0);
     cube.init();
     this.cubeNodes[c.id] = cube;
@@ -484,9 +508,11 @@ class Applier {
     dbg(`[BL→BB] 新建 cube ${c.name}(${c.id}) origin=${fmt(c.origin)} size=${fmt(c.size)} pivot=${fmt(c.pivot)} rot=${fmt(c.rotation)} bone=${c.bone}`);
   }
 
-  private updateCube(c: CubePayload) {
+  private updateCube(c: CubePayload, uuidBones: Map<string, Group>) {
     const cube = this.cubeNodes[c.id];
-    if (!cube) { this.addCube(c); return; }
+    // uuidCubes 只在 addCube 的复用链里用；这里已知 cubeNodes miss，重建
+    // 索引比漏传安全（传 undefined 会在 .get 抛错 → 整个 apply 变 HTTP 500）
+    if (!cube) { this.addCube(c, this.indexUuidCubes(), uuidBones); return; }
     // 用 extend() 批量应用属性，这是 Blockbench 内部标准更新路径，
     // 会触发几何重算；直接逐个赋值 cube.from=... 只改数据不刷新 mesh。
     cube.extend({
@@ -496,7 +522,7 @@ class Applier {
       origin: [...c.pivot] as [number, number, number],
       rotation: [...c.rotation] as [number, number, number],
     });
-    const want = this.boneNodes[c.bone];
+    const want = this.resolveBone(c.bone, uuidBones);
     // 目标 bone 不存在（已删/bb_root 从不建 Group）→ 挂到 outliner 根。
     // 无条件校正挂载：bone 删除后 cube 可能被连带脱离 Outliner，必须恢复
     const target = want ?? 'root';

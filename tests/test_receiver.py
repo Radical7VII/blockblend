@@ -5,11 +5,13 @@ validate_payload / _is_stale 是纯逻辑，离线可测。
 2026-08-07 追加：确认语义（do_POST 等待 apply 完成回 200/500、_tick 的
 holder/event 结果）用 fake bpy + monkeypatch 离线验证。
 """
+import contextlib
 import io
 import json
 import threading
 import sys
 import time
+import types
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -369,3 +371,170 @@ def test_http_stale_rejected_without_wait():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ── 回归（2026-08-13）：supersede 语义、坏包 400、手动拉取 ack 基线。
+
+
+_APPLY_OK = ({'bones': 1, 'cubes': 0, 'animations': 0, 'deleted': 0}, [])
+
+
+def _wait_pending(timeout=2.0):
+    """等待 handler 线程把包放进 _pending（入列后才会阻塞等确认）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with receiver._pending_lock:
+            if receiver._pending is not None:
+                return True
+        time.sleep(0.005)
+    return False
+
+
+def test_do_post_superseded_responds_stale_not_failure():
+    """排队中的旧包被更新推送覆盖 → 200 + stale，不是 500。
+
+    回归（2026-08-13）：supersede 分支曾置 error='superseded' 落到 500 分支。
+    「被更新推送覆盖」与 _is_stale 同语义（内容已过时，发送端基线不动且
+    **不需要动作**），而 BB 端对非 2xx 一律 scheduleRetry() 退避重试——重试包
+    又去 supersede 当前排队包，冗余往返可级联。
+    """
+    _reset_seq()
+    _reset_pending()
+    first, second = [], []
+    h1 = _mk_handler(json.dumps(_payload(seq=1)).encode(), first)
+    t1 = threading.Thread(target=h1.do_POST, daemon=True)
+    t1.start()
+    assert _wait_pending(), 'seq=1 应已入列并等待确认'
+    h2 = _mk_handler(json.dumps(_payload(seq=2)).encode(), second)
+    t2 = threading.Thread(target=h2.do_POST, daemon=True)
+    t2.start()
+    t1.join(5)
+    assert not t1.is_alive(), '被覆盖的包必须立即唤醒（不干等 8s 超时）'
+    assert first[0] == (200, {"ok": True, "stale": True})
+    # 覆盖它的新包不受影响：仍走确认语义，apply 成功 → 200
+    fake = _fake_bpy(enabled=True)
+    with mock.patch.dict(sys.modules, {'bpy': fake}), \
+            mock.patch('blender_addon.importer.apply_snapshot',
+                       return_value=_APPLY_OK), \
+            mock.patch('blender_addon.watcher.ack_fingerprint'):
+        receiver._tick()
+    t2.join(5)
+    assert not t2.is_alive()
+    assert second[0] == (200, {"ok": True})
+
+
+def test_do_post_invalid_json_responds_400():
+    """非法 JSON body → 400（协议级坏包），不是 500。
+
+    回归（2026-08-13）：JSONDecodeError 曾被兜底 except 接住回 500，发送端按
+    「apply 失败」语义对永久坏包无限退避重试。
+    """
+    _reset_seq()
+    _reset_pending()
+    responses = []
+    h = _mk_handler(b'{"protocol": "blockblend", ', responses)
+    h.do_POST()
+    status, obj = responses[0]
+    assert status == 400
+    assert obj['ok'] is False
+    assert 'invalid json' in obj['error']
+    # 坏包不入缓冲
+    with receiver._pending_lock:
+        assert receiver._pending is None
+
+
+def test_validate_payload_rejects_non_list_deleted():
+    # 畸形 deleted（字符串）会被 importer 的 set(deleted or []) 拆成单字符 id
+    # → 删错对象；必须在协议层拒掉
+    assert validate_payload(_payload(deleted="abc")) == 'invalid deleted'
+    assert validate_payload(_payload(deleted={"a": 1})) == 'invalid deleted'
+
+
+def test_validate_payload_rejects_non_list_collections():
+    assert validate_payload(_payload(bones="x")) == 'invalid bones'
+    assert validate_payload(_payload(cubes=0)) == 'invalid cubes'
+    assert validate_payload(_payload(animations={})) == 'invalid animations'
+
+
+def test_validate_payload_list_fields_stay_optional():
+    # 向后兼容：deleted 缺失 = 全量；bones/cubes/animations 可缺失（无该数据域）
+    assert validate_payload({"protocol": "blockblend", "version": 3}) is None
+    assert validate_payload(_payload(deleted=[])) is None
+    assert validate_payload(_payload(deleted=["b1"])) is None
+    assert validate_payload(_payload(deleted=None)) is None
+
+
+def _fake_bpy_module():
+    """可继承的最小 bpy 桩：ui.py 顶层 `import bpy` 且类继承 bpy.types.*，
+    MagicMock 属性不是 type，无法被继承。
+
+    `app` 必须给全（timers/handlers）：ui 会连带 import watcher，watcher 顶层
+    `import bpy` 把**本桩**永久绑到 watcher.bpy 上，桩缺 app 时后续 watcher
+    用例全部 AttributeError。绑定泄漏另由 _isolated_addon_import 兜底。"""
+    mod = types.ModuleType('bpy')
+    mod.types = types.SimpleNamespace(Operator=object, Panel=object)
+    mod.context = mock.MagicMock()
+    mod.utils = mock.MagicMock()
+    mod.props = mock.MagicMock()
+    mod.app = mock.MagicMock()
+    return mod
+
+
+@contextlib.contextmanager
+def _isolated_addon_import(fake_bpy):
+    """在替换 bpy 的上下文里 import addon 子模块，退出时把**新引入的**
+    blender_addon.* 全部弹出。
+
+    子模块顶层 `import bpy` 会把当时的桩永久绑成模块属性；只弹 ui 不够——
+    ui 连带 import 的 watcher/importer 也会留在 sys.modules 里带着这个桩，
+    污染后续用例（2026-08-13：整套跑时 test_watcher 三个用例挂在
+    `bpy has no attribute 'app'`，单跑却过）。"""
+    before = {k for k in sys.modules if k.startswith('blender_addon')}
+    with mock.patch.dict(sys.modules, {'bpy': fake_bpy}):
+        try:
+            yield
+        finally:
+            for name in [k for k in sys.modules
+                         if k.startswith('blender_addon') and k not in before]:
+                sys.modules.pop(name, None)
+
+
+def test_pull_operator_acks_fingerprint_after_apply():
+    """手动「同步到 Blender」apply 成功后必须刷 ack 基线（与 receiver._tick 对齐）。
+
+    回归（2026-08-13）：pull 路径漏调 watcher.ack_fingerprint() → apply 改场景
+    触发 depsgraph → 防抖 → 序列化指纹 ≠ _last_acked_fp → 把刚拉下来的快照又
+    推回 BB（冗余回声往返）。
+    """
+    with _isolated_addon_import(_fake_bpy_module()):
+        from blender_addon import ui
+        client = mock.MagicMock()
+        client.get_snapshot.return_value = (_payload(), None)
+        with mock.patch('blender_addon.client.SyncClient.shared',
+                        return_value=client), \
+                mock.patch('blender_addon.importer.apply_snapshot',
+                           return_value=_APPLY_OK), \
+                mock.patch('blender_addon.watcher.ack_fingerprint') as ack:
+            op = ui.BlockBlendPullOperator()
+            op.report = lambda *a, **k: None
+            ctx = types.SimpleNamespace(scene=_FakeScene())
+            assert op.execute(ctx) == {'FINISHED'}
+            ack.assert_called_once_with()
+
+
+def test_pull_operator_does_not_ack_on_fetch_failure():
+    """拉取失败（未连接）不 apply，也不能刷 ack 基线——否则本地未推送的编辑
+    被当成已确认内容吞掉。"""
+    with _isolated_addon_import(_fake_bpy_module()):
+        from blender_addon import ui
+        client = mock.MagicMock()
+        client.get_snapshot.return_value = (None, 'connection refused')
+        with mock.patch('blender_addon.client.SyncClient.shared',
+                        return_value=client), \
+                mock.patch('blender_addon.watcher.ack_fingerprint') as ack:
+            op = ui.BlockBlendPullOperator()
+            op.report = lambda *a, **k: None
+            scene = _FakeScene()
+            assert op.execute(types.SimpleNamespace(scene=scene)) == {'CANCELLED'}
+            ack.assert_not_called()
+            assert scene.blockblend_status == "未连接"
