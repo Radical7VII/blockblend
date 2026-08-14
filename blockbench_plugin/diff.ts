@@ -21,10 +21,18 @@ function cubeSig(c: CubePayload): string {
   // uv/texture/texture_size/visibility 必须进签名：只改 UV 或只切可见性时
   // 几何字段一个都没变，漏了就会被 diffSet 判成「未变化」→ 既不进 added
   // 也不进 updated → updateCube 从不被调用，编辑静默丢失（2026-08-13）。
-  // uv 是小对象（至多 6 面），stringify 成本可忽略。
+  // uv 用固定 FACE_DIRS 顺序拼而非 JSON.stringify：BL 端 _cube_uv 按
+  // mesh.polygons 迭代顺序填键，原始 cube 与 importer 重建后的多边形顺序
+  // 不同 → 同值不同键序会被 stringify 判成变化，全量同步路径上无谓重建
+  // （2026-08-13 审计发现，与 snapshot.ts facesSig 对齐）。
+  const FACE_DIRS = ['north', 'east', 'south', 'west', 'up', 'down'] as const;
+  const uv = c.uv ?? {};
+  const uvSig = FACE_DIRS.map((d) => {
+    const f = uv[d];
+    return f ? `${d}:${(f.uv ?? []).join(',')}:${f.rotation ?? 0}` : `${d}:`;
+  }).join('|');
   return [c.name, c.bone, c.origin.join(','), c.size.join(','), c.pivot.join(','),
-          c.rotation.join(','), c.inflate,
-          JSON.stringify(c.uv ?? null), c.texture ?? '',
+          c.rotation.join(','), c.inflate, uvSig, c.texture ?? '',
           (c.texture_size ?? []).join(','), c.visibility !== false].join('|');
 }
 

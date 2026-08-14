@@ -83,7 +83,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 
 ## 协议
 
-- `POST /sync` — 全量快照（bones + cubes + animations），Blender 推送，Blockbench 按 id diff；payload 可带 `domains` 声明数据域（旧客户端兼容，新客户端恒全量）
+- `POST /sync` — 快照（bones + cubes + animations），Blender 推送，Blockbench 按 id diff。**增量/全量语义 = `deleted` 字段**：存在 = 增量（只 upsert + 删 deleted，不做差集）；缺失 = 全量。BL→BB 自动同步走增量（`to_incremental`，首推/场景切换全量）；payload 可带 `domains` 声明数据域（旧客户端兼容，新客户端恒全量）
 - `POST /sync-reverse` — 增量/全量快照，Blockbench 推送，Blender 本地接收端（receiver.py :32457）按 id 合并；payload 可带 `seq`（单调序号，防乱序/重复）——带 seq 的推送回 200 表示**已应用**（确认语义），500 = 失败/禁用/超时（发送端退避重试）
 - `GET /snapshot` — BB 全量快照（手动「同步到 Blender」）；`GET /snapshot?domains=model` 兼容旧客户端
 - `GET /health` — 健康检查
@@ -109,5 +109,6 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 一期：Blender → Blockbench 单向实时几何同步（cube/bone 增删改、变换、重命名、稳定 id、断连自动重试）。
 二期：Empty 动画同步（action → Animation + Keyframe，采样式导出 + rest delta + 插值映射 + 时间模式 + 播放范围跟随）。
 三期：反向同步（Blockbench → Blender）：面板「同步到 Blender」拉取 BB 工程全量快照（bones/cubes/animations）按 id 合并进当前场景，BB 为权威源；动画 keyframe delta → fcurve（rest + delta），id 经 applier 反查双向一致；bone 组 → Empty（顶层无 parent）、cube 带纹理时还原每面 UV 层与材质名、跳过 enabled=false 面、负尺寸翻转面。见 `docs/specs/2026-08-01-blockblend-reverse-sync.md`。
-四期：双向同步 v2（BB ↔ Blender 双向、操作完成粒度、后改者赢）：BL 防抖推 BB（watcher 全量序列化）；BB 事件驱动（finished_edit）增量 POST /sync-reverse 到 BL receiver.py（:32457）；回环靠方向感知终止（BB 端 pushBaseline 重置 + BL 端 ack 基线指纹对比，无定时抑制）。动画双向（id = action.blockblend_id 稳定，M2）。见 `docs/specs/2026-08-04-blockblend-bidirectional-sync.md`。
-未做：纹理位图随快照传输（材质名 + UV 已还原，贴图需用户手动指定）、冲突提示、NLA 多轨道、多会话。改这些属于新一期。
+四期：双向同步 v2（BB ↔ Blender 双向、操作完成粒度、后改者赢）：BL 防抖推 BB（watcher 序列化 + 增量）；BB 事件驱动（finished_edit）增量 POST /sync-reverse 到 BL receiver.py（:32457）；回环靠方向感知终止（BB 端 pushBaseline 重置 + BL 端 ack 基线指纹对比，无定时抑制）。动画双向（id = action.blockblend_id 稳定，M2）。见 `docs/specs/2026-08-04-blockblend-bidirectional-sync.md`。
+原生功能正向迁移（2026-08-13）：BL→BB 补上长期缺失的 `uv`/`texture`/`texture_size` 传输（协议早有字段但两端都没实现）——在 Blender 里展 UV、指定材质真正到达 Blockbench。新增 `inflate`（对象属性 + N 面板算子）与 `visibility`（Blender 按 H 隐藏 → BB 不可见）双向映射；N 面板「检查模型」把非盒子网格/多岛 mesh/mesh 动画/网格偏移列出（不再静默变形）+「吸附像素网格」算子。详见 `docs/specs/2026-08-04-blockblend-bidirectional-sync.md` §7 与 CLAUDE.md 硬边界。
+未做：纹理位图随快照传输（材质名 + UV 已还原，贴图需用户手动指定）、mesh 岛分解（一个 mesh 对象 = 一个 cube，多岛需按 P 拆分）、冲突提示、NLA 多轨道、多会话。改这些属于新一期。

@@ -50,13 +50,40 @@ _pending_next_fps_scene_id: str | None = None
 # 标志导致并发发送（2026-08-07 竞态修复）。
 _send_id = 0
 _active_send_id = 0
+# apply 代际：receiver apply 成功（ack_fingerprint）时递增，作废在途发送的
+# 基线前移。在途 BL→BB 发送期间，一次 BB→BL apply 已经把基线推进到 apply 后
+# 状态；若在途 _update_ui 仍用发送前快照覆盖，基线被回滚 → 下次序列化把
+# 对端刚推来并应用的内容当变化重发（回声往返）。与 _send_id 的 stop→start
+# 作废区别：这里无新发送在途，_update_ui 必须仍清 _sending（否则永久卡死）。
+_apply_epoch = 0
 # 上次同步时的播放范围;变化时强制触发(改 frame_start/end 的 depsgraph 事件
 # 里 id 是 scene 本身,不是 MESH/EMPTY,会被 _has_relevant_change 过滤)
 _last_frame_range: tuple = None
 
 
-def ack_fingerprint() -> None:
-    """receiver apply 成功后调用：把当前场景指纹记为已确认。
+def _merge_acked(payload: Dict) -> None:
+    """把 BB 推来并 apply 的对象指纹并入增量基线 _sent_fps。
+
+    只 upsert payload 实际包含的对象，其余对象保留旧基线——否则用整场景
+    to_incremental(payload, None) 覆盖会把「apply 时场景里已存在的本地未推送
+    编辑」也记为已同步（_sent_fps 前移 → 下次增量 diff 判该对象无变化 →
+    编辑永久吞掉）。deleted 的对象不在此处理：它们已被 BL 删除，下次序列化
+    的增量 diff 会自然产出 deleted。
+    """
+    global _sent_fps, _sent_fps_scene_id
+    _, next_fps = to_incremental(payload, None)
+    cur = dict(_sent_fps) if _sent_fps else {}
+    for prefix, key in (("b", "bones"), ("c", "cubes"), ("a", "animations")):
+        for item in payload.get(key) or []:
+            k = f"{prefix}:{item['id']}"
+            if k in next_fps:
+                cur[k] = next_fps[k]
+    _sent_fps = cur
+    _sent_fps_scene_id = payload.get("scene_id")
+
+
+def ack_fingerprint(payload: Dict | None = None) -> None:
+    """receiver apply 成功后调用：把 BB 推来并应用的内容记为已确认。
 
     之后 watcher 检测到与 BB 推来内容相同的状态（回声）时不推；
     BL 侧真实编辑使指纹变化时才推。成本 = 一次全量序列化
@@ -64,16 +91,30 @@ def ack_fingerprint() -> None:
 
     同时前移增量基线 _sent_fps：BB 推来并 apply 后场景内容已变，
     若基线不动，下次 BL 编辑会把 BB 推来的内容当「变化」重发。
+
+    并发语义（2026-08-13 审计修复）：
+    - 递增 _apply_epoch 作废在途 BL→BB 发送——其 _update_ui 若用发送前
+      快照覆盖基线，会把 apply 刚推进的基线回滚，产生回声往返。
+    - 防抖窗口内有挂起的本地编辑（_dirty/_timer）时，**不能**用「apply 后
+      整场景」覆盖基线：那会把这条还没推出去的编辑一并记为已确认而永久
+      吞掉（LWW 只该丢同对象冲突，不该吞无关对象）。此时只把 apply 涉及的
+      对象并入 _sent_fps，整场景 ack 基线保持不动（允许一次回声，比吞编辑
+      安全——回声在 BB 端幂等，一次往返即止）。
     """
-    global _last_acked_fp, _sent_fps, _sent_fps_scene_id
+    global _last_acked_fp, _sent_fps, _sent_fps_scene_id, _apply_epoch
+    _apply_epoch += 1
     scene = bpy.context.scene
     if scene is None:
         return
-    payload = _serialize(scene)
-    if payload is not None:
-        _last_acked_fp = payload_fingerprint(payload)
-        _, _sent_fps = to_incremental(payload, None)
-        _sent_fps_scene_id = payload.get("scene_id")
+    if _dirty or _timer is not None:
+        if payload is not None:
+            _merge_acked(payload)
+        return
+    p = payload if payload is not None else _serialize(scene)
+    if p is not None:
+        _last_acked_fp = payload_fingerprint(p)
+        _, _sent_fps = to_incremental(p, None)
+        _sent_fps_scene_id = p.get("scene_id")
 
 
 def _prefs():
@@ -262,18 +303,21 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None) -> bool:
     # 代际递增：stop/unregister 后旧线程的 _update_ui 与本代际不符 → 作废
     _send_id += 1
     _active_send_id = _send_id
+    # 捕获 apply 代际：发送在途期间若发生 BB→BL apply（ack_fingerprint 递增
+    # _apply_epoch），本线程的成功回调不得覆盖已推进的基线
+    # （_update_ui 里 apply_epoch != _send_apply_epoch 分支，见 _send）。
     # 发送上下文必须显式传参：_send 读捕获值而非模块级（stop→start 快速切换
     # 时模块级已被新发送覆盖）。args 漏传会让线程直接 TypeError，_sending
     # 永久卡 True → 同步彻底静默（2026-08-13 回归修复）。
     threading.Thread(
         target=_send, daemon=True,
         args=(payload, port, _active_send_id, _outgoing_fp,
-              _pending_next_fps, _pending_next_fps_scene_id),
+              _pending_next_fps, _pending_next_fps_scene_id, _apply_epoch),
     ).start()
     return True
 
 
-def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id):
+def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch):
     # shared 实例：跨发送复用 keep-alive 连接（实例内锁串行化）
     client = SyncClient.shared(port)
     ok, error, warnings = client.post_sync(payload)
@@ -285,6 +329,13 @@ def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id):
         # 当作自己发送的结果前移基线（内容不匹配 → 回声检测错乱），且误清
         # 新发送的 _sending 标志（并发发送）。send_id 不匹配 = 已作废，丢弃。
         if send_id != _active_send_id:
+            return None
+        # apply 作废：发送在途期间发生了一次 BB→BL apply，ack_fingerprint
+        # 已把基线推进到 apply 后状态。若继续用发送前快照覆盖，基线被回滚
+        # → 下次序列化把对端刚推来并应用的内容当变化重发（回声）。与
+        # stop→start 不同，这里没有新发送在途，必须仍清 _sending。
+        if apply_epoch != _apply_epoch:
+            _sending = False
             return None
         s = bpy.context.scene
         # 已停止：丢弃飞行中线程的结果，不覆盖「已停止」状态；
@@ -314,6 +365,15 @@ def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id):
                 extra = "；".join(str(w) for w in warnings)[:200]
                 s.blockblend_anim_warning = f"{base}；{extra}" if base else extra
             _retry_attempt = 0
+            # 成功路径必须 unregister 陈旧重试定时器：只置 None 的话，定时器
+            # 还在 bpy 队列里，到期照常触发 _retry_callback → 恢复后多发一个
+            # 空增量，且期间若再失败 _schedule_retry 见 _retry_timer is None
+            # 会再注册一个 → 两个重试定时器并存（2026-08-13 审计发现）。
+            if _retry_timer is not None:
+                try:
+                    bpy.app.timers.unregister(_retry_timer)
+                except ValueError:
+                    pass
             _retry_timer = None
         else:
             s.blockblend_status = "未连接"

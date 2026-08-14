@@ -616,6 +616,20 @@ def _cube_uv(obj: Any, mesh: Any, tex_size):
     w, h = float(tex_size[0]), float(tex_size[1])
     if w <= 0 or h <= 0:
         return None
+    # 非盒子网格守卫：只有严格 6 面且每面法线轴对齐的 mesh 才是 Bedrock cube。
+    # 三角化（12 tris）/倒角/细分/多岛网格按法线归类会互相覆盖（out[side] 被
+    # 最后一个面顶掉）、三角面 3 角解不出矩形——与其发错 UV 污染 BB 已展好的
+    # 面，不如返回 None（接收端据此完全不碰面数据）。「检查模型」会提示非盒子。
+    # 法线取绝对值最大轴并验证其余轴≈0：斜面的 UV 没有正确映射。
+    if len(polys) != 6:
+        return None
+    for poly in polys:
+        n = getattr(poly, "normal", None)
+        if n is None:
+            return None
+        nabs = [abs(float(n[0])), abs(float(n[1])), abs(float(n[2]))]
+        if max(nabs) < 1 - 1e-6:
+            return None
     # 顶点局部坐标 → BB 轴，取包围盒极值用于判定「角点在哪一端」
     bb_co = []
     for v in verts:
@@ -657,6 +671,11 @@ def _cube_uv(obj: Any, mesh: Any, tex_size):
         if not corners:
             continue
         rect, rot = coord.solve_face_uv(side, corners)
+        # 未展的面：4 角 UV 全同值 → rect 面积 0。跳过它（不放进 out →
+        # 接收端把该面 disabled），而不是发一个 0 面积矩形让 BB 端当 autouv
+        # 默认展开——「用户没展的面」语义就是不可见纹理。
+        if (rect[2] - rect[0]) < 1e-6 and (rect[3] - rect[1]) < 1e-6:
+            continue
         entry: Dict[str, Any] = {"uv": [float(x) for x in rect]}
         if rot:
             entry["rotation"] = int(rot)
@@ -692,6 +711,36 @@ def _cube_visible(obj: Any) -> bool:
     except Exception:
         pass
     return not hidden
+
+
+def _dedupe_ids(objects: Any) -> None:
+    """场景内 blockblend_id 去重：重复者重新生成 uuid 写回。
+
+    Shift+D 复制对象会复制自定义属性，两个对象共享同一个持久 id。id 是
+    payload/指纹/增量 diff 的键（object_fingerprints 用 `c:<id>`），同 id
+    互相遮蔽 → 编辑被遮蔽对象不推送、BB 端两个 cube 也分不清。给后出现的
+    对象分配新 id（先出现的保留，保证既有同步关系不破坏）。
+    """
+    seen: set = set()
+    for obj in objects:
+        if not (_is_empty(obj) or _is_mesh(obj)):
+            continue
+        bid = getattr(obj, "blockblend_id", None)
+        if not bid:
+            continue  # 无 id 的由 _obj_id 首次生成，天然唯一
+        if bid in seen:
+            _regenerate_id(obj)
+        else:
+            seen.add(bid)
+
+
+def _regenerate_id(obj: Any) -> None:
+    new_id = uuid.uuid4().hex[:16]
+    try:
+        if getattr(obj, "blockblend_id", None) != new_id:
+            obj.blockblend_id = new_id
+    except Exception:
+        pass  # 只读/异常对象：本次序列化可能仍重复，下轮再试
 
 
 def _serialize_bones_cubes(objects: Any, scale: float):
@@ -957,6 +1006,13 @@ def serialize_scene(scene: Any, scale: float = 16.0,
         objects = scene.objects
         scene_name = getattr(scene, "name", "untitled")
         scene_id = _scene_id(scene, scene_name)
+
+    # Shift+D 复制对象会一并复制 blockblend_id 自定义属性 → 两个对象同 id，
+    # object_fingerprints 以 id 为键互相遮蔽 → 编辑被遮蔽对象时 to_incremental
+    # 判「无变化」→ 静默漏推（2026-08-13 审计发现）。必须在指纹缓存**之前**
+    # 重生成：写回新 id 后 _geom_fingerprint 键自然变化，缓存自动失效，不会
+    # 复用含重复 id 的旧 payload。
+    _dedupe_ids(objects)
 
     # 几何指纹缓存：未变化时复用上次 bones/cubes，跳过矩阵/逆矩阵重算。
     # 键含稳定 scene_id 而非场景名：重命名不失效缓存、不触发 BB 全清重建

@@ -531,6 +531,12 @@ class Applier {
       rotation: [...c.rotation] as [number, number, number],
       inflate: c.inflate ?? 0,
       visibility: c.visibility !== false,
+      // stretch 必须显式重置为 1：协议 CubePayload 没有 stretch 字段（BL 端
+      // origin/size 已是 BB 烘焙 stretch 后的显示盒）。不重置的话，BB 原有
+      // stretch=[2,1,1] 的 cube 每经过一轮 BL→BB 往返，adjustFromAndToFor
+      // 就再套一遍 stretch → 该轴尺寸持续翻倍发散（2026-08-13 审计发现）。
+      // addCube 新建路径构造默认 [1,1,1]，只有复用/更新路径踩中。
+      stretch: [1, 1, 1],
     });
     const want = this.resolveBone(c.bone, uuidBones);
     // 目标 bone 不存在（已删/bb_root 从不建 Group）→ 挂到 outliner 根。
@@ -572,13 +578,16 @@ class Applier {
       if (!face) continue; // 该方向的面不存在 → 跳过，不报错
       const data = c.uv[dir];
       if (!data) { face.extend({ enabled: false }); continue; }
-      // 纹理只指派给启用面，与 enabled 语义一致；未找到纹理时不带 texture
-      // 字段（extend 只覆盖传入项，原纹理保持不动）。
+      // 纹理只指派给**原本没有**贴图的面：Blender 一个对象只有一个材质名，
+      // 无法表达 BB 的 per-face 贴图（六面各贴不同纹理是 bbmodel 常见用法）。
+      // 若无条件覆盖，用户在 Blender 里移动一次 cube（纯几何编辑，BL 顺带
+      // 发了 texture 名）就会把 BB 端手工维护的每面贴图全抹成同一张——数据
+      // 丢失且不可逆（2026-08-13 审计发现）。面已有自己的纹理时保留。
       face.extend({
         uv: [...data.uv] as [number, number, number, number],
         rotation: data.rotation ?? 0,
         enabled: true,
-        ...(tex ? { texture: tex.uuid } : {}),
+        ...(tex && !face.texture ? { texture: tex.uuid } : {}),
       });
     }
   }

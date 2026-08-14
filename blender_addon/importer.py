@@ -752,7 +752,12 @@ def _store_roundtrip_props(obj: Any, cube: Dict[str, Any]) -> None:
     vis = cube.get("visibility")
     if vis is not None:
         try:
-            obj.hide_viewport = not bool(vis)
+            want = not bool(vis)
+            # 值未变不写：RNA 可见性写可能 tag 对象触发 depsgraph_update_post
+            # → _on_depsgraph_update 置 _dirty → apply 后又多一次序列化轮回
+            #（回声会被 ack 吞，但白耗一轮；2026-08-13 审计发现）。
+            if getattr(obj, "hide_viewport", None) != want:
+                obj.hide_viewport = want
         except (AttributeError, TypeError):
             pass
 

@@ -1,6 +1,6 @@
 # BlockBlend 设计文档：双向同步 v2（操作完成粒度）
 
-- 状态：**已实现**（四期 v2 + 增量 v3 + 确认协议，2026-08-04 ~ 08-07）
+- 状态：**已实现**（四期 v2 + 增量 v3 + 确认协议，2026-08-04 ~ 08-07；正向 UV/材质/inflate/可见性，2026-08-13）
 - 日期：2026-08-04
 - 取代：`2026-08-04-blockblend-bb-model-authority.md` 的分域权威模式（用户决策：不做单向权威，做真正双向）
 
@@ -19,7 +19,6 @@
 ### 非目标
 
 - 冲突检测/提示（后改者赢，不弹窗）。
-- 增量传输（仍全量快照 + 两端 diff；增量留后续）。
 - BB 事件驱动推送（无轮询）：`Blockbench.on('finished_edit')`（`Undo.finishEdit()` 派发，一次拖动/编辑 = 一次事件，源码 `js/undo.js` 验证）+ `load_project`/`new_project` 触发对齐；不走 Undo 的修改不触发（已知限制）。
 - 纹理位图传输（现状限制）。
 
@@ -94,6 +93,7 @@ BL (add-on)                        BB (plugin)
 - **per-object 指纹**：bone/cube 的 name/变换/尺寸/inflate/**parent id**（层级变化触发）+ 动画 name/length/loop/keyframe 细节；id 用 applier 持久 id（payload 同源）。bb_root 是合成根，不进指纹表。**cube 指纹含 UV 面矩形/旋转 + 纹理**（`texSig` = name+w×h，纹理改名/改尺寸也触发增量，不只 uuid）；整体 `projectFingerprint()` = 所有 per-object 指纹拼接 hash。
 - **BB → GL 增量**（`index.ts sentFps` / `serializeIncremental`）：空表 → 全量；否则只带指纹变化对象 + deleted。推送成功才更新 sentFps；GL apply 成功后 sentFps 重置（防把 GL 应用内容当变化重发）。增量加**父链锚点展开**（`expandAncestors`：变化对象的父 bone/祖先即使未变化也进 payload，GL 端 parenting 找得到父，不摘挂到根）。
 - **GL → BB 增量**（`watcher._sent_fps` / `serializer.to_incremental`，与 BB→GL 对称）：watcher 维护 per-object 指纹表基线（`object_fingerprints`，键约定 b:/c:/a: 前缀），`to_incremental` 只发变化对象 + deleted；首推/场景切换全量（不带 deleted）。**`_sent_fps` 必须绑 scene_id**：切换场景（blockblend_id 保留）后旧指纹表当基线 → 旧对象全进 deleted 被误删，故 scene_id 变化强制 `_sent_fps=None` 全量首推。
+- **GL → BB 正向上行字段（2026-08-13 补齐）**：cube payload 的 `uv`（各面像素矩形 + rotation）/ `texture`（材质名，位图不过协议）/ `texture_size`（归一化换算用）/ `visibility`（Blender 隐藏 → BB 不可见）/ `inflate`（对象属性 `blockblend_inflate`）——协议字段早期就有，但一度只有反向实现（BB→GL snapshot.ts 产出、importer 消费），正向不产出、applier 也不消费。现在正向提取是 importer 写 UV 的严格逆（面靠局部法线定位、角点靠 BB 空间极值位、rotation 规范化取未翻转矩形；角表唯一事实源在 `coord`）。`uv=null` 是「别碰」信号：applier 完全跳过面数据，不清空 BB 已展好的 UV。
 - **GL 端 apply**：增量模式 `_delete_named_objects`（deleted id，子先于父）与 `_delete_named_actions`（deleted 动画 id → 删对应 action，只碰有 blockblend_id 的）。**增量动画 bone 查找回退场景**：增量 payload bones 只含变化对象，但动画全量序列化 → `_apply_animations` 的 bone_objs miss 时回退 `_find_by_id`（纯动画编辑 bones 空，否则 keyframe 全丢）；全量模式不回退（bones 覆盖全部，避免命中删除竞态旧对象）。
 - 验证：真实 Blender 5.1 headless 冒烟（首推全量 → 移动增量只含变化 cube → 删除进 deleted → 无变化全空）；事件链路模拟 6 场景。自动化：Python 195 / TS 79。
 

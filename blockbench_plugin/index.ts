@@ -46,6 +46,11 @@ let unloaded = false;
 // 工程代际：load_project/new_project 自增。fetch 在途期间切工程时，成功回调
 // 据此丢弃旧工程基线（见 pushSnapshot 成功分支）。
 let projectEpoch = 0;
+// apply 代际：一次 BL→BB 推送被 apply（onSync 成功）时自增。fetch 在途期间
+// 发生 apply 时，成功回调若用发送前快照覆盖基线，会把 apply 刚重置的
+// sentFps/pushBaseline 回滚 → 下次把 BL 内容当变化发回去（回声往返）。
+// 与 projectEpoch 区别：后者作废「切工程」，这里作废「对端 apply」。
+let applyEpoch = 0;
 // fetch 超时（毫秒）：BL receiver apply 确认超时 8s，BB 端 fetch 再加缓冲。
 // 否则 BL 进程无响应（挂起/崩溃但端口未关）时 fetch 永久 pending → pushing
 // 卡 True → 后续编辑只进 repushPending 永不推送（同步静默失效，2026-08-07 修）。
@@ -102,6 +107,24 @@ function markDirty() {
   }, 500);
 }
 
+// 把 BL→BB 推送中本次 apply 涉及的对象并入 BB→BL 增量基线 sentFps。
+// 只 upsert payload 内对象的指纹（这些已被 apply，不再当变化重发），其余
+// 保留旧基线——否则用 objectFingerprints() 整表覆盖会把「apply 时已存在但
+// 未推送的本地编辑」也记为已同步 → 静默窗口到期 detectAndPush 不推 → 编辑
+// 永久吞掉（2026-08-13 审计修复，与 BL 端 ack_fingerprint._merge_acked 对称）。
+// deleted 的对象从基线移除：BL 已删，不重发。
+function mergeAckedObjects(p: SyncPayload) {
+  const fps = objectFingerprints();
+  for (const b of p.bones) { const k = `b:${b.id}`; const v = fps.get(k); if (v) sentFps.set(k, v); }
+  for (const c of p.cubes) { const k = `c:${c.id}`; const v = fps.get(k); if (v) sentFps.set(k, v); }
+  for (const a of p.animations ?? []) { const k = `a:${a.id}`; const v = fps.get(k); if (v) sentFps.set(k, v); }
+  for (const id of p.deleted ?? []) {
+    sentFps.delete(`b:${id}`);
+    sentFps.delete(`c:${id}`);
+    sentFps.delete(`a:${id}`);
+  }
+}
+
 function detectAndPush() {
   try {
     if (typeof Format === 'undefined' || Format.id !== 'bedrock'
@@ -135,8 +158,10 @@ async function pushSnapshot() {
   // 并发 POST 会被 receiver 后写者赢 + seq 拒绝处理，本地去重更干净。
   if (pushing) { repushPending = true; return; }
   pushing = true;
-  // 本次推送所属的工程代际：成功回调前若切了工程，基线必须作废。
+  // 本次推送所属的工程代际与 apply 代际：成功回调前若切了工程或发生了一次
+  // BL→BB apply，基线必须作废（否则旧基线覆盖导致回声/误删）。
   const epoch = projectEpoch;
+  const sendApplyEpoch = applyEpoch;
   try {
     // 增量：只带变化对象（自动同步）；手动「同步到 Blender」走 GET /snapshot 全量，不经过这里
     const r = serializeIncremental(sentFps);
@@ -177,12 +202,12 @@ async function pushSnapshot() {
       try { stale = (await res.json()).stale === true; } catch { }
       if (stale) {
         dbg('[BB→BL] 推送 stale（已被更新推送覆盖）');
-      } else if (epoch !== projectEpoch) {
-        // 本次 fetch 在途期间切了工程（onProjectChange 已清空 sentFps）：
-        // 若把旧工程的 nextFps 写回，下次推送退化成「带 deleted 的增量」，
-        // 旧工程 id 全进 deleted → BL 端误删，违反「切工程首推必须全量」。
-        // 丢弃本次基线（sentFps/pushBaseline 均不前移）→ 后续走全量首推。
-        dbg('[BB→BL] 推送成功但工程已切换，丢弃旧工程基线（下次全量首推）');
+      } else if (epoch !== projectEpoch || sendApplyEpoch !== applyEpoch) {
+        // 本次 fetch 在途期间切了工程（onProjectChange 已清空 sentFps），或
+        // 发生了一次 BL→BB apply（onSync 已重置基线）：
+        // 若把旧 nextFps 写回，下次推送退化成「带 deleted 的增量」（误删）
+        // 或把 apply 内容当变化重发（回声）。丢弃本次基线 → 后续走全量首推。
+        dbg('[BB→BL] 推送成功但基线已作废（切工程/对端 apply），丢弃旧基线');
         clearRetry();
       } else {
         sentFps = r.nextFps;             // 增量基线前移
@@ -240,13 +265,30 @@ BBPlugin.register('blockblend', {
     server = new BlockBlendServer(net as any, {
       onSync: (p: SyncPayload) => {
         dbg(`[BL→BB] 收到同步 scene=${p.scene_id} bones=${p.bones.length} cubes=${p.cubes.length} animations=${(p.animations ?? []).length} ${p.deleted !== undefined ? '增量' : '全量'}`);
+        // apply 前捕获「是否有未推送的本地编辑」：apply 内部 Undo.finishEdit
+        // 会派发 finished_edit → markDirty，把 dirtySince 置非 0，所以 apply
+        // 之后读它恒真。若 apply 前用户已有编辑，onSync 的全量基线重置会把
+        // 它一并「bless」进 pushBaseline/sentFps → 静默窗口到期 detectAndPush
+        // 判 fp === 基线 → 不推 → 该编辑被永久吞掉（LWW 只该丢同对象冲突）。
+        const hadPending = dirtySince !== 0 || quietTimer !== null;
         const r = applier.apply(p);
         if (r.ok) {
-          // 基线重置：本次应用的内容视为已同步，不反向推送（防回环）；
-          // 增量基线也重置为当前对象指纹——BL 应用后的内容不再当变化重发
-          pushBaseline = projectFingerprint();
-          sentFps = objectFingerprints();
-          dbg(`[BL→BB] 应用完成 bones=${r.applied.bones} cubes=${r.applied.cubes}`);
+          // apply 代际递增：作废在途 BB→BL 推送的成功基线前移（fetch 在途
+          // 期间 apply 后，旧 nextFps 会覆盖刚重置的基线 → 回声往返）。
+          applyEpoch += 1;
+          if (hadPending) {
+            // 有未推送的本地编辑：不全量重置基线，只把本次 apply 涉及的对象
+            // 并入 sentFps（这些对象已确认，不再当变化重发）；pushBaseline 保持
+            // 旧值 → 静默窗口到期后 detectAndPush 推的是「用户编辑」的增量。
+            mergeAckedObjects(p);
+            dbg('[BL→BB] 应用完成（存在未推送编辑，仅并入 apply 对象基线）');
+          } else {
+            // 基线重置：本次应用的内容视为已同步，不反向推送（防回环）；
+            // 增量基线也重置为当前对象指纹——BL 应用后的内容不再当变化重发
+            pushBaseline = projectFingerprint();
+            sentFps = objectFingerprints();
+            dbg(`[BL→BB] 应用完成 bones=${r.applied.bones} cubes=${r.applied.cubes}`);
+          }
         } else {
           dbg(`[BL→BB] 应用失败: ${r.error ?? 'unknown'}`);
         }

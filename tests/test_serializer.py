@@ -1511,11 +1511,14 @@ def _build_bl_cube_mesh(origin, size, pivot, uv_rects, tex_size, scale=1.0,
     polys, uvs = [], []
     table = _coord.face_corner_uv_map()
     for idx, side in enumerate(_coord.FACE_SIDES_MESH):
-        if side not in uv_rects:
-            continue
         vids = _coord.CUBE_MESH_FACES[idx]
         base = len(uvs)
         polys.append(_Poly(_FACE_NORMAL[side], list(range(base, base + 4)), list(vids)))
+        if side not in uv_rects:
+            # 真实 Blender：mesh 恒有 6 面，未展的面 UV 全 0（不是没有该面）
+            for _ in vids:
+                uvs.append(_UVCell((0.0, 0.0)))
+            continue
         rect = uv_rects[side]["uv"]
         rot = int(uv_rects[side].get("rotation", 0) or 0)
         for vi in vids:

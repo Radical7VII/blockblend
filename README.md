@@ -60,8 +60,9 @@ BL (add-on)                        BB (plugin)
 *2. Blender N 面板 BlockBlend：点「开启」（端口/缩放/防抖在 偏好设置 > Add-ons > BlockBlend；默认端口 32456 需与 Blockbench 一致）。
 3. 在 Blender 中建模：Add > Mesh > Cube（同步为 Blockbench cube），Add > Empty（同步为 bone/Group）。把 Cube parent 到 Empty 可建立 bone 层级。
 4. 拖动、旋转、缩放、增删、重命名——操作完成后（松手静默 500ms）自动同步到 Blockbench。
-5. **动画同步（双向）**：给 Empty 添加关键帧动画（选中 Empty → 按 I 插入 location/rotation/scale keyframe），开启同步后 Blockbench 出现同名 Animation；在 Blockbench 动画模式编辑 keyframe 也会推回 Blender。
-6. **双向同步（BB → Blender 自动）**：在 Blockbench 中建好/改好工程（增删 cube/bone、改 pivot/UV、编辑动画），操作完成后 BB 插件自动推送到 Blender（~500ms 内）。BB 工程全部内容（bone/Group → Empty、cube → Mesh、Animation → action）按 id 合并进当前场景，BB 中删除的内容在 Blender 同步后也删除。bone 组直接用 Empty 表示（顶层无父对象）；带纹理的 cube 还原每面 UV 层与材质名（enabled=false 的面跳过，负尺寸面翻转）；只动带 BlockBlend ID 的对象，你自己建的无 id 对象不受影响。冲突仲裁 = 后改者赢（后推送的一边覆盖同对象改动）。
+5. **Blender 原生功能同步**：在 Blender 里给 cube 展 UV（UV 编辑器）或指定材质（材质属性面板）→ 同步后 Blockbench 对应面的 UV 与纹理名跟随；按 H 隐藏对象 → Blockbench 里该 cube 变为不可见；选中 mesh 在 N 面板设 inflate（外扩像素数，做盔甲层/外套层）→ Blockbench 生效。非盒子网格（球/圆柱/细分过的）会按包围盒近似，N 面板「检查模型」会列出这类问题；「吸附像素网格」可一键消除小数尺寸。
+6. **动画同步（双向）**：给 Empty 添加关键帧动画（选中 Empty → 按 I 插入 location/rotation/scale keyframe），开启同步后 Blockbench 出现同名 Animation；在 Blockbench 动画模式编辑 keyframe 也会推回 Blender。
+7. **双向同步（BB → Blender 自动）**：在 Blockbench 中建好/改好工程（增删 cube/bone、改 pivot/UV、编辑动画），操作完成后 BB 插件自动推送到 Blender（~500ms 内）。BB 工程全部内容（bone/Group → Empty、cube → Mesh、Animation → action）按 id 合并进当前场景，BB 中删除的内容在 Blender 同步后也删除。bone 组直接用 Empty 表示（顶层无父对象）；带纹理的 cube 还原每面 UV 层与材质名（enabled=false 的面跳过，负尺寸面翻转）；只动带 BlockBlend ID 的对象，你自己建的无 id 对象不受影响。冲突仲裁 = 后改者赢（后推送的一边覆盖同对象改动）。
 
 ### 面板控件
 

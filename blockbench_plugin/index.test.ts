@@ -170,14 +170,14 @@ test('推送带单调递增 seq，并持久化到 localStorage', async () => {
   await withPlugin(async () => {
     const g = addBone('BoneA');
     markDirty();
-    await sleep(700); // QUIET_MS 500 + 缓冲
+    await waitFor(() => fetchCalls.length >= 1, 3000, '第一次编辑推送');
     assert.equal(fetchCalls.length, 1, '第一次编辑应推送一次');
     assert.equal(fetchCalls[0].body.seq, 1);
     assert.equal(localStorageMock.getItem('blockblend_seq'), '1');
 
     renameBone(g, 'BoneB');
     markDirty();
-    await sleep(700);
+    await waitFor(() => fetchCalls.length >= 2, 3000, '第二次编辑推送');
     assert.equal(fetchCalls.length, 2, '第二次编辑应推送一次');
     assert.equal(fetchCalls[1].body.seq, 2, 'seq 单调递增');
     assert.equal(localStorageMock.getItem('blockblend_seq'), '2');
@@ -193,7 +193,7 @@ test('推送失败（接收端不可达）退避重试，恢复后补发', async
   await withPlugin(async () => {
     addBone('BoneA');
     markDirty();
-    await sleep(700); // 首次推送 → reject
+    await waitFor(() => fetchCalls.length >= 1, 3000, '首次推送');
     assert.equal(fetchCalls.length, 1);
     await sleep(1400); // 退避 1s → 重试 → 200
     assert.equal(fetchCalls.length, 2, '失败后应自动重试');
@@ -214,7 +214,7 @@ test('stale 响应：基线不动、不重试，下次编辑重发全部未确�
   await withPlugin(async () => {
     const g = addBone('BoneA');
     markDirty();
-    await sleep(700);
+    await waitFor(() => fetchCalls.length >= 1, 3000, '首推');
     assert.equal(fetchCalls.length, 1);
     assert.equal(fetchCalls[0].body.seq, 1);
     // stale 不触发退避重试
@@ -223,7 +223,7 @@ test('stale 响应：基线不动、不重试，下次编辑重发全部未确�
     // 再次编辑 → 重发（基线未前移 → 全量未确认变化）
     renameBone(g, 'BoneB');
     markDirty();
-    await sleep(700);
+    await waitFor(() => fetchCalls.length >= 2, 3000, '再次编辑重发');
     assert.equal(fetchCalls.length, 2);
     assert.equal(fetchCalls[1].body.seq, 2);
   });
@@ -238,18 +238,20 @@ test('fetch 在途去重：在途期间的编辑完成后自动重推', async ()
   await withPlugin(async () => {
     const g = addBone('BoneA');
     markDirty();
-    await sleep(700); // fetch#1 发出（pending）
+    await waitFor(() => fetchCalls.length >= 1, 3000, 'fetch#1 发出');
     assert.equal(fetchCalls.length, 1);
 
     renameBone(g, 'BoneB');
     markDirty(); // 在途期间的新编辑
-    await sleep(700); // detectAndPush → pushSnapshot → 在途 → repushPending
+    // 等 detectAndPush 跑（在途 → repushPending=true）。无法直接观察
+    // repushPending，只能等静默窗口过去；全套并发时 500ms 定时器可能延迟，
+    // 700 只留 200ms 余量会 flake（2026-08-13），加到 1500。
+    await sleep(1500);
     assert.equal(fetchCalls.length, 1, '在途期间不应并发发出第二个 POST');
 
     pendingResolvers.shift()!(
       new Response(JSON.stringify({ ok: true }), { status: 200 }));
-    await sleep(100); // 完成后 finally → 自动重推
-    assert.equal(fetchCalls.length, 2, '在途完成后应补推最新增量');
+    await waitFor(() => fetchCalls.length >= 2, 3000, '在途完成后补推');
     assert.equal(fetchCalls[1].body.seq, 2);
   });
 });
@@ -263,7 +265,7 @@ test('在途窗口内编辑并入推送完成（基线不得吞掉编辑）', as
   await withPlugin(async () => {
     const g = addBone('BoneA');
     markDirty();
-    await sleep(700); // fetch#1 发出（pending）
+    await waitFor(() => fetchCalls.length >= 1, 3000, 'fetch#1 发出');
     assert.equal(fetchCalls.length, 1);
 
     // 编辑 E2 在 fetch#1 在途期间发生，且 resolve 先于 E2 的静默窗口到期：
@@ -277,8 +279,8 @@ test('在途窗口内编辑并入推送完成（基线不得吞掉编辑）', as
     await sleep(50); // fetch#1 完成（此时 E2 静默窗口未到）
     assert.equal(fetchCalls.length, 1, 'fetch#1 完成后不应立即补推（repushPending 未设）');
 
-    await sleep(700); // E2 静默窗口 → detectAndPush：fp ≠ 基线 → 补推
-    assert.equal(fetchCalls.length, 2, '在途编辑不得被基线吞掉');
+    // E2 静默窗口 → detectAndPush：fp ≠ 基线 → 补推（等真实信号 fetchCalls）
+    await waitFor(() => fetchCalls.length >= 2, 3000, '补推 E2');
     assert.equal(fetchCalls[1].body.seq, 2);
     assert.equal(fetchCalls[1].body.bones[0].name, 'BoneB', '补推内容含 E2 变化');
   });
@@ -340,7 +342,7 @@ test('fetch 超时（BL 无响应）→ abort → 退避重试，不永久卡死
     settingsOverrides.pushTimeoutMs = 50; // withPlugin 已重置，回调内再注入
     addBone('BoneA');
     markDirty();
-    await sleep(700); // fetch#1 发出（pending）
+    await waitFor(() => fetchCalls.length >= 1, 3000, 'fetch#1 发出');
     assert.equal(fetchCalls.length, 1);
 
     // 50ms 后 abort → fetch reject（AbortError）→ 退避重试（1s）
@@ -388,7 +390,7 @@ test('卸载后在途推送失败不得重新排定重试（unloaded 短路）',
   await withPlugin(async (def) => {
     addBone('BoneA');
     markDirty();
-    await sleep(700); // fetch#1 发出（pending）
+    await waitFor(() => fetchCalls.length >= 1, 3000, 'fetch#1 发出');
     assert.equal(fetchCalls.length, 1);
 
     def.onunload(); // 在途期间用户禁用插件
@@ -412,7 +414,7 @@ test('onunload 重置在途推送标志：重载后首次编辑必须能推送',
   await withPlugin(async (def) => {
     const g = addBone('BoneA');
     markDirty();
-    await sleep(700); // fetch#1 发出（pending）→ pushing = true
+    await waitFor(() => fetchCalls.length >= 1, 3000, 'fetch#1 发出（pushing=true）');
     assert.equal(fetchCalls.length, 1);
 
     def.onunload(); // 在途期间禁用
@@ -420,7 +422,7 @@ test('onunload 重置在途推送标志：重载后首次编辑必须能推送',
 
     renameBone(g, 'BoneB');
     markDirty();
-    await sleep(700);
+    await waitFor(() => fetchCalls.length >= 2, 3000, '重载后编辑推送');
     assert.equal(fetchCalls.length, 2, '重载后的编辑必须能推送（pushing 未残留）');
   });
 });
@@ -477,7 +479,7 @@ test('序列化失败（退避期切到非 Bedrock）退避重试，不静默丢
   await withPlugin(async () => {
     addBone('BoneA');
     markDirty();
-    await sleep(700); // 首推 → reject → 退避 1s
+    await waitFor(() => fetchCalls.length >= 1, 3000, '首推发出');
     assert.equal(fetchCalls.length, 1);
 
     formatGlobal.Format = { id: 'java_block' }; // 退避期内切格式

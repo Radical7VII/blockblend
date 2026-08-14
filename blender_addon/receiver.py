@@ -199,9 +199,12 @@ def _tick():
                         f"animations={stats['animations']} deleted={stats['deleted']} "
                         f"incremental={'deleted' in payload}")
                     # 方向感知：应用 BB 推送后刷新 ack 基线——
-                    # 本内容 = BB 推来内容，watcher 检测到相同指纹时不回声推送
+                    # 本内容 = BB 推来内容，watcher 检测到相同指纹时不回声推送。
+                    # 传 payload：ack_fingerprint 用它做「只确认 apply 对象」的
+                    # 合并，而不是无参重序列化（重序列化会把防抖窗口内的本地
+                    # 编辑一并吞掉，2026-08-13 审计修复）。
                     from . import watcher
-                    watcher.ack_fingerprint()
+                    watcher.ack_fingerprint(payload)
                     scene.blockblend_status = "已连接"
                     scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
                     scene.blockblend_last_error = (

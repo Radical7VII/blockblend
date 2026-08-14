@@ -339,6 +339,104 @@ def test_timer_callback_scene_switch_resets_baseline(fake_bpy):
     assert "deleted" in sent[0][0], "同场景恢复增量语义"
 
 
+def test_ack_fingerprint_with_pending_edit_merges_not_swallows(fake_bpy):
+    """防抖窗口内有挂起编辑时，ack_fingerprint 不得用整场景覆盖基线。
+
+    回归（2026-08-13）：用户在 Blender 编辑（_dirty=True 防抖挂起）后 500ms
+    内 BB 推送到达 apply → 旧实现 ack_fingerprint 重序列化「apply 后整场景」
+    （含未推送的本地编辑）写进 _last_acked_fp/_sent_fps → 防抖触发序列化
+    判「与基线相同」→ 不推 → 编辑被永久吞掉（LWW 只该丢同对象冲突）。
+    修复：有挂起编辑时只把 apply 对象并入 _sent_fps，整场景 ack 基线不动。
+    """
+    from blender_addon import watcher
+    watcher._dirty = True
+    watcher._timer = object()
+    watcher._last_acked_fp = "old-fp"
+    watcher._sent_fps = {"b:other": "old-other"}
+    watcher._sent_fps_scene_id = "s1"
+
+    apply_payload = {
+        "protocol": "blockblend", "version": 3, "source": "blockbench",
+        "scene_id": "s1", "scale": 1.0,
+        "bones": [], "cubes": [{"id": "cube1", "name": "C", "bone": "bb_root",
+                                "origin": [0, 0, 0], "size": [1, 1, 1],
+                                "pivot": [0, 0, 0], "rotation": [0, 0, 0],
+                                "inflate": 0.0}],
+        "animations": [],
+    }
+    watcher.ack_fingerprint(apply_payload)
+
+    assert watcher._last_acked_fp == "old-fp", "整场景 ack 基线必须保持不动"
+    assert watcher._sent_fps is not None
+    assert "c:cube1" in watcher._sent_fps, "apply 对象并入增量基线"
+    assert watcher._sent_fps["b:other"] == "old-other", "其他对象旧基线保留"
+
+
+def test_ack_fingerprint_no_pending_advances_full_baseline(fake_bpy):
+    """无挂起编辑时 ack_fingerprint 正常推进整场景基线（防回声，现状语义）。"""
+    from blender_addon import watcher
+    watcher._dirty = False
+    watcher._timer = None
+    watcher._last_acked_fp = None
+    watcher._sent_fps = None
+    payload = {"protocol": "blockblend", "version": 3, "source": "blockbench",
+               "scene_id": "s1", "scale": 1.0,
+               "bones": [], "cubes": [], "animations": []}
+    watcher.ack_fingerprint(payload)
+    assert watcher._last_acked_fp is not None, "无挂起编辑时推进 ack 基线"
+    assert watcher._sent_fps is not None
+
+
+def test_ack_fingerprint_bumps_apply_epoch_discards_inflight(fake_bpy):
+    """在途发送期间 apply 后：ack_fingerprint 递增 apply 代际，在途 _update_ui
+    丢弃基线前移但仍清 _sending（否则后续发送被永久跳过）。
+
+    回归（2026-08-13）：在途 BL→BB 发送期间 BB 推来内容被 apply（基线已推进），
+    在途成功回调用发送前快照覆盖基线 → 回滚 → 回声往返。与 stop→start 的代际
+    作废区别：这里无新发送在途，_sending 必须被清。
+    """
+    from blender_addon import watcher
+    registered = []
+    with mock.patch.object(
+            watcher.bpy.app.timers, "register",
+            side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        watcher._sending = False
+        watcher._active_send_id = 1
+        watcher._send_id = 1
+        watcher._apply_epoch = 0
+        watcher._last_acked_fp = None
+        watcher._sent_fps = None
+        watcher._sent_fps_scene_id = None
+        watcher._outgoing_fp = "fp-inflight"
+        watcher._pending_next_fps = {"c:c1": "fp-old"}
+        watcher._dirty = True  # 有挂起编辑（吞编辑修复分支）
+
+        fake_client = mock.MagicMock(post_sync=mock.MagicMock(return_value=(True, "", [])))
+        with mock.patch.object(watcher.SyncClient, "shared", return_value=fake_client):
+            watcher._send(PAYLOAD, 32456, send_id=1, outgoing_fp="fp-inflight",
+                          next_fps={"c:c1": "fp-old"}, scene_id="s1",
+                          apply_epoch=0)
+        cb_inflight = registered[0]
+
+        # apply 发生：推进 apply 代际 + 更新基线
+        watcher.ack_fingerprint({
+            "protocol": "blockblend", "version": 3, "source": "blockbench",
+            "scene_id": "s1", "scale": 1.0,
+            "bones": [], "cubes": [{"id": "c1", "name": "C", "bone": "bb_root",
+                                    "origin": [0, 0, 0], "size": [1, 1, 1],
+                                    "pivot": [0, 0, 0], "rotation": [0, 0, 0],
+                                    "inflate": 0.0}],
+            "animations": []})
+        assert watcher._apply_epoch == 1, "apply 代际已推进"
+
+        # 在途发送迟到成功：必须丢弃基线前移，但清 _sending
+        watcher._sending = True
+        cb_inflight()
+        assert watcher._sending is False, "在途回调仍须清 _sending（无新发送在途）"
+        assert watcher._last_acked_fp is None, "不得用发送前快照污染 ack 基线"
+        assert "c:c1" in (watcher._sent_fps or {}), "增量基线来自 ack 的 merge，而非在途快照"
+
+
 def test_update_ui_stale_generation_discarded(fake_bpy):
     """代际作废：stop→start 后旧发送线程的 _update_ui 不碰新发送状态。
 
@@ -359,6 +457,9 @@ def test_update_ui_stale_generation_discarded(fake_bpy):
             side_effect=lambda cb, **kw: registered.append(cb) or object()):
         watcher._sending = False
         watcher._active_send_id = 0
+        # 本用例测 stop→start 代际，与 apply 作废无关：_apply_epoch 必须是 0
+        #（前面用例可能递增过，残留非 0 会让 cb_old 走 apply 分支误清 _sending）。
+        watcher._apply_epoch = 0
         watcher._last_acked_fp = None
         watcher._sent_fps = None
         watcher._sent_fps_scene_id = None
@@ -369,7 +470,8 @@ def test_update_ui_stale_generation_discarded(fake_bpy):
         # 代际 1 发送（线程 A 逻辑同步执行）
         with mock.patch.object(watcher.SyncClient, "shared", return_value=fake_client):
             watcher._send(PAYLOAD, 32456, send_id=1, outgoing_fp="fp-old",
-                          next_fps={"b:old": "x"}, scene_id="sceneA")
+                          next_fps={"b:old": "x"}, scene_id="sceneA",
+                          apply_epoch=0)
         cb_old = registered[0]
         # stop→start：代际推进到 2，新发送在途
         watcher._active_send_id = 2
@@ -385,7 +487,8 @@ def test_update_ui_stale_generation_discarded(fake_bpy):
         # 代际 2 发送成功：正常前移基线
         with mock.patch.object(watcher.SyncClient, "shared", return_value=fake_client):
             watcher._send(PAYLOAD, 32456, send_id=2, outgoing_fp="fp-new",
-                          next_fps={"b:new": "y"}, scene_id="sceneA")
+                          next_fps={"b:new": "y"}, scene_id="sceneA",
+                          apply_epoch=0)
         cb_new = registered[1]
         cb_new()
         assert watcher._last_acked_fp == "fp-new", "新发送成功前移 ack 基线"
@@ -407,6 +510,9 @@ def test_update_ui_uses_captured_context_not_module_globals(fake_bpy):
             side_effect=lambda cb, **kw: registered.append(cb) or object()):
         watcher._sending = False
         watcher._active_send_id = 1
+        # _apply_epoch 是模块级：前面用例可能递增过，这里重置为 0 才能与
+        # 下面 _send(apply_epoch=0) 匹配（否则走「apply 作废」分支丢弃基线）。
+        watcher._apply_epoch = 0
         watcher._last_acked_fp = None
         watcher._sent_fps = None
         watcher._sent_fps_scene_id = None
@@ -417,7 +523,7 @@ def test_update_ui_uses_captured_context_not_module_globals(fake_bpy):
         fake_client = mock.MagicMock(post_sync=mock.MagicMock(return_value=(True, "", [])))
         with mock.patch.object(watcher.SyncClient, "shared", return_value=fake_client):
             watcher._send(dict(FULL_PAYLOAD), 32456, send_id=1, outgoing_fp="fp-send-1",
-                          next_fps={"b:b1": "fp1"}, scene_id="m")
+                          next_fps={"b:b1": "fp1"}, scene_id="m", apply_epoch=0)
         cb = registered[0]
         cb()
         assert watcher._last_acked_fp == "fp-send-1", "用本次发送捕获的 fp，而非模块级"
