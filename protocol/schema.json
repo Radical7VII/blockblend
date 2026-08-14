@@ -54,7 +54,11 @@
             }
           },
           "texture": { "type": ["string", "null"] },
-          "texture_size": { "type": ["array", "null"], "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+          "texture_size": { "type": ["array", "null"], "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+          "visibility": {
+            "type": "boolean",
+            "description": "cube 是否可见（Blender 侧对应对象隐藏：H 键 / 视图关闭）；可选，缺失 = 可见（旧端兼容）"
+          }
         }
       }
     },

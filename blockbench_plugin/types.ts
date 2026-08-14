@@ -28,6 +28,8 @@ export interface CubePayload {
   texture: string | null;
   /** 主纹理像素尺寸 [宽, 高]，Blender 端 UV 归一化用；无纹理为 null */
   texture_size: [number, number] | null;
+  /** cube 是否可见（BL 端对应对象隐藏）。可选：旧端不发，缺失按可见处理 */
+  visibility?: boolean;
 }
 
 

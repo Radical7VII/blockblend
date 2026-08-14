@@ -442,7 +442,37 @@ def _obj_sig(obj: Any) -> tuple:
         _matrix_sig(mw),
         tuple(float(v) for v in dims) if dims is not None else (),
         _bbox_sig(obj) if otype == 'MESH' else (),
+        # UV/材质也是 cube payload 的输出依赖：不进指纹的话，在 Blender 里
+        # 展 UV、换材质检测不到「有变化」，增量同步直接漏推（矩阵和 dims
+        # 都没变）。
+        _uv_sig(obj) if otype == 'MESH' else (),
+        # inflate/可见性是**对象级**属性，与 mesh 是否存在无关，故不并进
+        # _uv_sig（那边无 mesh 会提前返回 ()，会把这两项一起吞掉）。
+        (_cube_inflate(obj), _cube_visible(obj)) if otype == 'MESH' else (),
     )
+
+
+def _uv_sig(obj: Any) -> tuple:
+    """UV 层 / 材质名 / 纹理尺寸的轻量签名。
+
+    直接展开全部 loop 的 uv 值：一个 cube 只有 24 个 loop，成本可忽略，
+    而按「UV 层是否存在」这种粗粒度签名会漏掉真正的展开编辑。
+    """
+    mesh = getattr(obj, "data", None)
+    if mesh is None:
+        return ()
+    layers = getattr(mesh, "uv_layers", None)
+    layer = getattr(layers, "active", None) if layers is not None else None
+    data = getattr(layer, "data", None) if layer is not None else None
+    uvs: tuple = ()
+    if data:
+        try:
+            uvs = tuple(
+                (round(float(d.uv[0]), 6), round(float(d.uv[1]), 6))
+                for d in data)
+        except (TypeError, IndexError, AttributeError):
+            uvs = ()
+    return (_material_name(mesh), tuple(_texture_size(obj, mesh) or ()), uvs)
 
 
 def _scene_id(scene: Any, fallback: str) -> str:
@@ -510,6 +540,160 @@ def _model_position(obj: Any, ancestor: Any, scale: float,
         visiting.discard(id(obj))
 
 
+def _material_name(mesh: Any):
+    """mesh 的主材质名 → BB 纹理名。无材质槽返回 None。
+
+    与反向 `importer._apply_material` 对称（那边按 payload 的 texture 名
+    建/取材质并写进槽 0）。BB 侧按名字查 Project.textures，查不到就保持
+    原纹理不动——位图不随协议传输（体积/URL 不可靠，见 README 已知限制）。
+    """
+    mats = getattr(mesh, "materials", None)
+    if not mats:
+        return None
+    try:
+        first = mats[0]
+    except (IndexError, TypeError):
+        return None
+    name = getattr(first, "name", None)
+    return name or None
+
+
+def _texture_size(obj: Any, mesh: Any):
+    """UV 归一化用的纹理像素尺寸 [w, h]，取不到返回 None。
+
+    优先级：
+    1. 材质里的图像纹理节点尺寸——用户在 Blender 里真的指定了贴图，这是
+       最权威也最「原生」的来源（改图换图自动跟随）。
+    2. `blockblend_texture_size` 自定义属性——BB→BL 导入时记下的原始尺寸。
+       没有它的话，BB 建的模型经 Blender 转一圈再推回去就会因为拿不到尺寸
+       而丢掉整个 UV（Blender 侧材质只有名字、没有图）。
+    3. 都没有 → None：正向发 uv=null，接收端据此完全不碰 BB 的面数据。
+    """
+    mats = getattr(mesh, "materials", None)
+    if mats:
+        try:
+            mat = mats[0]
+        except (IndexError, TypeError):
+            mat = None
+        node_tree = getattr(mat, "node_tree", None) if mat is not None else None
+        for node in getattr(node_tree, "nodes", None) or []:
+            img = getattr(node, "image", None)
+            size = getattr(img, "size", None) if img is not None else None
+            try:
+                if size is not None and int(size[0]) > 0 and int(size[1]) > 0:
+                    return [int(size[0]), int(size[1])]
+            except (TypeError, IndexError, ValueError):
+                continue
+    try:
+        stored = obj["blockblend_texture_size"]
+        if stored is not None and int(stored[0]) > 0 and int(stored[1]) > 0:
+            return [int(stored[0]), int(stored[1])]
+    except (KeyError, TypeError, IndexError, ValueError):
+        pass
+    return None
+
+
+def _cube_uv(obj: Any, mesh: Any, tex_size):
+    """Blender UV 层 → BB 每面 UV 矩形 + rotation。取不到返回 None。
+
+    只有 uv 为 None 时接收端才会跳过面更新，所以「没有 UV 层」与「UV 全零」
+    必须区分：前者返回 None（保留 BB 现状），后者是真实数据照发。
+
+    面的归属靠**局部法线**判定而非面序号：用户自建的 Blender cube（Add >
+    Mesh > Cube）面序/环序与 importer 建的网格完全不同，按下标取面必错。
+    角点归属靠顶点在 BB 空间的极值位判定，再交给 coord.solve_face_uv 反解
+    矩形与 rotation（importer 写 UV 的严格逆）。
+    """
+    if tex_size is None:
+        return None
+    layers = getattr(mesh, "uv_layers", None)
+    layer = getattr(layers, "active", None) if layers is not None else None
+    data = getattr(layer, "data", None) if layer is not None else None
+    polys = getattr(mesh, "polygons", None)
+    verts = getattr(mesh, "vertices", None)
+    if not data or not polys or not verts:
+        return None
+    w, h = float(tex_size[0]), float(tex_size[1])
+    if w <= 0 or h <= 0:
+        return None
+    # 顶点局部坐标 → BB 轴，取包围盒极值用于判定「角点在哪一端」
+    bb_co = []
+    for v in verts:
+        co = getattr(v, "co", None)
+        if co is None:
+            return None
+        bb_co.append(coord.to_bb_vec(co))
+    if not bb_co:
+        return None
+    mins = [min(c[i] for c in bb_co) for i in range(3)]
+    maxs = [max(c[i] for c in bb_co) for i in range(3)]
+
+    out: Dict[str, Any] = {}
+    for poly in polys:
+        normal = getattr(poly, "normal", None)
+        if normal is None:
+            continue
+        side = coord.face_from_local_normal(normal)
+        loops = list(getattr(poly, "loop_indices", []) or [])
+        pverts = list(getattr(poly, "vertices", []) or [])
+        if len(loops) != len(pverts) or not loops:
+            continue
+        corners = []
+        for li, vi in zip(loops, pverts):
+            if vi >= len(bb_co) or li >= len(data):
+                corners = []
+                break
+            c = bb_co[vi]
+            # 极值位：离 max 更近记 1，离 min 更近记 0（退化轴恒 0）
+            bits = tuple(
+                1 if (maxs[i] - mins[i]) > 1e-9 and abs(c[i] - maxs[i]) < abs(c[i] - mins[i])
+                else 0
+                for i in range(3))
+            uv = getattr(data[li], "uv", None)
+            if uv is None:
+                corners = []
+                break
+            corners.append((bits, coord.bl_uv_to_bb(uv[0], uv[1], w, h)))
+        if not corners:
+            continue
+        rect, rot = coord.solve_face_uv(side, corners)
+        entry: Dict[str, Any] = {"uv": [float(x) for x in rect]}
+        if rot:
+            entry["rotation"] = int(rot)
+        out[side] = entry
+    return out or None
+
+
+def _cube_inflate(obj: Any) -> float:
+    """Bedrock 的 inflate（盒子沿法线整体外扩的像素数）。
+
+    做盔甲层/外套层的标准手法：同一盒子外扩 n 像素套在本体外面。此前正向
+    恒发 0，Bedrock 这项能力在 Blender 侧完全没有入口；现在读对象自定义
+    属性 `blockblend_inflate`（N 面板可改，随 .blend 保存），反向导入时同样
+    写回该属性，round-trip 不丢。取不到/非数值 → 0（旧行为）。
+    """
+    try:
+        return float(obj["blockblend_inflate"])
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+
+def _cube_visible(obj: Any) -> bool:
+    """对象在 Blender 里是否可见 → BB cube 的 visibility。
+
+    同时看两个原生开关：`hide_get()` 是大纲里的眼睛（按 H 隐藏走这条，最
+    高频），`hide_viewport` 是显示器图标（随 .blend 保存）。任一为真即视为
+    隐藏——「我在 Blender 里把它藏了，Blockbench 里也该藏起来」。
+    hide_get() 依赖 view layer，离线/异常环境取不到就只看 hide_viewport。
+    """
+    hidden = bool(getattr(obj, "hide_viewport", False))
+    try:
+        hidden = hidden or bool(obj.hide_get())
+    except Exception:
+        pass
+    return not hidden
+
+
 def _serialize_bones_cubes(objects: Any, scale: float):
     """序列化几何部分(bones + cubes),与动画解耦。"""
     bones: List[Dict[str, Any]] = [{
@@ -569,10 +753,20 @@ def _serialize_bones_cubes(objects: Any, scale: float):
             origin = coord.cube_origin_from_pivot_size(pivot, size)
         bone_id = _obj_id(bone_empty) if bone_empty is not None else BB_ROOT
         cid = _obj_id(obj)
+        mesh = getattr(obj, "data", None)
+        tex_name = _material_name(mesh)
+        tex_size = _texture_size(obj, mesh)
+        uv = _cube_uv(obj, mesh, tex_size)
         cubes.append({
             "id": cid, "name": obj.name, "bone": bone_id,
             "origin": origin, "size": size, "pivot": pivot,
-            "rotation": rot, "inflate": 0.0,
+            "rotation": rot, "inflate": _cube_inflate(obj),
+            # uv=None 时接收端完全不碰 BB 的面数据（保留用户在 BB 展好的 UV）；
+            # 有值才逐面覆盖。texture 只发名字，位图不随协议传输。
+            "uv": uv,
+            "texture": tex_name,
+            "texture_size": tex_size if uv is not None else None,
+            "visibility": _cube_visible(obj),
         })
         debuglog.log(f"[BL→BB] cube {obj.name}({cid}) "
                      f"origin={debuglog.fmt(origin)} size={debuglog.fmt(size)} "
@@ -809,7 +1003,8 @@ def object_fingerprints(payload: Dict) -> Dict[str, str]:
     for c in payload.get("cubes") or []:
         fps[f"c:{c['id']}"] = _stable_hash(
             f"cube|{c.get('name')}|{c.get('bone')}|{c.get('origin')}|{c.get('size')}|"
-            f"{c.get('pivot')}|{c.get('rotation')}|{c.get('inflate')}|{c.get('uv')}|{c.get('texture')}")
+            f"{c.get('pivot')}|{c.get('rotation')}|{c.get('inflate')}|{c.get('uv')}|"
+            f"{c.get('texture')}|{c.get('texture_size')}|{c.get('visibility')}")
     for a in payload.get("animations") or []:
         fps[f"a:{a['id']}"] = _stable_hash(
             f"anim|{a.get('name')}|{a.get('length')}|{a.get('loop')}|{a.get('bones')}")

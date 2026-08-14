@@ -6,6 +6,10 @@ import { dbg, fmt, maxCubes } from './log.ts';
 
 const ROOT_ID = 'bb_root';
 
+// cube 六面方向。与 snapshot.ts / protocol/schema.json 一致；此处独立定义而
+// 非 import snapshot.ts —— snapshot.ts 已 import applier，反向导入会成环。
+const FACE_DIRS = ['north', 'east', 'south', 'west', 'up', 'down'] as const;
+
 // 反查绑定持久化 key：节点 uuid → Blender payload id。内存反查表
 // (boneIds/cubeIds/animIds) 在插件重启后清空，若绑定只在内存，重启后
 // Blender 端 id 与 BB 节点 uuid 的对应关系断裂 → 正向同步按 Blender id
@@ -499,12 +503,16 @@ class Applier {
       to,
       origin: [...c.pivot] as [number, number, number],
       rotation: [...c.rotation] as [number, number, number],
+      inflate: c.inflate ?? 0,
+      // visibility 可选（旧端不发）→ 缺失按可见处理，不能当 false
+      visibility: c.visibility !== false,
     });
     const parent = this.resolveBone(c.bone, uuidBones) ?? this.rootGroup();
     cube.addTo(parent ?? 'root', 0);
     cube.init();
     this.cubeNodes[c.id] = cube;
     this.cubeIds.set(cube, c.id);
+    this.applyCubeFaces(cube, c);
     dbg(`[BL→BB] 新建 cube ${c.name}(${c.id}) origin=${fmt(c.origin)} size=${fmt(c.size)} pivot=${fmt(c.pivot)} rot=${fmt(c.rotation)} bone=${c.bone}`);
   }
 
@@ -521,13 +529,58 @@ class Applier {
       to: [c.origin[0] + c.size[0], c.origin[1] + c.size[1], c.origin[2] + c.size[2]],
       origin: [...c.pivot] as [number, number, number],
       rotation: [...c.rotation] as [number, number, number],
+      inflate: c.inflate ?? 0,
+      visibility: c.visibility !== false,
     });
     const want = this.resolveBone(c.bone, uuidBones);
     // 目标 bone 不存在（已删/bb_root 从不建 Group）→ 挂到 outliner 根。
     // 无条件校正挂载：bone 删除后 cube 可能被连带脱离 Outliner，必须恢复
     const target = want ?? 'root';
     if (cube.parent !== target) cube.addTo(target, 0);
+    this.applyCubeFaces(cube, c);
     dbg(`[BL→BB] 更新 cube ${c.name}(${c.id}) origin=${fmt(c.origin)} size=${fmt(c.size)} pivot=${fmt(c.pivot)} rot=${fmt(c.rotation)} bone=${c.bone}`);
+  }
+
+  // 把 payload 的 UV / 纹理应用到 cube 六面（addCube 新建分支与 updateCube
+  // 更新分支都调用）。
+  //
+  // 硬语义：c.uv 为 null/undefined = 发送端**没有 UV 信息**（Blender 对象无
+  // UV 层或无材质）→ 直接返回，一个字节都不碰面数据。绝不能理解成「清空
+  // UV」：用户在 BB 里展好的 UV 会被一次纯几何同步抹平，而且下一轮 BB→BL
+  // 推送还会把这份空 UV 回灌 Blender（双向污染，且不可逆）。
+  //
+  // 有 uv 时 uv 内只列**启用面**（协议约定），未出现的方向 = 该面 disabled。
+  //
+  // 刻意忽略 c.texture_size：BB 的 face.uv 单位本来就是纹理像素，Blender 端
+  // 已用 texture_size 把 0..1 归一化 UV 还原成像素值才发过来，这里再按尺寸
+  // 换算一次会翻倍。该字段只对 BL 端有意义，不是遗漏。
+  private applyCubeFaces(cube: Cube, c: CubePayload) {
+    if (!c.uv) return;
+    // Blender 只能发材质**名**（位图不过协议），按 name 在当前工程里找同名
+    // 纹理；Project 在测试/异常环境可能不存在，typeof 短路防御。
+    const textures = typeof Project !== 'undefined' ? (Project.textures ?? []) : [];
+    const tex = c.texture ? textures.find((t) => t.name === c.texture) : undefined;
+    if (c.texture && !tex) {
+      // 找不到同名纹理是**正常情况**（BB 工程里没导入这张图）：保留 cube 原
+      // 有纹理，不清空也不报错，只给一条提示。按纹理名去重，避免几百个 cube
+      // 共用一张缺失纹理时刷屏。
+      const msg = `纹理 ${c.texture} 在当前工程中不存在，已保留原有纹理`;
+      if (!this.animWarnings.includes(msg)) this.animWarnings.push(msg);
+    }
+    for (const dir of FACE_DIRS) {
+      const face = cube.faces?.[dir];
+      if (!face) continue; // 该方向的面不存在 → 跳过，不报错
+      const data = c.uv[dir];
+      if (!data) { face.extend({ enabled: false }); continue; }
+      // 纹理只指派给启用面，与 enabled 语义一致；未找到纹理时不带 texture
+      // 字段（extend 只覆盖传入项，原纹理保持不动）。
+      face.extend({
+        uv: [...data.uv] as [number, number, number, number],
+        rotation: data.rotation ?? 0,
+        enabled: true,
+        ...(tex ? { texture: tex.uuid } : {}),
+      });
+    }
   }
 }
 

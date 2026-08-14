@@ -480,23 +480,10 @@ def _fake_bpy_module():
     return mod
 
 
-@contextlib.contextmanager
-def _isolated_addon_import(fake_bpy):
-    """在替换 bpy 的上下文里 import addon 子模块，退出时把**新引入的**
-    blender_addon.* 全部弹出。
-
-    子模块顶层 `import bpy` 会把当时的桩永久绑成模块属性；只弹 ui 不够——
-    ui 连带 import 的 watcher/importer 也会留在 sys.modules 里带着这个桩，
-    污染后续用例（2026-08-13：整套跑时 test_watcher 三个用例挂在
-    `bpy has no attribute 'app'`，单跑却过）。"""
-    before = {k for k in sys.modules if k.startswith('blender_addon')}
-    with mock.patch.dict(sys.modules, {'bpy': fake_bpy}):
-        try:
-            yield
-        finally:
-            for name in [k for k in sys.modules
-                         if k.startswith('blender_addon') and k not in before]:
-                sys.modules.pop(name, None)
+# 模块隔离统一走 conftest.isolated_addon_import：它同时清 sys.modules 与
+# 父包属性（只清前者不够——`from blender_addon import ui` 会取包属性上残留
+# 的旧模块，绑着本文件的 bpy 桩泄漏给 test_validate，2026-08-13）。
+from conftest import isolated_addon_import as _isolated_addon_import
 
 
 def test_pull_operator_acks_fingerprint_after_apply():
@@ -506,8 +493,8 @@ def test_pull_operator_acks_fingerprint_after_apply():
     触发 depsgraph → 防抖 → 序列化指纹 ≠ _last_acked_fp → 把刚拉下来的快照又
     推回 BB（冗余回声往返）。
     """
-    with _isolated_addon_import(_fake_bpy_module()):
-        from blender_addon import ui
+    with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
+        ui = mods["ui"]
         client = mock.MagicMock()
         client.get_snapshot.return_value = (_payload(), None)
         with mock.patch('blender_addon.client.SyncClient.shared',
@@ -525,8 +512,8 @@ def test_pull_operator_acks_fingerprint_after_apply():
 def test_pull_operator_does_not_ack_on_fetch_failure():
     """拉取失败（未连接）不 apply，也不能刷 ack 基线——否则本地未推送的编辑
     被当成已确认内容吞掉。"""
-    with _isolated_addon_import(_fake_bpy_module()):
-        from blender_addon import ui
+    with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
+        ui = mods["ui"]
         client = mock.MagicMock()
         client.get_snapshot.return_value = (None, 'connection refused')
         with mock.patch('blender_addon.client.SyncClient.shared',

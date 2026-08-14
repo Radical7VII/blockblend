@@ -162,3 +162,31 @@ test('scene change marks animations all added', () => {
   assert.equal(diff.sceneChanged, true);
   assert.equal(diff.animations.added.length, 1);
 });
+
+test('cubeSig 覆盖 uv/texture/visibility：只改这些也算 updated', () => {
+  // 回归（2026-08-13）：cubeSig 只比几何字段，只改 UV 或只切可见性时几何
+  // 一个都没变 → 既不进 added 也不进 updated → applier 从不更新，编辑静默
+  // 丢失。全量同步路径（手动对齐、重复推全量）会踩到。
+  const base = cube('a');
+  const cases: Array<[string, Partial<CubePayload>]> = [
+    ['uv', { uv: { north: { uv: [0, 0, 8, 8] } } }],
+    ['texture', { texture: 'skin' }],
+    ['texture_size', { texture_size: [64, 32] }],
+    ['visibility', { visibility: false }],
+  ];
+  for (const [label, over] of cases) {
+    const diff = computeDiff(payload([rootBone], [base]),
+                             payload([rootBone], [cube('a', over)]));
+    assert.deepEqual(diff.cubes.updated.map(c => c.id), ['a'],
+                     `${label} 变化必须算 updated`);
+  }
+  // 完全相同 → 不算变化（避免每次全量都无谓重建）
+  const same = computeDiff(payload([rootBone], [base]), payload([rootBone], [cube('a')]));
+  assert.equal(same.cubes.updated.length, 0);
+});
+
+test('visibility 缺失与显式 true 等价（旧端 payload 不触发无谓更新）', () => {
+  const diff = computeDiff(payload([rootBone], [cube('a')]),
+                           payload([rootBone], [cube('a', { visibility: true })]));
+  assert.equal(diff.cubes.updated.length, 0, '缺失 = 可见，不应判成变化');
+});
