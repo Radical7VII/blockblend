@@ -85,6 +85,19 @@ const net = await import('node:net');
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// 轮询等待条件成立（带超时）。裸 sleep(700) 等 500ms 静默窗口只有 200ms
+// 余量，全套 8 个测试文件并发时事件循环被挤占、真实定时器延迟，断言偶发
+// 失败（2026-08-13 场景切换用例 flake）。正向断言改用轮询，不看墙钟。
+async function waitFor(pred: () => boolean, timeoutMs = 3000, what = 'condition') {
+  const start = Date.now();
+  while (!pred()) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error(`waitFor 超时: ${what}`);
+    }
+    await sleep(20);
+  }
+}
+
 // 最小 Group mock：projectFingerprint/objectFingerprints 遍历 Outliner 用。
 // 空工程指纹恒定（decidePush 基线命中）→ 必须真实改变 Outliner 内容才能触发推送。
 let uuidSeq = 0;
@@ -285,7 +298,9 @@ test('场景切换（load_project）重置增量基线 → 下次推送全量不
     // 工程 A：同步一次（sentFps 前移为 A 的指纹表）
     addBone('BoneA');
     markDirty();
-    await sleep(700);
+    // flake 修复（2026-08-13）：裸 sleep(700) 只有 200ms 余量，全套并发时
+    // 真实定时器延迟超余量 → 偶发断言失败。改为轮询 fetchCalls 这个真实信号。
+    await waitFor(() => fetchCalls.length >= 1, 3000, '工程 A 首次推送');
     assert.equal(fetchCalls.length, 1, '工程 A 首次推送');
     assert.equal(fetchCalls[0].body.deleted, undefined, '首推全量不带 deleted');
 
@@ -293,7 +308,7 @@ test('场景切换（load_project）重置增量基线 → 下次推送全量不
     resetOutliner();
     addBone('BoneB');  // 新工程内容
     (listeners['load_project'] ?? []).forEach((cb) => cb());
-    await sleep(700);
+    await waitFor(() => fetchCalls.length >= 2, 3000, '切工程后推送');
     assert.equal(fetchCalls.length, 2, '切工程后应推送一次');
     assert.equal(fetchCalls[1].body.deleted, undefined,
       '切工程后首推必须全量（不带 deleted）——旧工程 id 不得进 deleted 被误删');
@@ -304,7 +319,7 @@ test('场景切换（load_project）重置增量基线 → 下次推送全量不
     const g = (globalThis as any).Outliner.root[0];
     g.name = 'BoneB2';
     markDirty();
-    await sleep(700);
+    await waitFor(() => fetchCalls.length >= 3, 3000, '后续增量编辑推送');
     assert.equal(fetchCalls.length, 3);
     assert.ok(Array.isArray(fetchCalls[2].body.deleted),
       '切工程后的后续编辑恢复增量（deleted 数组存在）');
@@ -423,7 +438,7 @@ test('工程切换碰上在途推送：旧工程指纹表不得覆盖已清空�
   await withPlugin(async () => {
     addBone('BoneA');
     markDirty();
-    await sleep(700); // 工程 A 的全量推送在途
+    await waitFor(() => fetchCalls.length >= 1, 3000, '工程 A 全量推送');
     assert.equal(fetchCalls.length, 1);
     assert.equal(fetchCalls[0].body.deleted, undefined, '工程 A 首推全量');
 
@@ -437,7 +452,7 @@ test('工程切换碰上在途推送：旧工程指纹表不得覆盖已清空�
     await sleep(100);
     assert.equal(fetchCalls.length, 1, '在途完成时静默窗口未到，不应立即推送');
 
-    await sleep(700); // 工程 B 静默窗口到期 → 首推
+    await waitFor(() => fetchCalls.length >= 2, 3000, '工程 B 首推');
     assert.equal(fetchCalls.length, 2, '切工程后应推送一次');
     assert.equal(fetchCalls[1].body.deleted, undefined,
       '切工程首推必须全量——旧工程 nextFps 不得回写覆盖已清空的 sentFps');
