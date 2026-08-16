@@ -309,17 +309,29 @@ def cyclic_equiv(u: List[Any], v: List[Any]) -> bool:
 # ── 构建变换（mcblend importer.py 原版，惰性 bpy / mathutils） ──────────────
 
 
+def _mc_translate_delta(mctranslation: Vector3d, mcsize: Vector3d,
+                        mcpivot: Vector3d) -> List[float]:
+    """纯函数：box 平移量（BL 坐标，list）——拆出以便离线单测。
+
+    mc_vec 翻 X（`[-x,z,y]`）后，X 轴的 `size/2` 必须取负才能保持 box 从
+    `translation−pivot` 延伸到 `translation−pivot+size`（BB 语义）。否则
+    `+size_x/2` 会把 box 整体偏移 +size_x（forward 序列化出的 origin X 比
+    真实值偏一个宽度，2026-08-16 修）。
+    """
+    pivot_offset = np.array(mc_vec(mcpivot)) / MINECRAFT_SCALE_FACTOR
+    size_offset = np.array(mcsize)[[0, 2, 1]] / 2 / MINECRAFT_SCALE_FACTOR
+    size_offset[0] = -size_offset[0]  # X 翻号：size 半偏移的 X 取负
+    translation = np.array(mc_vec(mctranslation)) / MINECRAFT_SCALE_FACTOR
+    return (translation - pivot_offset + size_offset).tolist()
+
+
 def _mc_translate(obj: Any, mctranslation: Vector3d, mcsize: Vector3d,
                   mcpivot: Vector3d):
     """顶点整体平移：`(translation - pivot + size/2)` swap / S（mcblend 原版）。"""
     import mathutils
-    pivot_offset = mathutils.Vector(mc_vec(mcpivot)) / MINECRAFT_SCALE_FACTOR
-    size_offset = mathutils.Vector(
-        np.array(mcsize)[[0, 2, 1]] / 2) / MINECRAFT_SCALE_FACTOR
-    translation = mathutils.Vector(
-        mc_vec(mctranslation)) / MINECRAFT_SCALE_FACTOR
+    delta = mathutils.Vector(_mc_translate_delta(mctranslation, mcsize, mcpivot))
     for vertex in obj.data.vertices:
-        vertex.co += (translation - pivot_offset + size_offset)
+        vertex.co += delta
 
 
 def _mc_set_size(obj: Any, mcsize: Vector3d, inflate: Optional[float] = None):

@@ -9,7 +9,41 @@ import numpy as np
 from blender_addon.mcimport import (
     CoordinatesConverter, CubePolygonsSolver,
     cyclic_equiv, mc_rotation_components, mc_vec,
+    _mc_set_size, _mc_translate_delta,
 )
+
+
+def _to_bl(v):
+    # BB → Blender：[-x, z, y] / 16（与 _mc_translate 的 mc_vec 同口径）
+    return [-v[0] / 16.0, v[2] / 16.0, v[1] / 16.0]
+
+
+def test_mc_translate_box_position_x_flip():
+    """回归 2026-08-16：mc_vec 翻 X 后 size 半偏移的 X 必须取负。
+
+    box（BL）必须从 to_bl(origin−pivot) 落到 to_bl(origin+size−pivot)。
+    旧实现 `+ size/2` 不翻号 → box 整体偏移 +size_x（forward 序列化的
+    origin X 比真实值偏一个宽度，BB 里所有带 uv 的 cube 错位）。
+    """
+    size = [3.0, 2.0, 3.0]
+    origin = [-1.5, 26.8, -1.525]
+    pivot = [-0.5, 7.7, 0.0]
+    delta = _mc_translate_delta(origin, size, pivot)
+    # _mc_set_size 把顶点放 ±size/2（BL），_mc_translate 平移 delta
+    half = np.array(size)[[0, 2, 1]] / 2 / 16.0
+    corners = []
+    for sign in [(-1, -1, -1), (-1, -1, 1), (-1, 1, -1), (-1, 1, 1),
+                 (1, -1, -1), (1, -1, 1), (1, 1, -1), (1, 1, 1)]:
+        corners.append([delta[i] + float(half[i]) * s for i, s in enumerate(sign)])
+    lo = _to_bl([origin[0] - pivot[0], origin[1] - pivot[1], origin[2] - pivot[2]])
+    hi = _to_bl([origin[0] + size[0] - pivot[0],
+                 origin[1] + size[1] - pivot[1],
+                 origin[2] + size[2] - pivot[2]])
+    mn = [min(c[i] for c in corners) for i in range(3)]
+    mx = [max(c[i] for c in corners) for i in range(3)]
+    for i in range(3):
+        assert abs(mn[i] - min(lo[i], hi[i])) < 1e-6, (i, mn, lo, hi)
+        assert abs(mx[i] - max(lo[i], hi[i])) < 1e-6, (i, mx, lo, hi)
 
 
 # ── 坐标纯函数（mcblend 映射） ────────────────────────────────────
