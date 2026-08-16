@@ -236,7 +236,7 @@ blockbench_plugin/
 判定 updated 的条件：比较 name/bone/origin/size/pivot/rotation 字段，任一变化即更新（可用字段拼接的 hash 快速比较）。
 
 ### 7.5 applier（应用变更到 Blockbench）
-- **格式检查**：若 `Format.id !== 'bedrock'`，提示用户切换格式后跳过应用（避免污染其他格式项目）。
+- **就绪检查**：仅要求 Outliner 就绪（`Array.isArray(Outliner.root)`）。**不要求 Bedrock 格式**（2026-08-16 放宽：apply 用 Blockbench 通用 outliner API，非 Bedrock 工程也能同步；此前 `Format.id !== 'bedrock'` 直接跳过应用，避免污染其他格式项目——已废弃）。
 - **顺序**：先处理 bones（added → 建 Group，updated → 改属性，removed → 连同子级删除），再处理 cubes。
 - **bone → Group**：`new Group({ name, origin: pivot, rotation })`；parent 通过 `parent` 字段查找已建 Group。
 - **cube → Cube**：`new Cube({ name, from, to, rotation, origin })`；`from = origin`，`to = origin + size`；`addTo: boneGroup`。
@@ -258,7 +258,7 @@ blockbench_plugin/
 | cube bbox 非整数 | 保留小数 |
 | 嵌套 Empty + mesh 混合 | Empty 链为 bone 层级；mesh 归属最近 Empty 祖先 |
 | parent 循环 | 序列化时检测并跳过环 |
-| 当前 Blockbench 格式非 Bedrock | 提示并跳过应用，不报错 |
+| 无工程打开（Outliner 未就绪） | 返回 500，Blender 端面板显示「HTTP 500: <error>」并退避重试 |
 | 协议 version 不匹配 | 返回 400，Blender 端面板显示「HTTP 400: <error>」并退避重试 |
 | 发送超时 | 1s 超时，丢弃本次并调度退避重试 |
 

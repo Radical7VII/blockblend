@@ -71,10 +71,10 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。翻 X（用户 2026-08-04
 ## 常用命令
 
 ```bash
-# Python 测试（267 个，无需 Blender；3 个 importer 用例需 bpy，离线跳过）
-.venv/bin/python -m pytest tests/
+# Python 测试（294 个：291 通过 / 3 跳过——importer 用例需 bpy，离线跳过）
+.venv/Scripts/python.exe -m pytest tests/
 
-# TS 测试（91 个，无需 Blockbench）
+# TS 测试（94 个，无需 Blockbench）
 cd blockbench_plugin && node --test --experimental-strip-types *.test.ts
 
 # 构建 Blockbench 插件 → dist/blockblend.js

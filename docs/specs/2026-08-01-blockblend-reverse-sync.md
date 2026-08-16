@@ -147,7 +147,7 @@ scale S = Blender 偏好 `blockblend_scale`（默认 16，1m=16px）。BB (x,y,z
 
 ### 7.1 snapshot.ts（新）
 
-`serializeProject()`：非 Bedrock 格式 → 报错；遍历 `Outliner.root` 递归（判别 `node.type === 'group'` / `'cube'`，其余类型跳过；cube 有 children 也同 boneId 递归），id 解析优先 applier 反查（`applier.getBoneId/getCubeId/getAnimId`）回退 uuid；动画遍历 `AnimationItem.all` 的 BoneAnimator（有 getGroup），三通道输出，keyframe 值 `kf.get('x'/'y'/'z')` 兜底 0，插值 bezier→catmullrom。
+`serializeProject()`：仅要求 Outliner 就绪（root 可遍历），**不要求 Bedrock 格式**（2026-08-16 放宽——序列化只遍历通用 group/cube 属性，非 Bedrock 工程也能 BB→BL 导入）；遍历 `Outliner.root` 递归（判别 `node.type === 'group'` / `'cube'`，其余类型跳过；cube 有 children 也同 boneId 递归），id 解析优先 applier 反查（`applier.getBoneId/getCubeId/getAnimId`）回退 uuid；动画遍历 `AnimationItem.all` 的 BoneAnimator（有 getGroup），三通道输出，keyframe 值 `kf.get('x'/'y'/'z')` 兜底 0，插值 bezier→catmullrom。
 
 ### 7.2 applier.ts
 
@@ -162,7 +162,7 @@ scale S = Blender 偏好 `blockblend_scale`（默认 16，1m=16px）。BB (x,y,z
 | 情况 | 处理 |
 |---|---|
 | Blockbench 未运行 / 端口不对 | GET 失败 → 面板状态「未连接」+ 错误详情 |
-| 非 Bedrock 格式 | BB 侧返回 500 错误 → Blender 面板显示 |
+| Outliner 未就绪（无工程打开） | BB 侧返回 500 错误 → Blender 面板显示 |
 | 快照引用不存在的 bone | cube 父级回退场景根 / 动画跳过该 bone，记 warning |
 | 动画冲突（Empty 已有用户 action） | 跳过赋值，记 warning，不覆盖 |
 | 删除冲突（父先删级联） | 子先于父删除 + RuntimeError 守卫 |

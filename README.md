@@ -46,7 +46,7 @@ BL (add-on)                        BB (plugin)
    ```
    生成 `dist/blockblend.js`。
 2. 打开 Blockbench desktop → File → Plugins → Load Plugin from File → 选 `blockbench_plugin/dist/blockblend.js`。
-3. 新建 Bedrock 项目（File → New → Bedrock）。状态栏会提示「BlockBlend 监听 :32456」。
+3. 打开/新建一个工程（任意格式：Bedrock、Generic Model 等均可；2026-08-16 起不再要求 Bedrock）。状态栏会提示「BlockBlend 监听 :32456」。
 
 ### Blender add-on
 
@@ -66,7 +66,7 @@ BL (add-on)                        BB (plugin)
 
 ### 面板控件
 
-- **开启 / 停止**：双向同步开关。「开启」= 启动同步并立即推送一次全量快照，之后编辑完成后自动双向同步（BL → BB 500ms 静默；BB → BL 由 BB 端检测推送）；已开启时再点「开启」= 手动对齐（重推一次）。「停止」= **双向全停**：取消排队推送与重试、不再响应场景变更、也不再接收 Blockbench 推送；未开启时置灰。
+- **开启 / 停止**：双向同步开关。「开启」= 启动同步并立即推送一次全量快照，之后编辑完成后自动双向同步（BL → BB 500ms 静默；BB → BL 由 BB 端检测推送）；已开启时再点「开启」= 手动对齐（重推一次）。**Blockbench 端推送会自动开启同步链接**（BB 打开/编辑工程推全量时 Blender 侧自动置 True 并导入，无需先手动点「开启」）——开关实际只控制 BL → BB 方向。「停止」= **双向全停**：取消排队推送与重试、不再响应场景变更、也不再接收 Blockbench 推送；未开启时置灰。
 - **同步到 Blender**：从 Blockbench 手动拉取整个工程合并进当前场景（幂等，双向断连时的对齐兜底）。**与导入 JSON 共用同一套构建算法**（mcblend 同步：pivot 绝对 + 标准 parent（子跟随父，2026-08-05 改）、SPHERE bone、UV/材质）。
 - **时间模式**：动画 keyframe 时间映射——「帧号」= 相对 Blender 播放范围起点偏移（frame_start 映射到 Blockbench 帧 0，默认）；「时间换算」= 动画首帧归一化到 0。
 - **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
@@ -105,6 +105,8 @@ BL (add-on)                        BB (plugin)
 
 Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-bb`）：补齐 BL→BB 长期缺失的一整块——协议早就定义了 cube 的 `uv`/`texture`/`texture_size`，但**正向两端都没实现**（serializer 不产出、applier 不消费），在 Blender 里展 UV、指定材质全部同步不出去。现在正向 UV 提取是 importer 写 UV 的严格逆：72 组（6 面 × 3 矩形 × 4 旋转）round-trip 逐一验证互逆，面靠局部法线定位故与网格面序无关，镜像面与扭曲 UV 均有兜底。同时新增 inflate、可见性（Blender 按 H 隐藏 → BB 不可见）的双向映射，以及建模校验器与像素网格吸附算子。修掉两个「改了不同步」缺陷：`diff.cubeSig` 全量 diff 漏比 UV/纹理/可见性、`_uv_sig` 把对象级属性和 mesh 存在性耦合。自动化测试：Python 267 + TypeScript 91 全过；跨语言联调（真线程 + 真 socket → BlockBlendServer）确认 UV/rotation/纹理/面启用逐面正确落地。
 
+模型错位四修复与格式放宽（2026-08-16）：**BB 打开新模型 → BL 导入错位**根因 = mc 网格路径 X 翻号缺失（`_mc_translate` size 半偏移未随翻号取负），真实 Blender 4.4 全量 round-trip origin 漂移 0/60、5.2 single cube bound_box 精确；父缩放烘进子几何（`matrix.decompose()` 不除缩放，含 round-trip 测试）。格式门禁三处放宽（serializeAll / applier / detectAndPush 不再要求 Bedrock，只要求 Outliner 就绪）——非 Bedrock 工程（Generic 等）打开模型、开启同步即可双向连接；同时修复放宽后暴露的 applier 崩溃（`Outliner.nodes` 是 getter = `Project.groups.concat(Project.elements)`，非 Bedrock 工程下 undefined.concat → HTTP 500 无限重试，改走 `outlinerNodes()` 校验 + root 树遍历回退）。BB 打开工程推全量时 BL 自动开启同步链接（无需先手动点「开启」）。自动化测试：Python 294（291 通过/3 跳过）+ TypeScript 94 全过。
+
 ## 已知限制
 
 - 仅同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）、UV 层与材质名、inflate、可见性、Empty 动画。**纹理位图不随快照传输**（体积/URL 不可靠）：材质名与 UV 已精确还原，贴图需在 Blender 里手动指定图像文件；per-face 纹理差异（BB 高级用法）暂按 cube 主纹理归一化。
@@ -121,7 +123,7 @@ Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-b
 - 拉取只动带 BlockBlend ID 的对象：BB 中删除的内容在 Blender 侧对应对象被删除；用户自建无 id 对象不受影响。
 - Blockbench 端整次 diff 合并为单条 Undo（设计决策，避免拖动产生几百条 undo）。
 - cube 的 `size` 保留小数，不强制取整。
-- Blockbench 格式必须是 Bedrock；切到其他格式会提示并跳过应用。
+- 不要求 Blockbench 工程必须是 Bedrock 格式（2026-08-16 放宽）：非 Bedrock 工程（Generic 等）也能双向同步，只需打开/新建工程（Outliner 就绪）。仅当 Blockbench 无工程打开时同步被跳过。
 - 单窗口同步（连一个 Blockbench 实例）。
 - 断连后自动重试：发送失败按 1s→2s→4s→8s→10s 指数退避（封顶 10s），成功后清零；无需手动干预。
 - **Blender 本地接收端口固定 32457**：被其他程序占用时 receiver 启动失败，N 面板状态框显示具体错误（`receiver.start_error`）。

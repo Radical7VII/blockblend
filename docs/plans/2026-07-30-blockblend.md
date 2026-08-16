@@ -4,6 +4,7 @@
 > - 构建工具：计划用 Bun，**实际用 esbuild + npm**（`node build.mjs`）。
 > - 测试：计划用 Bun test，**实际用 `node --test --experimental-strip-types`**。
 > - 实现中发现并修复的关键 bug 见 spec §13 或 git log。
+> - 格式门禁（2026-08-16 放宽）：原计划/早期实现要求 Blockbench 工程必须是 Bedrock 格式，否则跳过同步。现 BB→BL 序列化、BL→BB apply、编辑触发三处都只要求 Outliner 就绪（`Array.isArray(Outliner.root)`），非 Bedrock 工程（Generic 等）也能双向同步。
 
 # BlockBlend Implementation Plan
 
