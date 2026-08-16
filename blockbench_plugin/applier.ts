@@ -171,17 +171,13 @@ class Applier {
 
   private ensureBedrock(): string {
     // 返回空串 = 就绪；否则返回给用户看的错误提示
-    if (typeof Format === 'undefined') return 'Blockbench 未就绪'; // 应在 onload 后才有
-    if (Format.id !== 'bedrock') {
-      Blockbench.showQuickMessage('BlockBlend: 请切换到 Bedrock 格式', 2500);
-      return '当前项目格式不是 Bedrock，请在 Blockbench 切换到 Bedrock 格式';
-    }
-    // Outliner 未初始化（未打开/未新建 Bedrock 工程）时拒绝并给清晰提示。
-    // 注意：Outliner 没有 add 方法（blockbench-types 实证，只有 root/nodes/...），
-    // 就绪标志用 root 数组而非 add
+    // 2026-08-16：不再要求 Format.id==='bedrock'。apply 用 Blockbench 通用
+    // outliner API（new Group/Cube + addTo('root') + init），非 Bedrock 工程
+    // （Generic 等）也能 apply——用户开启同步即可连接 BB，无需先切格式。
+    // 仅要求 Outliner 就绪（有可遍历的 root 数组）。
     if (typeof Outliner === 'undefined' || !Array.isArray(Outliner.root)) {
       // 诊断信息带 Outliner 实际状态，便于远程定位（面板可见）
-      return `Blockbench 工程未就绪（Outliner: ${typeof Outliner}, root: ${typeof (typeof Outliner === 'undefined' ? undefined : Outliner.root)}），请打开/新建一个 Bedrock 工程后再同步`;
+      return `Blockbench 工程未就绪（Outliner: ${typeof Outliner}, root: ${typeof (typeof Outliner === 'undefined' ? undefined : Outliner.root)}），请打开/新建一个工程后再同步`;
     }
     return '';
   }

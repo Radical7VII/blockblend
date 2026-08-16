@@ -144,6 +144,23 @@ const cubeAt = (x) => ({
   }],
 });
 
+test('非 Bedrock 格式也能 apply（不要求格式，只要求 Outliner 就绪）', () => {
+  // 2026-08-16：去掉 ensureBedrock 的 Format.id==='bedrock' 门禁——apply 用
+  // 通用 outliner API（new Group/Cube + addTo('root')），非 Bedrock 工程
+  // （Generic 等）开启同步即可连接 BB，无需先切格式。
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  lsStore.clear(); simulatePluginRestart();  // 完整重置 applier，避免污染他测
+  const saved = globalThis.Format;
+  globalThis.Format = { id: 'generic' };
+  try {
+    const r = applier.apply({ ...cubeAt(0), scene_id: 'nbbedrock-test' });
+    assert.equal(r.ok, true, '非 Bedrock 格式不应拒绝 apply');
+    assert.equal(cubes.size, 1, '应创建 cube');
+  } finally {
+    globalThis.Format = saved;
+  }
+});
+
 test('连续两次同 id 不同位置 → 第二次应为 updated，不新建', () => {
   cubes.clear(); groups.clear();
   const r1 = applier.apply(cubeAt(0));

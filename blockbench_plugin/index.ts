@@ -127,9 +127,10 @@ function mergeAckedObjects(p: SyncPayload) {
 
 function detectAndPush() {
   try {
-    if (typeof Format === 'undefined' || Format.id !== 'bedrock'
-        || typeof Outliner === 'undefined' || !Array.isArray(Outliner.root)) {
+    if (typeof Outliner === 'undefined' || !Array.isArray(Outliner.root)) {
       // 工程未就绪：保留脏状态并重试（load_project 后 Outliner 就绪时序兜底）
+      // 2026-08-16：不再要求 Format.id==='bedrock'——非 Bedrock 工程（Generic）
+      // 编辑也触发 BB→BL 推送，无需先切格式。
       if (dirtySince !== 0 && quietTimer === null) {
         quietTimer = setTimeout(() => {
           quietTimer = null;
