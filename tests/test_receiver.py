@@ -65,6 +65,10 @@ class _FakeScene:
     blockblend_last_error = ""
     blockblend_anim_warning = ""
 
+    def __setitem__(self, key, value):
+        # receiver 自动开启用 item 语法写 blockblend_enabled（绕过 update 回调）
+        setattr(self, key, value)
+
 
 def _fake_bpy(enabled=True):
     fake = mock.MagicMock()
@@ -164,20 +168,25 @@ def test_tick_confirm_failure():
     assert 'boom' in fake.context.scene.blockblend_last_error
 
 
-def test_tick_confirm_disabled():
-    # 同步关闭：不应用，但回失败（BB 端退避重试，重新启用后自动补发）
+def test_tick_auto_enable_on_push():
+    # 同步未开启时收到 BB 推送 → 自动开启同步链接并应用（2026-08-16）。
+    # 用户不用先开「已开启」开关，BB 打开工程推全量也会导入模型。
     _reset_pending()
     fake = _fake_bpy(enabled=False)
     payload = _payload(seq=9)
-    with mock.patch.dict(sys.modules, {'bpy': fake}):
+    with mock.patch.dict(sys.modules, {'bpy': fake}), \
+            mock.patch('blender_addon.importer.apply_snapshot',
+                       return_value=({'bones': 1, 'cubes': 0,
+                                      'animations': 0, 'deleted': 0}, [])), \
+            mock.patch('blender_addon.watcher.ack_fingerprint'):
         from blender_addon import receiver as r
         event = threading.Event()
         holder: dict = {}
         r._pending = (payload, 9, event, holder)
         r._tick()
+    assert fake.context.scene.blockblend_enabled is True
     assert event.is_set()
-    assert holder['ok'] is False
-    assert holder['error'] == 'blockblend disabled'
+    assert holder['ok'] is True
 
 
 def test_do_post_waits_for_apply_confirm_timeout():
@@ -287,14 +296,18 @@ def test_http_apply_confirm_success_roundtrip():
         srv.server_close()
 
 
-def test_http_apply_confirm_disabled_roundtrip():
-    """同步关闭：_tick 不 apply → 500（BB 端退避重试，启用后补发）。"""
+def test_http_apply_confirm_auto_enable_roundtrip():
+    """同步未开启时 POST → _tick 自动开启并应用 → 200（2026-08-16）。"""
     _reset_seq()
     _reset_pending()
     fake = _fake_bpy(enabled=False)
     srv, port = _start_server()
     try:
-        with mock.patch.dict(sys.modules, {'bpy': fake}):
+        with mock.patch.dict(sys.modules, {'bpy': fake}), \
+                mock.patch('blender_addon.importer.apply_snapshot',
+                           return_value=({'bones': 1, 'cubes': 0,
+                                          'animations': 0, 'deleted': 0}, [])), \
+                mock.patch('blender_addon.watcher.ack_fingerprint'):
             from blender_addon import receiver as r
             result = {}
             pt = threading.Thread(
@@ -309,8 +322,9 @@ def test_http_apply_confirm_disabled_roundtrip():
             pt.join(5)
             assert not pt.is_alive()
             status, obj = result['res']
-            assert status == 500
-            assert 'disabled' in obj['error']
+            assert status == 200
+            assert obj.get('ok') is True
+            assert fake.context.scene.blockblend_enabled is True
     finally:
         srv.shutdown()
         srv.server_close()

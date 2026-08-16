@@ -174,8 +174,9 @@ class _Handler(BaseHTTPRequestHandler):
 def _tick():
     """主线程 timer：消费接收缓冲 → apply_snapshot。返回 0.2 持续轮询。
 
-    「停止」= 双向全停：blockblend_enabled 为 False 时不应用（BB 推送丢弃，
-    并向发送端回失败——BB 端退避重试，重新启用后自动补发，不丢编辑）。
+    「停止」开关不再阻挡 BB→BL：收到 BB 推送时若同步未开启，自动开启
+    同步链接并应用（2026-08-16）——BB 打开工程推全量时 BL 自动导入模型，
+    无需用户先手动开「已开启」。开关只控制 BL→BB 方向（watcher 推送）。
     手动「同步到 Blender」绕过本缓冲，不受影响。
     """
     global _pending, _timer
@@ -188,6 +189,16 @@ def _tick():
         if payload is not None:
             import bpy
             scene = bpy.context.scene
+            if scene is not None:
+                # BB 主动推送 = BB 想同步：BL 同步链接自动开启（2026-08-16）。
+                # 用 item 语法写入（不触发 _on_enabled_changed 的 sync_now）——
+                # 这里正要应用 BB 推来内容，无需推回（ack 基线回声检测会跳过
+                # 回声，但省一次全量序列化往返更干净）。BB→BL 方向不再依赖
+                # enabled：用户即使没开「已开启」开关，BB 打开工程推全量也会
+                # 自动建立同步链接并导入模型。
+                if not scene.blockblend_enabled:
+                    scene["blockblend_enabled"] = True
+                    debuglog.log("[BB→BL] 收到 BB 推送且 BL 同步未开启 → 自动开启同步链接")
             if scene is not None and scene.blockblend_enabled:
                 from datetime import datetime
                 from .importer import apply_snapshot
