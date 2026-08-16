@@ -448,13 +448,29 @@ test('bezier→catmullrom,molang 字符串兜底 0,hold→once', () => {
   assert.equal(ch.rotation.length, 1, 'molang 字符串 keyframe 跳过（防 scale 0 塌缩）');
 });
 
-test('非 Bedrock 格式返回 error', () => {
+test('非 Bedrock 格式也能序列化（不要求格式，只要求 Outliner 就绪）', () => {
+  // 2026-08-16：去掉 Format.id==='bedrock' 门禁——非 Bedrock 工程有 outliner
+  // 内容也能 BB→BL 导入，无需切格式。
   reset();
   Format.id = 'generic';
+  const cube = new MockCube({ from: [-2, -2, -2], to: [10, 10, 10] });
+  Outliner.root = [cube];
+  const r = serializeProject();
+  assert.equal(r.ok, true, '非 Bedrock 格式应能序列化');
+  const p = (r as { ok: true; payload: any }).payload;
+  assert.equal(p.cubes.length, 1);
+  assert.equal(p.cubes[0].id, cube.uuid);
+  Format.id = 'bedrock';
+});
+
+test('Outliner 未就绪返回 error', () => {
+  reset();
+  const orig = (globalThis as any).Outliner;
+  (globalThis as any).Outliner = undefined;
   const r = serializeProject();
   assert.equal(r.ok, false);
-  assert.match((r as { ok: false; error: string }).error, /Bedrock/);
-  Format.id = 'bedrock';
+  assert.match((r as { ok: false; error: string }).error, /Outliner/);
+  (globalThis as any).Outliner = orig;
 });
 
 test('locator/texture_mesh/null_object 跳过', () => {
@@ -687,11 +703,12 @@ test('serializeIncremental 动画 keyframe 变化 → 增量含动画', () => {
   assert.deepEqual(p.deleted, []);
 });
 
-test('serializeIncremental 失败时保留错误信息（非 bedrock 格式）', () => {
+test('serializeIncremental 失败时保留错误信息（Outliner 未就绪）', () => {
   reset();
-  Format.id = 'java';
+  const orig = (globalThis as any).Outliner;
+  (globalThis as any).Outliner = undefined;
   const r = serializeIncremental(new Map());
   assert.equal(r.ok, false);
-  if (!r.ok) assert.match(r.error, /Bedrock/);
-  Format.id = 'bedrock';
+  if (!r.ok) assert.match(r.error, /Outliner/);
+  (globalThis as any).Outliner = orig;
 });

@@ -308,8 +308,13 @@ function serializeAll(filter?: {
 }):
   | { bones: BonePayload[]; cubes: CubePayload[]; animations: AnimationPayload[] }
   | { error: string } {
-  if (typeof Format === 'undefined' || Format.id !== 'bedrock') {
-    return { error: '当前项目格式不是 Bedrock，请在 Blockbench 切换到 Bedrock 格式' };
+  // 2026-08-16：不再要求 Format.id==='bedrock'。序列化只遍历 outliner 的
+  // group/cube 节点（通用 Blockbench 属性），与格式无关——用户在非 Bedrock
+  // 工程（Generic 等）里打开模型也触发 BB→BL 导入，无需先切格式。仅要求
+  // Outliner 就绪（有可遍历的 root 数组）。applier（BL→BB）方向仍保留
+  // Bedrock 门禁（apply 需 Bedrock 的 addTo 等 API）。
+  if (typeof Outliner === 'undefined' || !Array.isArray(Outliner.root)) {
+    return { error: 'Blockbench 工程未就绪（Outliner 不可用），请打开/新建一个工程后再同步' };
   }
 
   const bones: BonePayload[] = [];

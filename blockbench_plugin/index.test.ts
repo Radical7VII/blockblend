@@ -463,14 +463,12 @@ test('工程切换碰上在途推送：旧工程指纹表不得覆盖已清空�
   });
 });
 
-// Format 全局的窄化视图：blockbench-types 的 ModelFormat 在测试里只用得到 id，
-// 这里做一次 as unknown as 换取后续赋值无需逐处 cast。
-const formatGlobal = globalThis as unknown as { Format: { id: string } };
-
-test('序列化失败（退避期切到非 Bedrock）退避重试，不静默丢变化', async () => {
+test('序列化失败（Outliner 不可用）退避重试，不静默丢变化', async () => {
   // 回归（2026-08-13）：pushSnapshot 的 `if (!r.ok) return` 无日志无重试。
-  // 可达路径：退避重试期间用户切到非 Bedrock 格式 → 定时器直接调 pushSnapshot
-  // （不经 detectAndPush 的 Format 门禁）→ 静默 return，切回 Bedrock 也不补发。
+  // 可达路径：退避重试期间某状态让序列化失败 → 定时器直接调 pushSnapshot
+  // （不经 detectAndPush 门禁）→ 静默 return，恢复后也不补发。
+  // 2026-08-16：非 Bedrock 格式不再导致序列化失败（放宽格式门禁），改用
+  // Outliner 不可用触发序列化失败，保留「失败须排定退避重试」的断言。
   fetchQueue = [{ reject: true }, { status: 200 }];
   fetchCalls = [];
   localStorageMock._m.clear();
@@ -482,14 +480,15 @@ test('序列化失败（退避期切到非 Bedrock）退避重试，不静默丢
     await waitFor(() => fetchCalls.length >= 1, 3000, '首推发出');
     assert.equal(fetchCalls.length, 1);
 
-    formatGlobal.Format = { id: 'java_block' }; // 退避期内切格式
+    const origOutliner = (globalThis as any).Outliner;
+    (globalThis as any).Outliner = undefined; // 退避期内序列化失败
     try {
       await sleep(1300); // 退避到期 → serializeIncremental 失败
-      assert.equal(fetchCalls.length, 1, '非 Bedrock 期间不应推送');
+      assert.equal(fetchCalls.length, 1, 'Outliner 不可用期间不应推送');
     } finally {
-      formatGlobal.Format = { id: 'bedrock' };
+      (globalThis as any).Outliner = origOutliner;
     }
-    // 序列化失败也须排定退避重试（2s）→ 切回 Bedrock 后自动补发
+    // 序列化失败也须排定退避重试（2s）→ 恢复后自动补发
     await sleep(2500);
     assert.equal(fetchCalls.length, 2, '序列化失败不得静默丢变化，须自动补发');
     assert.ok(fetchCalls[1].body.bones.some((b: { name: string }) => b.name === 'BoneA'),
