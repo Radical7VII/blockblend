@@ -1,14 +1,20 @@
 import math
 import pytest
+from unittest import mock
 from blender_addon.serializer import serialize_scene, _anim_cache
+import blender_addon.serializer as _ser
 
 
 @pytest.fixture(autouse=True)
 def _clear_anim_cache():
-    """每个测试前清空动画指纹缓存,避免测试间串扰。"""
+    """每个测试前清空动画缓存(指纹表 + 懒算快照),避免测试间串扰。"""
     _anim_cache.clear()
+    _ser._anim_last_binding = None
+    _ser._anim_last_result = None
     yield
     _anim_cache.clear()
+    _ser._anim_last_binding = None
+    _ser._anim_last_result = None
 
 
 def _matmul(a, b):
@@ -950,6 +956,74 @@ def test_animation_cache_hit_avoids_resampling():
     anim2 = p2["animations"][0]["bones"]["uE"]["position"]
     assert anim2 == anim1, "几何变更不应改变动画输出(缓存命中)"
     assert len(_anim_cache) == 1, "命中不应新增缓存条目"
+
+
+# ── 动画指纹懒算（2026-08-16）───────────────────────────────────────
+# anim_dirty=False（watcher 判定无 Action 事件 + 无绑定结构变化）时，连昂贵
+# _anim_fingerprint 都不算，直接复用上次动画输出——几何编辑不再遍历 fcurve。
+
+
+def test_anim_lazy_skips_fingerprint_when_not_dirty():
+    """anim_dirty=False 且绑定结构没变 → 直接复用动画输出，不重算昂贵指纹。
+
+    优化(2026-08-16)：几何编辑(移动 cube，无 Action depsgraph 事件)不再遍历
+    所有 fcurve——这是大动画场景每次编辑的固定开销。
+    """
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 1.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)]))
+    scene = FakeScene([e])
+    # 首次 anim_dirty=True 全算，建立懒算快照
+    p1 = serialize_scene(scene, scale=1.0, anim_dirty=True)
+    anim1 = p1["animations"][0]["bones"]["uE"]["position"]
+    assert _ser._anim_last_result is not None, "首次必须建立懒算快照"
+
+    # 几何变更(移动 Empty)+ anim_dirty=False → 懒算命中，不调 _anim_fingerprint
+    e.matrix_world = FakeMatrix((9.0, 0.0, 0.0))
+    with mock.patch.object(_ser, "_anim_fingerprint") as fp:
+        p2 = serialize_scene(scene, scale=1.0, anim_dirty=False)
+    fp.assert_not_called(), "懒算命中不应算昂贵指纹"
+    assert p2["animations"][0]["bones"]["uE"]["position"] == anim1, \
+        "几何变更不应改变动画输出"
+
+
+def test_anim_lazy_recomputes_on_binding_change():
+    """anim_dirty=False 但绑定结构变(增挂动画对象)→ 必须重算，否则漏新通道。
+
+    无 Action 事件的动画结构变化(增删挂动画对象/换父)靠 _anim_binding_from
+    兜底——只信 Action 事件会漏。
+    """
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 1.0)], axis=0)]))
+    scene = FakeScene([e])
+    serialize_scene(scene, scale=1.0, anim_dirty=True)
+    # 新增一个挂同 action 的 Empty → 绑定结构变
+    e2 = FakeObj("E2", "uE2", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e2.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 5.0)], axis=0)]))
+    scene.objects.append(e2)
+    with mock.patch.object(_ser, "_anim_fingerprint") as fp:
+        p = serialize_scene(scene, scale=1.0, anim_dirty=False)
+    fp.assert_called(), "绑定结构变必须重算(否则漏新 bone 动画)"
+    assert "uE2" in p["animations"][0]["bones"], "新 bone 动画已输出"
+
+
+def test_anim_dirty_true_recomputes_even_if_binding_same():
+    """anim_dirty=True(有 Action 事件)即使绑定结构没变也重算指纹。"""
+    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    e.animation_data = FakeAnimationData(FakeAction(
+        "Move", [_fcurve('location', [(1, 0.0), (10, 1.0)], axis=0),
+                 _fcurve('location', [(1, 0.0)], axis=1),
+                 _fcurve('location', [(1, 0.0)], axis=2)]))
+    scene = FakeScene([e])
+    serialize_scene(scene, scale=1.0, anim_dirty=False)  # 建懒算快照
+    with mock.patch.object(_ser, "_anim_fingerprint") as fp:
+        p = serialize_scene(scene, scale=1.0, anim_dirty=True)
+    fp.assert_called(), "anim_dirty=True 必须重算指纹"
+    assert len(p["animations"]) == 1
 
 
 def test_animation_cache_invalidated_on_keyframe_change():

@@ -67,6 +67,14 @@ _last_frame_range: tuple = None
 _VIS_POLL_INTERVAL = 0.25
 _vis_timer = None
 _last_vis_sig: tuple = ()
+# 动画脏标记(2026-08-16)：True = 动画输出可能变了，serialize 必须重算动画
+# 指纹(_anim_fingerprint 遍历 fcurve)；False = 动画一定没变，serializer 懒算
+# 直接复用缓存。仅当 depsgraph 含 Action 事件(增删/编辑 keyframe)或播放范围
+# 变化或场景切换时置 True；纯几何编辑(MESH/EMPTY 无 Action)不动它，动画指纹
+# 懒算跳过。serialize 成功后清 False。首次(初始 True)必须全算。
+_anim_dirty = True
+# 上次序列化的场景 id：切场景(blockblend_id 变)时新场景动画不同，强制重算
+_serialized_scene_id: str | None = None
 
 
 def _merge_acked(payload: Dict) -> None:
@@ -190,12 +198,48 @@ def _mark_dirty():
         _timer = bpy.app.timers.register(_timer_callback, first_interval=delay)
 
 
+def _has_action_change(depsgraph) -> bool:
+    """depsgraph 更新里是否有动画相关事件（动画输出可能变）。
+
+    两类触发都要认，否则漏同步 keyframe 编辑：
+    1. Action 数据块事件（增删 keyframe 的一种路径）。
+    2. 挂 action 数据的对象事件（EMPTY/MESH）——实测(Blender 4.4)：改已有
+       keyframe 的 co、增删 keyframe(API 路径)、移动动画对象都只发对象事件、
+       **不发 Action**；只认 Action 会漏掉 keyframe 编辑（懒算复用旧动画）。
+    纯几何编辑（不挂 action 的 MESH/EMPTY 事件）→ 动画一定没变，可懒算。
+    异常时保守返回 True（拿不准就全算，宁慢勿漏）。
+    """
+    try:
+        for upd in depsgraph.updates:
+            o = upd.id
+            if isinstance(o, bpy.types.Action):
+                return True
+            if getattr(o, "type", None) in ('EMPTY', 'MESH'):
+                ad = getattr(o, "animation_data", None)
+                if ad is not None and getattr(ad, "action", None) is not None:
+                    return True
+    except Exception:
+        return True
+    return False
+
+
 def _on_depsgraph_update(scene, depsgraph):
+    global _anim_dirty
     if not scene.blockblend_enabled:
         return
     # 播放范围变化(动画 length 跟随)或几何/动画变更 → 触发
-    if not _frame_range_changed(scene) and not _has_relevant_change(depsgraph):
+    if _frame_range_changed(scene):
+        # 播放范围决定动画 length 与 keyframe time 偏移：必须重算动画
+        _anim_dirty = True
+        _mark_dirty()
         return
+    if not _has_relevant_change(depsgraph):
+        return
+    # 只有 Action 事件才可能改动画输出(keyframe/结构)；纯几何编辑(MESH/EMPTY)
+    # 不动动画 → 动画指纹可懒算复用。绑定结构变化(增删挂动画对象)由
+    # serializer._anim_binding_from 兜底，无 Action 事件也会触发重算。
+    if _has_action_change(depsgraph):
+        _anim_dirty = True
     _mark_dirty()
 
 
@@ -258,14 +302,23 @@ def _serialize(scene):
     mesh 有 action 时被忽略(Bedrock cube 不能动画),计数写入面板提示。
     双向同步 v2（2026-08-04）：全量序列化（几何+动画），不再做域裁剪。
     """
+    global _anim_dirty, _serialized_scene_id
+    # 场景切换(blockblend_id 变化，重命名场景不触发)：新场景动画不同，动画
+    # 指纹必须重算——懒算复用会拿到旧场景动画（2026-08-16）。
+    sid = getattr(scene, "blockblend_id", None) or getattr(scene, "name", "")
+    if sid != _serialized_scene_id:
+        _anim_dirty = True
+        _serialized_scene_id = sid
     try:
-        payload, ignored = serialize_scene(scene, scale=_scale(),
-                                           time_mode=scene.blockblend_time_mode,
-                                           return_ignored=True)
+        payload, ignored = serialize_scene(
+            scene, scale=_scale(), time_mode=scene.blockblend_time_mode,
+            return_ignored=True, anim_dirty=_anim_dirty)
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
         print(f"[blockblend] 序列化失败: {e}\n{traceback.format_exc()}")
         return None
+    # 序列化成功：动画指纹已消费（重算或懒算复用），清脏让下轮几何编辑懒算
+    _anim_dirty = False
     scene.blockblend_anim_warning = (
         f"{ignored} 个 mesh 动画未同步(Bedrock cube 不能动画)"
         if ignored else "")
@@ -502,6 +555,9 @@ def stop():
     enabled 守卫）；depsgraph 监听保持挂载，但 enabled=False 时直接短路。
     """
     global _timer, _dirty, _retry_timer, _retry_attempt, _sending, _active_send_id
+    # stop 后动画可能变：重开时强制全算（懒算缓存不可信）
+    global _anim_dirty
+    _anim_dirty = True
     # 代际作废：在途线程的 _update_ui 与本代际不符 → 直接丢弃，不碰
     # _sending/基线。否则 stop→start 快速切换时旧线程结果污染新发送状态。
     _active_send_id += 1
@@ -561,6 +617,9 @@ def unregister():
         except ValueError:
             pass
     global _timer, _retry_timer, _sending, _active_send_id, _vis_timer, _last_vis_sig
+    global _anim_dirty, _serialized_scene_id
+    _anim_dirty = True
+    _serialized_scene_id = None
     _active_send_id += 1
     for t in (_timer, _retry_timer):
         if t is not None:

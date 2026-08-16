@@ -784,3 +784,150 @@ def test_register_unregister_manage_vis_poll(fake_bpy):
     unreg.assert_any_call(vis_timer), "unregister 必须停止轮询"
     assert watcher._vis_timer is None, "轮询 timer 已清"
     assert watcher._last_vis_sig == (), "基线已重置"
+
+
+# ── 动画指纹懒算触发（2026-08-16）────────────────────────────────────
+# watcher 用 depsgraph 是否含 Action 事件 + 播放范围/场景切换 标记 _anim_dirty，
+# 传给 serializer 决定动画指纹是否可懒算复用。
+
+
+def test_has_action_change_detects_action(fake_bpy):
+    """_has_action_change：Action 事件 或 挂动画对象的更新 → True；纯几何 False。
+
+    回归(2026-08-16)：改已有 keyframe 的 co 只发对象事件(EMPTY)不发 Action
+    ——只认 Action 会漏 keyframe 编辑（懒算复用旧动画）。挂 action 的对象
+    事件必须也算动画可能变。
+    """
+    from blender_addon import watcher
+
+    class FakeActionType:
+        pass
+
+    class FakeObj:
+        def __init__(self, otype, has_action):
+            self.type = otype
+            self.animation_data = (type("AD", (), {"action": object()})()
+                                   if has_action else None)
+
+    with mock.patch.object(watcher.bpy.types, "Action", FakeActionType):
+        dg = mock.MagicMock()
+        dg.updates = [mock.MagicMock(id=FakeActionType())]
+        assert watcher._has_action_change(dg) is True, "Action 事件必须识别"
+        # 改 keyframe co / 移动挂动画对象 → 只发 EMPTY 事件，也必须识别
+        dg.updates = [mock.MagicMock(id=FakeObj('EMPTY', True))]
+        assert watcher._has_action_change(dg) is True, "挂动画的 Empty 事件必须识别"
+        # 纯几何：不挂动画的 MESH → 动画一定没变，可懒算
+        dg.updates = [mock.MagicMock(id=FakeObj('MESH', False))]
+        assert watcher._has_action_change(dg) is False, "纯几何不算动画变更"
+        # 混合：几何 + 挂动画对象 → True
+        dg.updates = [mock.MagicMock(id=FakeObj('MESH', False)),
+                      mock.MagicMock(id=FakeObj('EMPTY', True))]
+        assert watcher._has_action_change(dg) is True
+
+
+def test_depsgraph_action_event_marks_anim_dirty(fake_bpy):
+    """depsgraph 含 Action 事件 → _anim_dirty 置 True（动画必须重算）。"""
+    from blender_addon import watcher
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher._anim_dirty = False
+    with mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
+            mock.patch.object(watcher, "_has_relevant_change", return_value=True), \
+            mock.patch.object(watcher, "_has_action_change", return_value=True), \
+            mock.patch.object(watcher, "_mark_dirty") as md:
+        watcher._on_depsgraph_update(scene, mock.MagicMock())
+    assert watcher._anim_dirty is True, "Action 事件必须置动画脏"
+    md.assert_called_once()
+
+
+def test_depsgraph_geometry_event_keeps_anim_dirty(fake_bpy):
+    """纯几何编辑(无 Action 事件)→ 不动 _anim_dirty，动画指纹可懒算复用。"""
+    from blender_addon import watcher
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher._anim_dirty = False
+    with mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
+            mock.patch.object(watcher, "_has_relevant_change", return_value=True), \
+            mock.patch.object(watcher, "_has_action_change", return_value=False), \
+            mock.patch.object(watcher, "_mark_dirty") as md:
+        watcher._on_depsgraph_update(scene, mock.MagicMock())
+    assert watcher._anim_dirty is False, "纯几何事件不置动画脏"
+    md.assert_called_once()
+
+
+def test_frame_range_change_marks_anim_dirty(fake_bpy):
+    """播放范围变化 → 置动画脏（length 与 keyframe time 偏移会变）。"""
+    from blender_addon import watcher
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher._anim_dirty = False
+    with mock.patch.object(watcher, "_frame_range_changed", return_value=True), \
+            mock.patch.object(watcher, "_mark_dirty") as md:
+        watcher._on_depsgraph_update(scene, mock.MagicMock())
+    assert watcher._anim_dirty is True, "播放范围变化必须重算动画"
+    md.assert_called_once()
+
+
+def test_serialize_passes_anim_dirty_and_clears(fake_bpy):
+    """_serialize 把 _anim_dirty 传给 serialize_scene，成功后清脏。"""
+    from blender_addon import watcher
+    watcher._anim_dirty = True
+    watcher._serialized_scene_id = None
+    scene = mock.MagicMock()
+    scene.blockblend_id = "s1"
+    scene.blockblend_time_mode = "frame"
+    scene.blockblend_anim_warning = ""
+    kw = {}
+    with mock.patch.object(watcher, "serialize_scene",
+                           side_effect=lambda *a, **k: kw.update(k) or (PAYLOAD, 0)):
+        payload = watcher._serialize(scene)
+    assert payload is PAYLOAD
+    assert kw["anim_dirty"] is True, "必须把动画脏标记传给序列化"
+    assert watcher._anim_dirty is False, "序列化成功后清脏，下轮几何编辑懒算"
+
+
+def test_serialize_scene_switch_forces_anim_dirty(fake_bpy):
+    """场景切换(blockblend_id 变)必须强制重算动画，懒算复用会拿错动画。"""
+    from blender_addon import watcher
+    watcher._anim_dirty = False
+    watcher._serialized_scene_id = "s1"
+    scene = mock.MagicMock()
+    scene.blockblend_id = "s2"
+    scene.blockblend_time_mode = "frame"
+    scene.blockblend_anim_warning = ""
+    kw = {}
+    with mock.patch.object(watcher, "serialize_scene",
+                           side_effect=lambda *a, **k: kw.update(k) or (PAYLOAD, 0)):
+        watcher._serialize(scene)
+    assert kw["anim_dirty"] is True, "场景切换必须强制重算动画"
+    assert watcher._serialized_scene_id == "s2"
+    assert watcher._anim_dirty is False, "成功后清脏"
+
+
+def test_serialize_failure_keeps_anim_dirty(fake_bpy):
+    """序列化失败：_anim_dirty 保留，重试时重算（不丢动画变更）。"""
+    from blender_addon import watcher
+    watcher._anim_dirty = True
+    watcher._serialized_scene_id = "s1"
+    scene = mock.MagicMock()
+    scene.blockblend_id = "s1"
+    scene.blockblend_time_mode = "frame"
+    scene.blockblend_last_error = ""
+    with mock.patch.object(watcher, "serialize_scene",
+                           side_effect=RuntimeError("boom")):
+        result = watcher._serialize(scene)
+    assert result is None
+    assert watcher._anim_dirty is True, "失败必须保留动画脏，重试时重算"
+
+
+def test_stop_resets_anim_dirty(fake_bpy):
+    """stop 重置 _anim_dirty：重开后强制全算（stop 期间动画可能变）。"""
+    from blender_addon import watcher
+    watcher._anim_dirty = False
+    scene = mock.MagicMock()
+    scene.blockblend_status = ""
+    watcher.bpy.context.scene = scene
+    watcher._timer = None
+    watcher._retry_timer = None
+    watcher.stop()
+    assert watcher._anim_dirty is True, "stop 后重开必须全算动画"

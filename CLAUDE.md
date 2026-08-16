@@ -21,7 +21,8 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **`requireNativeModule('net')` 仅 desktop 版**。web 版检测并提示。
 - **动画 keyframe 帧号不做 scene.frame range 裁剪**：默认 frame_start=1 会吞掉帧 0（动画整个丢失）。播放范围只决定 length 与 time 偏移。
 - **动画 length 跟随播放范围** `(frame_end−frame_start)/fps`。改范围后指纹须含 frame_start/end，watcher 要识别播放范围变化（scene id 是 type None 会被 MESH/EMPTY 过滤吞）。
-- **keyframe 增删的 depsgraph 事件只含 Action 数据块**（type=None），会被「只认 MESH/EMPTY」过滤吞掉 → 加 `isinstance(id, bpy.types.Action)` 分支。
+- **keyframe 增删/编辑的 depsgraph 事件形态不确定**：旧记录说「只含 Action 数据块」，实测(Blender 4.4，经 handler)**改已有 keyframe 的 co、增删 keyframe(API 路径)只发挂动画对象的 EMPTY 事件、不发 Action**；算子路径可能发 Action。→ `_has_action_change` 必须同时认 **Action 数据块事件** 和 **挂 action 的 EMPTY/MESH 对象事件**（`animation_data.action` 非空），只认 Action 会漏 keyframe 编辑。不挂动画的 MESH/EMPTY 事件是纯几何，动画一定没变。
+- **动画指纹懒算（2026-08-16，优化 A）**：几何编辑(移动不挂动画对象)不重算动画——watcher `_anim_dirty` 标记，仅 Action 事件/挂动画对象事件/播放范围变化/场景切换置 True；serializer `serialize_animations(anim_dirty=False)` 且绑定结构(`_anim_binding_from`：action id/name/use_cyclic/frame_range/绑定 bone_id/播放范围/time_mode/scale)没变时**直接复用 `_anim_last_result`，连 `_anim_fingerprint` 都不算**（不遍历 fcurve）。绑定结构变化(增删挂动画对象/换父/改播放范围)无 Action 事件，靠绑定指纹兜底。改判据/信号时必须保持「Action 事件 + 挂动画对象事件 + 绑定指纹」三重一致，否则懒算漏同步。
 - **反向动画 keyframe 值是 rest delta**（BB 源码验证：showDefaultPose 复位后 `bone.rotation += kf值`）。Blender fcurve = rest + 映射(delta)，逐轴。见 reverse-sync spec §5.2。
 - **Blender 5.x：自定义属性用 item 语法**（`action['blockblend_id']=id`，`getattr` 5.x 读不到）；**Action 无 `.fcurves`**（keyframe 在 slots），读写 fcurve 经 `_fcurves_for`（`action_get_channelbag_for_slot`）。
 - **`mesh.from_pydata` 是追加语义**：重建前必须 `mesh.clear_geometry()`。

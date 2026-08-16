@@ -389,6 +389,48 @@ def _anim_fingerprint(scene: Any, scale: float, fps: float,
 # 键 = 指纹,值 = (animations, ignored_mesh)。上限 128 条,超限清空。
 _anim_cache: Dict[tuple, tuple] = {}
 
+# 懒算缓存(2026-08-16)：最近一次动画输出与其绑定结构指纹。anim_dirty=False
+# 且绑定结构未变时直接复用(跳过昂贵 _anim_fingerprint 遍历 fcurve)——几何
+# 编辑不再重算动画指纹。_anim_cache 是历史指纹表(完整重算命中用)，_anim_last_*
+# 是「当前」快照，二者互补；_anim_cache 清空不影响 _anim_last_* 复用。
+_anim_last_binding: tuple = None
+_anim_last_result: tuple = None
+
+
+def _anim_binding_from(by_action: Dict[str, List], scene: Any, scale: float,
+                       fps: float, time_mode: str, ignored_mesh: int) -> tuple:
+    """动画绑定结构指纹（便宜，不遍历 fcurve）。
+
+    覆盖动画输出的「结构」依赖：全局参数(scale/fps/time_mode/播放范围/
+    ignored_mesh) + 每个 action 的 id/name/use_cyclic/frame_range/绑定 bone_id。
+    这些都不读 keyframe（贵）——keyframe 变化由 Action depsgraph 事件置
+    anim_dirty 标记，只在标脏时重算 _anim_fingerprint。增删挂动画对象/换父/
+    改播放范围/time_mode/scale 这些**无 Action 事件**的动画结构变化靠本指纹
+    兜底，懒算才不会漏同步。
+    """
+    parts: List = [
+        float(scale), float(fps), time_mode, ignored_mesh,
+        float(getattr(scene, "frame_start", 1) or 1),
+        float(getattr(scene, "frame_end", 250) or 250),
+    ]
+    acts: List = []
+    for action_name in sorted(by_action):
+        entries = by_action[action_name]
+        action = _action_of(entries[0][0])
+        if action is None:
+            continue
+        fr = getattr(action, "frame_range", None)
+        acts.append((
+            action_name,
+            _action_id(action),
+            bool(getattr(action, "use_cyclic", False)),
+            tuple(float(x) for x in fr) if fr else None,
+            tuple(sorted(bid for _, bid in entries)),
+        ))
+    parts.append(tuple(acts))
+    return tuple(parts)
+
+
 # 几何指纹缓存:几何(bones/cubes)未变时复用上次序列化结果,避免每 80ms
 # 全量 world-matrix/局部逆矩阵运算。键 = 几何指纹(覆盖全部输出依赖),值 =
 # (bones, cubes)。场景级指纹一般只有 1-2 个活跃,32 条上限足够。
@@ -825,7 +867,8 @@ def _serialize_bones_cubes(objects: Any, scale: float):
 
 
 def serialize_animations(scene: Any, scale: float = 16.0,
-                         time_mode: str = 'frame') -> tuple:
+                         time_mode: str = 'frame',
+                         anim_dirty: bool = True) -> tuple:
     """序列化场景中 Empty 的动画为 animations 数组。
 
     采样式导出(mcblend 同款):
@@ -842,6 +885,7 @@ def serialize_animations(scene: Any, scale: float = 16.0,
     """
     if isinstance(scene, dict):
         return [], 0
+    global _anim_last_binding, _anim_last_result
     objects = getattr(scene, "objects", [])
     fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
 
@@ -859,14 +903,28 @@ def serialize_animations(scene: Any, scale: float = 16.0,
             continue
         by_action.setdefault(action.name, []).append((obj, _obj_id(obj)))
 
+    # 懒算(2026-08-16)：动画未标脏且绑定结构没变 → 动画输出一定没变，直接
+    # 复用上次结果，连昂贵指纹都不算——几何编辑(移动 cube)不遍历 fcurve。
+    # keyframe 变化由 Action depsgraph 事件置 anim_dirty；无 Action 事件的
+    # 结构变化(增删挂动画对象/换父/改播放范围/time_mode/scale)由
+    # _anim_binding_from 兜底，懒算才不会漏。
+    binding = _anim_binding_from(by_action, scene, scale, fps, time_mode,
+                                 ignored_mesh)
+    if (not anim_dirty) and binding == _anim_last_binding \
+            and _anim_last_result is not None:
+        return _anim_last_result
+
     if not by_action:
-        return [], ignored_mesh
+        result = ([], ignored_mesh)
+        _anim_last_binding, _anim_last_result = binding, result
+        return result
 
     # 指纹缓存:动画结构未变时复用上次采样结果,避免 frame_set 打断交互
     fp = _anim_fingerprint(scene, scale, fps, by_action, ignored_mesh,
                             time_mode)
     cached = _anim_cache.get(fp)
     if cached is not None:
+        _anim_last_binding, _anim_last_result = binding, cached
         return cached
 
     animations: List[Dict[str, Any]] = []
@@ -979,12 +1037,14 @@ def serialize_animations(scene: Any, scale: float = 16.0,
     if len(_anim_cache) >= 128:
         _anim_cache.clear()
     _anim_cache[fp] = result
+    _anim_last_binding, _anim_last_result = binding, result
     return result
 
 
 def serialize_scene(scene: Any, scale: float = 16.0,
                     time_mode: str = 'frame',
-                    return_ignored: bool = False):
+                    return_ignored: bool = False,
+                    anim_dirty: bool = True):
     """序列化一个 Blender 场景为 BlockBlend payload（全量：几何 + 动画）。
 
     scale 为 Blender 米 → Blockbench 像素的换算系数，默认 16（1m=16px=1 格）。
@@ -1026,7 +1086,8 @@ def serialize_scene(scene: Any, scale: float = 16.0,
             _geom_cache.clear()
         _geom_cache[fp] = (bones, cubes)
 
-    animations, ignored_mesh = serialize_animations(scene, scale, time_mode)
+    animations, ignored_mesh = serialize_animations(
+        scene, scale, time_mode, anim_dirty=anim_dirty)
     payload = {
         "protocol": "blockblend",
         "version": 3,
