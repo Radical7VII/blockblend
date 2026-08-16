@@ -42,7 +42,9 @@ class MockCube {
     this.faces = {};
     for (const dir of FACE_DIRS) this.faces[dir] = new MockCubeFace(dir);
     cubes.set(this.uuid, this);
-    if (globalThis.Outliner) { Outliner.root.push(this); Outliner.nodes.push(this); }
+    // 只 push root：真实 Outliner.nodes 是 getter（Project.groups.concat(...)）
+    // 可能崩，applier 走 outlinerNodes()/root 树遍历，不读 nodes。
+    if (globalThis.Outliner) { Outliner.root.push(this); }
   }
   addTo(parent, idx) { this.parent = parent; return this; }
   init() { return this; }
@@ -58,7 +60,9 @@ class MockGroup {
     this.rotation = opts.rotation;
     this.children = [];
     groups.set(this.uuid, this);
-    if (globalThis.Outliner) { Outliner.root.push(this); Outliner.nodes.push(this); }
+    // 只 push root：真实 Outliner.nodes 是 getter（Project.groups.concat(...)）
+    // 可能崩，applier 走 outlinerNodes()/root 树遍历，不读 nodes。
+    if (globalThis.Outliner) { Outliner.root.push(this); }
   }
   addTo(parent, idx) { this.parent = parent; return this; }
   init() { return this; }
@@ -158,6 +162,33 @@ test('非 Bedrock 格式也能 apply（不要求格式，只要求 Outliner 就�
     assert.equal(cubes.size, 1, '应创建 cube');
   } finally {
     globalThis.Format = saved;
+  }
+});
+
+// 真实 Blockbench 里 Outliner.nodes 是 getter = Project.groups.concat(
+// Project.elements)。非 Bedrock 工程（free/Generic/Image 等）下
+// Project.groups/elements 可能不是数组 → getter 内 undefined.concat 抛
+// "reading 'concat'"（2026-08-16 实测）。applier 必须不依赖这个 getter，
+// 回退 Outliner.root 树遍历。
+test('Outliner.nodes getter 崩溃（Project.groups 非数组）时 apply 仍成功', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  lsStore.clear(); simulatePluginRestart();
+  const savedOutliner = globalThis.Outliner;
+  const savedProject = globalThis.Project;
+  try {
+    (globalThis as any).Outliner = {
+      root: [],
+      get nodes() {
+        throw new TypeError("Cannot read properties of undefined (reading 'concat')");
+      },
+    };
+    (globalThis as any).Project = { groups: undefined, elements: undefined, textures: [] };
+    const r = applier.apply({ ...cubeAt(0), scene_id: 'no-groups-test' });
+    assert.equal(r.ok, true, 'Outliner.nodes getter 崩溃不应拖垮 apply');
+    assert.equal(cubes.size, 1, '回退 root 树遍历应能创建 cube');
+  } finally {
+    (globalThis as any).Outliner = savedOutliner;
+    (globalThis as any).Project = savedProject;
   }
 });
 

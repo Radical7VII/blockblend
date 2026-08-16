@@ -278,8 +278,8 @@ class Applier {
 
   // 全树索引：payload id == 节点 uuid 时复用既有节点（BB 原生工程 / 插件
   // 重启后内存表为空）。查找顺序：本会话表 → uuid 索引 → 新建。
-  // 优先用 Outliner.nodes（引擎维护的扁平全量列表：Project.groups + 
-  // Project.elements，含嵌套），单遍过滤即可覆盖所有层级；回退 root 树遍历。
+  // 优先用 outlinerNodes()（安全取 Project.groups + Project.elements 扁平
+  // 列表，含嵌套），单遍过滤即可覆盖所有层级；回退 root 树遍历。
   private indexUuidBones(): Map<string, Group> {
     const m = new Map<string, Group>();
     const collect = (node: OutlinerNode) => {
@@ -293,7 +293,7 @@ class Applier {
       }
     };
     if (typeof Outliner === 'undefined') return m;
-    const nodes = Outliner.nodes;
+    const nodes = this.outlinerNodes();
     if (nodes) {
       for (const n of nodes) collect(n);
       return m;
@@ -315,7 +315,7 @@ class Applier {
       }
     };
     if (typeof Outliner === 'undefined') return m;
-    const nodes = Outliner.nodes;
+    const nodes = this.outlinerNodes();
     if (nodes) {
       for (const n of nodes) collect(n);
       return m;
@@ -325,6 +325,22 @@ class Applier {
   }
 
   private rootGroup(): Group | undefined { return this.boneNodes[ROOT_ID]; }
+
+  // 扁平全量节点列表，**不直接访问 Outliner.nodes**：真实 Blockbench 里
+  // Outliner.nodes 是 getter = `Project.groups.concat(Project.elements)`，
+  // 非 Bedrock 工程（free/Generic/Image 等）下 Project.groups/elements 可能
+  // 不是数组 → getter 内 undefined.concat 抛 "reading 'concat'" → 整个 apply
+  // 变 HTTP 500（2026-08-16 实测，放宽格式门禁后暴露）。这里安全取值：
+  // 两个属性都是数组才用扁平列表；否则返回 null，调用方回退 Outliner.root
+  // 树遍历（collect 递归 children，覆盖全部层级，与 Bedrock 行为一致）。
+  private outlinerNodes(): OutlinerNode[] | null {
+    if (typeof Project !== 'undefined'
+        && Array.isArray((Project as any).groups)
+        && Array.isArray((Project as any).elements)) {
+      return [...(Project as any).groups, ...(Project as any).elements];
+    }
+    return null;
+  }
 
   private applyBones(payload: SyncPayload, diff: Diff, uuidBones: Map<string, Group>) {
     const byId: Record<string, BonePayload> = {};
