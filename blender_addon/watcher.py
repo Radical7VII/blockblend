@@ -9,7 +9,7 @@ import threading
 import traceback
 from datetime import datetime
 from typing import Dict
-from .serializer import serialize_scene, to_incremental
+from .serializer import serialize_scene, to_incremental, _cube_visible
 from .client import SyncClient, next_retry_delay
 from .coord import payload_fingerprint
 from . import debuglog
@@ -59,6 +59,14 @@ _apply_epoch = 0
 # 上次同步时的播放范围;变化时强制触发(改 frame_start/end 的 depsgraph 事件
 # 里 id 是 scene 本身,不是 MESH/EMPTY,会被 _has_relevant_change 过滤)
 _last_frame_range: tuple = None
+# 可见性轮询：按 H / Outliner 眼睛 / 显示器图标都是 view layer / UI 状态，
+# **不产生 depsgraph 更新**（_on_depsgraph_update 收不到 MESH 事件），隐藏/
+# 显示永远不触发同步（2026-08-16 修）。常驻轻量轮询补这个盲区：enabled 时
+# 每 _VIS_POLL_INTERVAL 秒对比一次场景可见性快照，变化 → _mark_dirty() 走
+# 常规防抖+发送。enabled=False 时空转（只读一个布尔，无副作用）。
+_VIS_POLL_INTERVAL = 0.25
+_vis_timer = None
+_last_vis_sig: tuple = ()
 
 
 def _merge_acked(payload: Dict) -> None:
@@ -173,18 +181,75 @@ def _frame_range_changed(scene) -> bool:
     return False
 
 
+def _mark_dirty():
+    """置脏并调度防抖 timer。depsgraph 更新与可见性轮询共用的触发入口。"""
+    global _dirty, _timer
+    _dirty = True
+    if _timer is None:
+        delay = max(0.001, _debounce_ms() / 1000.0)
+        _timer = bpy.app.timers.register(_timer_callback, first_interval=delay)
+
+
 def _on_depsgraph_update(scene, depsgraph):
     if not scene.blockblend_enabled:
         return
     # 播放范围变化(动画 length 跟随)或几何/动画变更 → 触发
     if not _frame_range_changed(scene) and not _has_relevant_change(depsgraph):
         return
-    global _dirty
-    _dirty = True
-    global _timer
-    if _timer is None:
-        delay = max(0.001, _debounce_ms() / 1000.0)
-        _timer = bpy.app.timers.register(_timer_callback, first_interval=delay)
+    _mark_dirty()
+
+
+def _visibility_sig(scene) -> tuple:
+    """场景内所有 mesh（会输出 visibility 的同步对象）的可见性快照。
+
+    与序列化共用 _cube_visible 判据（hide_get 按 H/眼睛、hide_viewport
+    显示器图标任一隐藏即藏），保证「轮询检测的变化」与「序列化输出的
+    变化」严格一致，不白触发/漏触发。key 用 blockblend_id（与 payload/
+    指纹键一致），无 id 的名字兜底（首次序列化时 _obj_id 生成写回）。
+    bone(EMPTY) 协议不输出 visibility，不进快照。
+    """
+    out = []
+    for obj in scene.objects:
+        if getattr(obj, "type", None) != 'MESH':
+            continue
+        cid = getattr(obj, "blockblend_id", None) or obj.name
+        out.append((cid, _cube_visible(obj)))
+    return tuple(sorted(out))
+
+
+def _on_vis_poll():
+    """可见性轮询回调（常驻 timer，register 启动 / unregister 停止）。
+
+    隐藏/显示不触发 depsgraph → 只靠轮询发现。变化 → _mark_dirty() 走
+    常规防抖+发送链路（序列化/指纹/回声判定全部复用）。返回下次间隔
+    保持常驻。enabled=False 时空转（不更新基线：开启后首轮对比旧基线
+    若触发，内容与 sync_now 全量一致，被回声判定吞掉，无多余推送）。
+    """
+    global _vis_timer, _last_vis_sig
+    scene = bpy.context.scene
+    if scene is None:
+        _vis_timer = None
+        return None
+    if not scene.blockblend_enabled:
+        return _VIS_POLL_INTERVAL
+    sig = _visibility_sig(scene)
+    if sig != _last_vis_sig:
+        _last_vis_sig = sig
+        _mark_dirty()
+    return _VIS_POLL_INTERVAL
+
+
+def _start_vis_poll():
+    """register 时启动可见性轮询（防重复注册：先清旧的 timer 再注册新的）。"""
+    global _vis_timer, _last_vis_sig
+    _last_vis_sig = ()
+    if _vis_timer is not None:
+        try:
+            bpy.app.timers.unregister(_vis_timer)
+        except ValueError:
+            pass
+    _vis_timer = bpy.app.timers.register(_on_vis_poll,
+                                         first_interval=_VIS_POLL_INTERVAL)
 
 
 def _serialize(scene):
@@ -484,6 +549,7 @@ def register():
         except ValueError:
             pass
     bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
+    _start_vis_poll()
 
 
 def unregister():
@@ -494,7 +560,7 @@ def unregister():
             bpy.app.handlers.depsgraph_update_post.remove(h)
         except ValueError:
             pass
-    global _timer, _retry_timer, _sending, _active_send_id
+    global _timer, _retry_timer, _sending, _active_send_id, _vis_timer, _last_vis_sig
     _active_send_id += 1
     for t in (_timer, _retry_timer):
         if t is not None:
@@ -502,6 +568,13 @@ def unregister():
                 bpy.app.timers.unregister(t)
             except ValueError:
                 pass
+    if _vis_timer is not None:
+        try:
+            bpy.app.timers.unregister(_vis_timer)
+        except ValueError:
+            pass
+    _vis_timer = None
+    _last_vis_sig = ()
     _timer = None
     _retry_timer = None
     _sending = False

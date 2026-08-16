@@ -174,16 +174,16 @@ class BlockBlendPanel(bpy.types.Panel):
             if line:
                 box.label(text=line, icon='INFO')
 
-        # 活动 cube 的 Bedrock 专属属性：Blender 里没有原生载体（inflate 是
-        # Bedrock 概念、可见性 Blender 有但在别处），存对象自定义属性并在
-        # 这里给入口——否则这些字段用户根本改不到，正向同步等于摆设。
+        # 活动 cube 的 Bedrock 专属属性：inflate 在 Blender 里没有原生载体，
+        # 存对象自定义属性并在这里给入口——否则用户根本改不到，正向同步等于
+        # 摆设。可见性不设面板开关：直接用 Blender 原生隐藏（按 H / Outliner
+        # 眼睛 / 显示器图标），保持原生交互（用户 2026-08-16 决策）。
         obj = getattr(context, "object", None)
         if obj is not None and getattr(obj, "type", None) == 'MESH':
             box = layout.box()
             box.label(text=f"cube 属性: {obj.name}", icon='MESH_CUBE')
             box.operator("blockblend.set_inflate", text="设置 inflate", icon='MOD_OFFSET')
             box.label(text=f"inflate: {float(obj.get('blockblend_inflate', 0.0)):g} px")
-            box.prop(obj, "hide_viewport", text="隐藏（同步为 BB 不可见）")
 
 
 class BlockBlendStartOperator(bpy.types.Operator):

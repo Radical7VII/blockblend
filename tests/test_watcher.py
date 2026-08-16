@@ -640,3 +640,147 @@ def test_start_send_real_thread_delivers_payload_and_clears_sending(fake_bpy):
     assert watcher._sending is False, "_sending 未清 → 后续推送会被永久跳过"
     assert watcher._last_acked_fp == "fp-full", "成功后 ack 基线前移"
     assert watcher._sent_fps == {"b:b1": "fp1"}, "成功后增量基线前移"
+
+
+# ── 可见性轮询（2026-08-16）───────────────────────────────────────────
+# 按 H / Outliner 眼睛 / 显示器图标隐藏都是 view layer / UI 状态，**不产生
+# depsgraph 更新**，_on_depsgraph_update 收不到 → 隐藏/显示永不触发同步。
+# watcher 只能靠常驻轮询补这个盲区；下面用例验证轮询判据与触发行为。
+
+
+class _FakeVisObj:
+    """最小 mesh 桩：轮询只需 type/blockblend_id/name 与可见性判据。"""
+
+    def __init__(self, name, bid, hidden=False):
+        self.name = name
+        self.type = 'MESH'
+        self.blockblend_id = bid
+        self.hide_viewport = hidden
+        self.hide_get = lambda: False
+
+
+def _vis_scene(*objs):
+    scene = mock.MagicMock()
+    scene.objects = list(objs)
+    return scene
+
+
+def test_visibility_sig_tracks_native_hide(fake_bpy):
+    """可见性快照随 Blender 原生隐藏变化（按 H 的 hide_get / 显示器图标）。"""
+    from blender_addon import watcher
+    c = _FakeVisObj("C", "c1", hidden=False)
+    scene = _vis_scene(c, _FakeVisObj("D", "c2", hidden=True))
+    sig1 = watcher._visibility_sig(scene)
+    # 按 H 隐藏（hide_get）→ 快照必须变
+    c.hide_get = lambda: True
+    sig2 = watcher._visibility_sig(scene)
+    assert sig1 != sig2, "hide_get 变化必须反映到快照"
+    # 显示器图标（hide_viewport）→ 同样
+    c.hide_get = lambda: False
+    c.hide_viewport = True
+    assert watcher._visibility_sig(scene) != sig1, "hide_viewport 变化必须反映到快照"
+    # 恢复可见 → 快照回到基线
+    c.hide_viewport = False
+    assert watcher._visibility_sig(scene) == sig1
+
+
+def test_visibility_sig_only_meshes(fake_bpy):
+    """bone(EMPTY) 不进可见性快照：协议不输出 bone visibility，漏掉也不丢同步。"""
+    from blender_addon import watcher
+    e = _FakeVisObj("E", "e1", hidden=True)
+    e.type = 'EMPTY'
+    m = _FakeVisObj("M", "m1", hidden=False)
+    sig = watcher._visibility_sig(_vis_scene(e, m))
+    assert sig == (("m1", True),), "EMPTY 不应进快照"
+
+
+def test_vis_poll_triggers_dirty_on_hide_change(fake_bpy):
+    """可见性变化 → 置 _dirty 并调度防抖 timer（隐藏同步的核心触发）。"""
+    from blender_addon import watcher
+    scene = _vis_scene(_FakeVisObj("C", "c1", hidden=False))
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    watcher._last_vis_sig = watcher._visibility_sig(scene)  # 基线
+    watcher._dirty = False
+    watcher._timer = None
+    registered = []
+    with mock.patch.object(watcher, "_debounce_ms", return_value=500), \
+            mock.patch.object(
+                watcher.bpy.app.timers, "register",
+                side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        assert watcher._on_vis_poll() == watcher._VIS_POLL_INTERVAL, "轮询常驻"
+    assert watcher._dirty is False, "无变化不触发"
+    assert registered == [], "无变化不调度防抖"
+
+    scene.objects[0].hide_viewport = True  # Blender 原生隐藏
+    with mock.patch.object(watcher, "_debounce_ms", return_value=500), \
+            mock.patch.object(
+                watcher.bpy.app.timers, "register",
+                side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        assert watcher._on_vis_poll() == watcher._VIS_POLL_INTERVAL
+    assert watcher._dirty is True, "可见性变化必须置脏"
+    assert watcher._timer_callback in registered, "必须调度防抖发送"
+
+    # 再次轮询（无新变化）→ 不再重复置脏（防抖 timer 已排，无需重复注册）
+    watcher._dirty = False
+    registered.clear()
+    with mock.patch.object(watcher, "_debounce_ms", return_value=500), \
+            mock.patch.object(
+                watcher.bpy.app.timers, "register",
+                side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        watcher._on_vis_poll()
+    assert watcher._dirty is False, "无新变化不重复触发"
+
+
+def test_vis_poll_idles_when_disabled(fake_bpy):
+    """停止时轮询空转：不置脏、不更新基线（开启后首轮内容与 sync_now 全量
+    一致，被回声判定吞掉，不会多推）。"""
+    from blender_addon import watcher
+    scene = _vis_scene(_FakeVisObj("C", "c1", hidden=False))
+    scene.blockblend_enabled = False
+    watcher.bpy.context.scene = scene
+    watcher._last_vis_sig = ()
+    watcher._dirty = False
+    assert watcher._on_vis_poll() == watcher._VIS_POLL_INTERVAL
+    assert watcher._dirty is False, "停止时不得触发同步"
+    assert watcher._last_vis_sig == (), "空转不得更新基线"
+
+
+def test_depsgraph_update_still_marks_dirty(fake_bpy):
+    """depsgraph 变更仍走置脏调度（_mark_dirty 重构不回归）。"""
+    from blender_addon import watcher
+    scene = _vis_scene(_FakeVisObj("C", "c1"))
+    scene.blockblend_enabled = True
+    watcher._dirty = False
+    watcher._timer = None
+    registered = []
+    with mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
+            mock.patch.object(watcher, "_has_relevant_change", return_value=True), \
+            mock.patch.object(watcher, "_debounce_ms", return_value=500), \
+            mock.patch.object(
+                watcher.bpy.app.timers, "register",
+                side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        watcher._on_depsgraph_update(scene, mock.MagicMock())
+    assert watcher._dirty is True
+    assert watcher._timer_callback in registered, "depsgraph 变更仍要调度防抖"
+
+
+def test_register_unregister_manage_vis_poll(fake_bpy):
+    """register 启动可见性轮询、unregister 停止（生命周期对称，防泄漏）。"""
+    from blender_addon import watcher
+    watcher.bpy.app.handlers.depsgraph_update_post = []
+    watcher._vis_timer = None
+    registered = []
+    with mock.patch.object(
+            watcher.bpy.app.timers, "register",
+            side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        watcher.register()
+    assert watcher._on_vis_poll in registered, "register 必须启动轮询"
+    assert watcher._vis_timer is not None
+    vis_timer = watcher._vis_timer  # unregister 会把它置 None，断言前先取引用
+
+    with mock.patch.object(watcher.bpy.app.timers, "unregister") as unreg:
+        watcher.unregister()
+    unreg.assert_any_call(vis_timer), "unregister 必须停止轮询"
+    assert watcher._vis_timer is None, "轮询 timer 已清"
+    assert watcher._last_vis_sig == (), "基线已重置"
