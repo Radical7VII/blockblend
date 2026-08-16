@@ -130,9 +130,33 @@ class FakeMatrix:
         obj._m = [list(r) for r in rows]
         return obj
     def __matmul__(self, other):
-        return FakeMatrix._from_rows(_matmul(self._m, other._m))
+        if isinstance(other, FakeMatrix):
+            return FakeMatrix._from_rows(_matmul(self._m, other._m))
+        # 列向量 (x,y,z)：仅用旋转部分（左上 3x3），与 mathutils 一致
+        # （rot-only 矩阵平移为 0，有无 w 分量结果相同）。
+        m = self._m
+        return (
+            m[0][0] * other[0] + m[0][1] * other[1] + m[0][2] * other[2],
+            m[1][0] * other[0] + m[1][1] * other[1] + m[1][2] * other[2],
+            m[2][0] * other[0] + m[2][1] * other[1] + m[2][2] * other[2],
+        )
     def inverted(self):
         return FakeMatrix._from_rows(_invert4(self._m))
+    def decompose(self):
+        """模拟 mathutils.Matrix.decompose() → (loc, rot, scale)。
+
+        缩放 = 左上 3x3 各列范数（与 to_scale 同口径）；rot = 每列除以其
+        范数的纯旋转矩阵（0 缩放列保持 0——退化输入，mathutils 同崩）。
+        serializer._apply_rot_inv 用它取**旋转部分的逆**（不除缩放）。
+        """
+        loc = self.to_translation()
+        s = self.to_scale()
+        m = self._m
+        rot = [[0.0] * 4 for _ in range(4)]
+        for j in range(3):
+            for i in range(3):
+                rot[i][j] = m[i][j] / s[j] if s[j] else m[i][j]
+        return (loc, FakeMatrix._from_rows(rot), s)
     def __getitem__(self, row):
         # mathutils Matrix 支持 m[row][col] 索引
         return self._m[row]
@@ -387,6 +411,62 @@ def test_serialize_cube_origin_fallback_without_bbox():
     c = serialize_scene(scene, scale=1.0)["cubes"][0]
     assert c["pivot"] == [-4.0, 0.0, 0.0]  # to_bb_vec(4,0,0)
     assert c["origin"] == [-5.0, -1.0, -1.0]  # pivot − size/2
+
+
+def test_child_cube_pivot_scales_with_parent_empty():
+    """父 Empty 缩放 2 倍：子 cube 的 pivot/origin 随父缩放移动（绕父原点）。
+
+    回归（2026-08-16，用户实测「BL 缩放 empty，BB 里 cube 各自沿自己中心
+    缩放」）：Blender 标准 parent 下子世界位置 = 父世界 + S_parent·R·p_local，
+    缩放 empty 时子**位置**也随缩放移动。BB/Bedrock 的 bone 没有 scale 字段，
+    父缩放必须烘进子几何——pivot 保留父缩放（= 世界位置，这里 (2,0,0)），
+    size 走 dimensions 已含父缩放。旧实现 `_apply_rot_inv` 用完整逆矩阵的
+    左上 3x3（S⁻¹·R⁻¹），把父缩放消掉 → pivot 停在未缩放局部位置 (−1,0,0)，
+    只剩尺寸缩放 → cube 沿自己中心缩放。
+    """
+    s = 2.0
+    parent = FakeObj("Body", "uE", 'EMPTY',
+                     FakeMatrix((0.0, 0.0, 0.0), scale_xyz=(s, s, s)))
+    # 子局部 (1,0,0)、2m 立方，父缩放 2 → 世界平移 (2,0,0)、dims 4
+    cube_world = (FakeMatrix((0.0, 0.0, 0.0), scale_xyz=(s, s, s))
+                  @ FakeMatrix((1.0, 0.0, 0.0)))
+    cube = FakeObj("Head", "uC", 'MESH', cube_world, dims=(4.0, 4.0, 4.0),
+                   parent=parent, bound_box=_unit_bbox())
+    cp = serialize_scene({"objects": [parent, cube], "name": "x"},
+                         scale=1.0)["cubes"][0]
+    # 世界 (2,0,0) → 映射 [-x,z,y] → [-2,0,0]（不是未缩放的局部 (−1,0,0)）
+    assert abs(cp["pivot"][0] - (-2.0)) < 1e-6, \
+        f"pivot[0] 应 -2.0（父缩放后的世界位置），实际 {cp['pivot'][0]}"
+    assert abs(cp["pivot"][1]) < 1e-6
+    assert abs(cp["pivot"][2]) < 1e-6
+    assert cp["size"] == [4.0, 4.0, 4.0]           # dimensions 含父缩放
+    assert cp["origin"] == [-4.0, -2.0, -2.0]      # pivot − size/2（中心 pivot）
+    # 不变量：盒子中心 == pivot（缩放绕父原点，不绕自己中心）
+    center = [cp["origin"][i] + cp["size"][i] / 2.0 for i in range(3)]
+    assert all(abs(center[i] - cp["pivot"][i]) < 1e-9 for i in range(3))
+
+
+def test_child_empty_bone_pivot_scales_with_parent():
+    """嵌套 Empty：子 bone 的 pivot 同样随父 Empty 缩放移动。
+
+    与 cube 同一条 `_model_position` 递归路径——只修 cube 不修 bone 会
+    出现「cube 位置对、bone 对不上」的层级错位。
+    """
+    s = 2.0
+    parent = FakeObj("Root", "uE1", 'EMPTY',
+                     FakeMatrix((0.0, 0.0, 0.0), scale_xyz=(s, s, s)))
+    child_world = (FakeMatrix((0.0, 0.0, 0.0), scale_xyz=(s, s, s))
+                   @ FakeMatrix((1.0, 0.0, 0.0)))
+    child = FakeObj("Arm", "uE2", 'EMPTY', child_world, parent=parent)
+    bones = {b["name"]: b
+             for b in serialize_scene({"objects": [parent, child],
+                                       "name": "x"}, scale=1.0)["bones"]}
+    arm = bones["Arm"]
+    assert arm["parent"] == "uE1"
+    assert abs(arm["pivot"][0] - (-2.0)) < 1e-6, \
+        f"bone pivot[0] 应 -2.0，实际 {arm['pivot'][0]}"
+    assert abs(arm["pivot"][1]) < 1e-6
+    assert abs(arm["pivot"][2]) < 1e-6
 
 
 def test_geom_cache_key_includes_max_cubes(monkeypatch):

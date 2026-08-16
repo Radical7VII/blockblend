@@ -238,17 +238,31 @@ def _local_matrix_parts(obj: Any, ancestor: Any):
 
 
 def _apply_rot_inv(vec: Any, matrix: Any):
-    """用 matrix 旋转部分的逆作用于向量 vec（忽略平移）。
+    """用 matrix **旋转部分**的逆作用于向量 vec（忽略平移，**不除缩放**）。
 
-    mathutils Matrix 索引为 [row][col]，左上 3x3 为旋转。
-    取 matrix.inverted() 的旋转部分（前 3 行前 3 列）乘以 vec。
+    父 Empty 有 scale 时，子世界位置差 = S_parent·R_parent·p_local（Blender
+    标准 parent：子位置随父缩放移动）。BB/Bedrock 的 bone 没有 scale 字段，
+    父缩放必须烘进子几何——位置差只反旋转不除缩放（R⁻¹·(S·R·p) = s·p），
+    否则子 pivot 不随父缩放移动、只剩尺寸缩放：BL 缩放 empty，BB 里 cube
+    各自沿自己中心缩放（用户实测，2026-08-16）。
+
+    实现：matrix.decompose() → (loc, rot_quat, scale)，取 rot_quat 的逆。
+    **不能用** matrix.inverted() 的左上 3x3：那是 S⁻¹·R⁻¹，把父缩放一起
+    消掉（旧实现即此，缩放 empty 时 pivot 纹丝不动）。
     """
-    inv = matrix.inverted()
-    x = float(vec[0]); y = float(vec[1]); z = float(vec[2])
-    nx = inv[0][0] * x + inv[0][1] * y + inv[0][2] * z
-    ny = inv[1][0] * x + inv[1][1] * y + inv[1][2] * z
-    nz = inv[2][0] * x + inv[2][1] * y + inv[2][2] * z
-    return (nx, ny, nz)
+    try:
+        _, quat, _ = matrix.decompose()
+        v = quat.inverted() @ vec
+        return (float(v[0]), float(v[1]), float(v[2]))
+    except Exception:
+        # 回退：旧路径（含缩放除法）。仅离线 fake/异常矩阵；
+        # 真实 bpy 恒走 decompose。
+        inv = matrix.inverted()
+        x = float(vec[0]); y = float(vec[1]); z = float(vec[2])
+        nx = inv[0][0] * x + inv[0][1] * y + inv[0][2] * z
+        ny = inv[1][0] * x + inv[1][1] * y + inv[1][2] * z
+        nz = inv[2][0] * x + inv[2][1] * y + inv[2][2] * z
+        return (nx, ny, nz)
 
 
 def _local_matrix_scale(obj: Any, ancestor: Any):
