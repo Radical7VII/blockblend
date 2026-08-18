@@ -776,12 +776,12 @@ def test_vis_poll_idles_when_disabled(fake_bpy):
     assert watcher._last_vis_sig == (), "空转不得更新基线"
 
 
-def test_mark_dirty_always_schedules_with_confirm(fake_bpy):
-    """变换确认同步开启时 _mark_dirty 仍调度防抖（非变换编辑不被阻塞）。
+def test_mark_dirty_lazy_skips_schedule_false_debounces(fake_bpy):
+    """懒同步勾选：_mark_dirty 只标 dirty + 记编辑时刻，不调度防抖 timer。
 
-    2026-08-18 定稿：复选框只控制变换确认即时 flush；非变换编辑（属性/
-    增删/动画）是点击类操作不卡，仍按防抖自动推——否则删对象/改属性在
-    默认勾选下永不自动同步。
+    2026-08-18 定稿：懒同步 = 编辑不自动推（等变换确认/静止兜底），否则
+    「没区别」——上一版 _mark_dirty 仍调度导致勾选后松手 500ms 照样推。
+    取消勾选：恢复防抖调度。
     """
     from blender_addon import watcher
     scene = _vis_scene(_FakeVisObj("C", "c1"))
@@ -796,8 +796,21 @@ def test_mark_dirty_always_schedules_with_confirm(fake_bpy):
                 watcher.bpy.app.timers, "register",
                 side_effect=lambda cb, **kw: registered.append(cb) or object()):
         watcher._mark_dirty()
-    assert watcher._dirty is True
-    assert watcher._timer_callback in registered, "非变换编辑仍按防抖推"
+    assert watcher._dirty is True, "编辑标脏"
+    assert registered == [], "懒同步不调度防抖 timer"
+    assert watcher._last_edit_time > 0, "记录编辑时刻（静止兜底用）"
+
+    # 取消勾选 → 恢复防抖
+    scene.blockblend_lazy_sync = False
+    watcher._dirty = False
+    watcher._timer = None
+    registered.clear()
+    with mock.patch.object(watcher, "_debounce_ms", return_value=500), \
+            mock.patch.object(
+                watcher.bpy.app.timers, "register",
+                side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        watcher._mark_dirty()
+    assert watcher._timer_callback in registered, "取消勾选恢复防抖调度"
 
 
 def test_transform_confirm_flushes_on_left_click(fake_bpy):
@@ -849,6 +862,37 @@ def test_transform_confirm_flushes_on_left_click(fake_bpy):
                            side_effect=lambda: flushed.append(1)):
         watcher._check_transform_confirm()
     assert flushed == [1], "复选框关闭不做确认即时 flush"
+
+
+def test_lazy_stall_fallback_flushes(fake_bpy):
+    """懒同步静止兜底：编辑停止 _LAZY_STALL_MS 后自动 flush。
+
+    active_operator 检测不可靠（Blender API 返回最后执行的 operator），
+    静止兜底保证懒同步下编辑不会永不推（2026-08-18）。拖拽中持续重置
+    编辑时刻 → 不触发。
+    """
+    from blender_addon import watcher
+    scene = _vis_scene(_FakeVisObj("C", "c1"))
+    scene.blockblend_lazy_sync = True
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    watcher._dirty = True
+    watcher._last_edit_time = time.time() - 4.0  # 静止超过 3s
+    watcher._last_active_op = None
+    flushed = []
+    with mock.patch.object(watcher, "flush_pending",
+                           side_effect=lambda: flushed.append(1)):
+        watcher._on_vis_poll()
+    assert flushed == [1], "编辑静止超时自动推"
+
+    # 拖拽中（编辑时刻新）→ 不推
+    watcher._dirty = True
+    watcher._last_edit_time = time.time()
+    flushed.clear()
+    with mock.patch.object(watcher, "flush_pending",
+                           side_effect=lambda: flushed.append(1)):
+        watcher._on_vis_poll()
+    assert flushed == [], "拖拽中不推"
 
 
 def test_flush_pending_immediate_push(fake_bpy):

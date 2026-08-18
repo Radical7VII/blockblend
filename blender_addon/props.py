@@ -76,8 +76,8 @@ def register():
         update=_on_enabled_changed,
     )
     bpy.types.Scene.blockblend_lazy_sync = bpy.props.BoolProperty(
-        name="变换确认同步", default=True,
-        description="勾选（默认）：拖拽变换左键确认（或 Enter）后立即同步到 Blockbench，拖拽过程中不推送（不卡）；右键取消位置已回滚不推。非变换编辑（属性/增删/动画）仍按防抖自动同步。取消勾选 = 全部按防抖自动同步（无确认即时）",
+        name="懒同步", default=True,
+        description="勾选（默认）：编辑不自动推送——拖拽变换左键确认（或 Enter）后立即同步，或编辑停止后自动同步；拖拽过程不推送（不卡）。取消勾选 = 全部按防抖自动同步",
         update=_on_lazy_sync_changed,
     )
     # 偏好设置（Preferences > Add-ons > BlockBlend）

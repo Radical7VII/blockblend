@@ -6,6 +6,7 @@
 """
 import bpy
 import threading
+import time
 import traceback
 from datetime import datetime
 from typing import Dict
@@ -229,14 +230,20 @@ def _mark_dirty():
     （**拖拽进行中**）→ BB 端反复 apply → 明显卡顿。现在重置：松手静默
     `_debounce_ms` 后推一次（拖拽中不推）。
 
-    「变换确认同步」（`blockblend_lazy_sync`，默认开）不在这里分支：非变换
-    编辑（属性/增删/动画）是点击类操作不卡，仍按防抖推；变换拖拽由
-    `_check_transform_confirm` 在左键确认时**立即** flush（取消已回滚 → 回声
-    跳过）。这样默认体验 = 拖拽左键确认即同步，且删对象/改属性不被阻塞。
+    懒同步（`blockblend_lazy_sync`，默认勾选）：只标 dirty + 记录编辑时刻，
+    **不调度防抖 timer**（编辑不自动推）——靠 `_on_vis_poll` 的变换确认
+    检测（active_operator 非空→空，尽力）或**静止兜底**（编辑停止
+    `_LAZY_STALL_MS` 后自动推，保证不卡死）。拖拽中持续重置编辑时刻 →
+    静止兜底不触发；左键确认后静止 → 推。取消勾选 = 防抖自动推。
     """
-    global _dirty, _timer
+    global _dirty, _timer, _last_edit_time
     _dirty = True
+    _last_edit_time = time.time()
+    scene = bpy.context.scene
+    lazy = bool(getattr(scene, "blockblend_lazy_sync", True)) if scene else False
     _clear_timer()
+    if lazy:
+        return
     delay = max(0.001, _debounce_ms() / 1000.0)
     _timer = bpy.app.timers.register(_timer_callback, first_interval=delay)
 
@@ -322,7 +329,8 @@ def _on_vis_poll():
     常规防抖+发送链路（序列化/指纹/回声判定全部复用）。返回下次间隔
     保持常驻。enabled=False 时空转（不更新基线：开启后首轮对比旧基线
     若触发，内容与 sync_now 全量一致，被回声判定吞掉，无多余推送）。
-    变换确认检测（_check_transform_confirm）复用本轮询，不新增 timer。
+    变换确认检测（_check_transform_confirm）与懒同步静止兜底复用本轮询，
+    不新增 timer。
     """
     global _vis_timer, _last_vis_sig
     scene = bpy.context.scene
@@ -332,12 +340,25 @@ def _on_vis_poll():
     if not scene.blockblend_enabled:
         return _VIS_POLL_INTERVAL
     _check_transform_confirm()
+    # 懒同步静止兜底：编辑已停止 _LAZY_STALL_MS（左键确认/松手后静止）→ 自动推
+    if (_dirty and getattr(scene, "blockblend_lazy_sync", True)
+            and time.time() - _last_edit_time > _LAZY_STALL_MS / 1000.0):
+        debuglog.log("[BL→BB] 懒同步：编辑静止，推送挂起编辑")
+        flush_pending()
     sig = _visibility_sig(scene)
     if sig != _last_vis_sig:
         _last_vis_sig = sig
         _mark_dirty()
     return _VIS_POLL_INTERVAL
 
+
+# 懒同步（2026-08-18）：上次编辑时刻（_mark_dirty 记录）——静止兜底用。
+# active_operator 检测不可靠（Blender API 返回「最后执行的 operator」而非
+# 当前 modal 状态，社区确认），懒同步必须有「编辑静止 N ms 自动推」兜底，
+# 否则可能永不推。
+_last_edit_time: float = 0.0
+# 懒同步静止兜底：编辑停止后自动推（拖拽中持续重置 _last_edit_time 不触发）
+_LAZY_STALL_MS = 3000
 
 # 懒同步：上次轮询时的 active_operator（变换 modal 进行中非空，结束变空）
 _last_active_op: str | None = None
