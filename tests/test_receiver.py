@@ -520,7 +520,33 @@ def test_pull_operator_acks_fingerprint_after_apply():
             op.report = lambda *a, **k: None
             ctx = types.SimpleNamespace(scene=_FakeScene())
             assert op.execute(ctx) == {'FINISHED'}
-            ack.assert_called_once_with()
+            ack.assert_called_once()
+            assert ack.call_args.args, "ack_fingerprint 应传 payload（精确确认 apply 对象）"
+
+
+def test_pull_operator_auto_enables_realtime():
+    """拉取成功后自动开启 BL→BB 实时同步（否则用户后续编辑不推送）。
+
+    回归（2026-08-18）：手动「同步到 Blender」只拉取不开启 enabled，watcher
+    的 depsgraph 推送依赖它 → 用户拉取后编辑模型 BB 不动。置 True 触发
+    props 回调 sync_now 全量对齐。已开启时值不变不重复推送。
+    """
+    with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
+        ui = mods["ui"]
+        client = mock.MagicMock()
+        client.get_snapshot.return_value = (_payload(), None)
+        with mock.patch('blender_addon.client.SyncClient.shared',
+                        return_value=client), \
+                mock.patch('blender_addon.importer.apply_snapshot',
+                           return_value=_APPLY_OK), \
+                mock.patch('blender_addon.watcher.ack_fingerprint'):
+            op = ui.BlockBlendPullOperator()
+            op.report = lambda *a, **k: None
+            scene = _FakeScene()
+            scene.blockblend_enabled = False
+            ctx = types.SimpleNamespace(scene=scene)
+            assert op.execute(ctx) == {'FINISHED'}
+            assert scene.blockblend_enabled is True, "拉取后自动开启实时同步"
 
 
 def test_pull_operator_does_not_ack_on_fetch_failure():

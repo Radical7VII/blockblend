@@ -244,12 +244,20 @@ class BlockBlendPullOperator(bpy.types.Operator):
         # 会把刚拉下来的快照原样推回 BB（一次冗余回声往返）。
         # 延迟 import：watcher 顶层拉 bpy，且与 ui 互为调用方，避免循环依赖。
         from . import watcher
-        watcher.ack_fingerprint()
+        watcher.ack_fingerprint(payload)
         scene.blockblend_status = "已连接"
         scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
         scene.blockblend_last_error = "; ".join(warnings) if warnings else ""
+        # 手动拉取后自动开启 BL→BB 实时同步：不开启的话用户后续编辑不推送
+        #（watcher 的 depsgraph 推送依赖 blockblend_enabled）。置 True 触发
+        # props 回调 sync_now 全量对齐一次（BB 端按 id 幂等更新，不重复——
+        # 拉取内容 id = BB 节点 uuid）。已开启时值不变不重复推送。
+        was_enabled = scene.blockblend_enabled
+        if not was_enabled:
+            scene.blockblend_enabled = True
         summary = (f"已同步: bones {stats['bones']}, cubes {stats['cubes']}, "
-                   f"动画 {stats['animations']}, 删除 {stats['deleted']}")
+                   f"动画 {stats['animations']}, 删除 {stats['deleted']}"
+                   + ("；已开启实时同步" if not was_enabled else ""))
         self.report({'INFO'}, summary)
         return {'FINISHED'}
 
