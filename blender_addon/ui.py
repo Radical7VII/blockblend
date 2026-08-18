@@ -249,15 +249,18 @@ class BlockBlendPullOperator(bpy.types.Operator):
         scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
         scene.blockblend_last_error = "; ".join(warnings) if warnings else ""
         # 手动拉取后自动开启 BL→BB 实时同步：不开启的话用户后续编辑不推送
-        #（watcher 的 depsgraph 推送依赖 blockblend_enabled）。置 True 触发
-        # props 回调 sync_now 全量对齐一次（BB 端按 id 幂等更新，不重复——
-        # 拉取内容 id = BB 节点 uuid）。已开启时值不变不重复推送。
+        #（watcher 的 depsgraph 推送依赖 blockblend_enabled）。**不立即推全量**
+        #（设 _suppress_next_sync）：拉取刚把 BB 内容应用到 BL，立即 sync_now
+        # 会把 BL 的表示覆盖回 BB 导致错位（用户实测，2026-08-18）。用户后续
+        # 编辑走 depsgraph 增量推（拉取后 BL 值 = BB 内容，增量一致不错位）。
         was_enabled = scene.blockblend_enabled
         if not was_enabled:
-            scene.blockblend_enabled = True
+            watcher._suppress_next_sync = True
+            scene.blockblend_enabled = True  # props 回调同步消费标志并跳过 sync_now
+            watcher._suppress_next_sync = False  # 兜底：无回调环境（测试桩）也复位
         summary = (f"已同步: bones {stats['bones']}, cubes {stats['cubes']}, "
                    f"动画 {stats['animations']}, 删除 {stats['deleted']}"
-                   + ("；已开启实时同步" if not was_enabled else ""))
+                   + ("；已开启实时同步（编辑时推送）" if not was_enabled else ""))
         self.report({'INFO'}, summary)
         return {'FINISHED'}
 

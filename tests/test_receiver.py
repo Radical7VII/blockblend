@@ -547,6 +547,9 @@ def test_pull_operator_auto_enables_realtime():
             ctx = types.SimpleNamespace(scene=scene)
             assert op.execute(ctx) == {'FINISHED'}
             assert scene.blockblend_enabled is True, "拉取后自动开启实时同步"
+            watcher_mod = sys.modules['blender_addon.watcher']
+            assert watcher_mod._suppress_next_sync is False, \
+                "抑制标志必须被消费/复位，不得残留（否则后续开启同步不推送全量）"
 
 
 def test_pull_operator_does_not_ack_on_fetch_failure():

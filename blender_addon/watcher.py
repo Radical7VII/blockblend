@@ -16,6 +16,9 @@ from . import debuglog
 
 _timer = None
 _dirty = False
+# 拉取后抑制首次 sync_now（2026-08-18）：PullOperator 置 enabled 前设 True，
+# props 回调跳过全量推——拉取刚应用 BB 内容，立即推回会覆盖 BB 导致错位。
+_suppress_next_sync = False
 _retry_attempt = 0
 _retry_timer = None
 # 是否有发送线程在途（主线程读写；子线程不碰）。全量快照幂等，

@@ -43,10 +43,19 @@ def _on_enabled_changed(self, context):
     自动同步只响应场景变更；首次开启时场景无变更，若不主动推送
     则 Blockbench 端保持空白（原「立即同步」按钮的职责）。延迟到
     timer 执行，避免在属性赋值栈里做重活。
+
+    2026-08-18：手动拉取后自动开启（PullOperator 置 True）时抑制全量推——
+    拉取刚把 BB 内容应用到 BL，立即推全量会把 BL 的表示（坐标/欧拉数值
+    可能语义不同）覆盖回 BB 导致错位。用户后续编辑走 depsgraph 增量推，
+    值一致（拉取后 BL = BB 内容）。PullOperator 置 True 前设
+    _suppress_next_sync。
     """
     if not self.blockblend_enabled:
         return
     from . import watcher
+    if watcher._suppress_next_sync:
+        watcher._suppress_next_sync = False
+        return
     bpy.app.timers.register(watcher.sync_now, first_interval=0)
 
 
