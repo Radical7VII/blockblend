@@ -134,6 +134,24 @@ class BlockBlendPanel(bpy.types.Panel):
         row = layout.row(align=True)
         row.operator("blockblend.pull", text="同步到 Blender", icon='IMPORT')
 
+        # 懒同步模式：开启后编辑不自动推送（避免拖拽过程卡顿），拖拽变换
+        # 左键确认后自动推，或点「确认同步」手动推。dirty 保留时面板提示。
+        row = layout.row(align=True)
+        row.prop(scene, "blockblend_lazy_sync", text="懒同步", icon='TIME')
+        sub = row.row(align=True)
+        sub.enabled = scene.blockblend_lazy_sync and scene.blockblend_enabled
+        sub.operator("blockblend.confirm", text="确认同步", icon='CHECKMARK')
+        if scene.blockblend_lazy_sync:
+            try:
+                from . import watcher
+                has_pending = watcher._dirty
+            except Exception:
+                has_pending = False
+            if has_pending:
+                box = layout.box()
+                box.label(text="有未同步修改", icon='ERROR')
+                box.label(text="拖拽变换后左键确认，或点「确认同步」推送")
+
         # 连接：端口在偏好设置
         # 动画时间映射：帧号直映（默认）/ 时间归一化
         layout.prop(scene, "blockblend_time_mode")
@@ -396,10 +414,26 @@ class BlockBlendInflateOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class BlockBlendConfirmOperator(bpy.types.Operator):
+    """懒同步模式下手动推送挂起的编辑（变换确认会自动推，此按钮兜底）。"""
+    bl_idname = "blockblend.confirm"
+    bl_label = "确认同步"
+
+    def execute(self, context):
+        from . import watcher
+        if not context.scene.blockblend_enabled:
+            self.report({'ERROR'}, "请先开启同步")
+            return {'CANCELLED'}
+        watcher.flush_pending()
+        self.report({'INFO'}, "已推送挂起修改")
+        return {'FINISHED'}
+
+
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendValidateOperator,
             BlockBlendSnapOperator, BlockBlendTexClosestOperator,
-            BlockBlendInflateOperator, BlockBlendPanel)
+            BlockBlendInflateOperator, BlockBlendConfirmOperator,
+            BlockBlendPanel)
 
 
 def register():

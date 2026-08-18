@@ -689,6 +689,9 @@ class _FakeVisObj:
 def _vis_scene(*objs):
     scene = mock.MagicMock()
     scene.objects = list(objs)
+    # MagicMock 属性访问返回 truthy；必须显式关掉懒同步，否则 _mark_dirty
+    # 误判懒同步分支不调度防抖（2026-08-18）。
+    scene.blockblend_lazy_sync = False
     return scene
 
 
@@ -773,11 +776,95 @@ def test_vis_poll_idles_when_disabled(fake_bpy):
     assert watcher._last_vis_sig == (), "空转不得更新基线"
 
 
+def test_mark_dirty_lazy_mode_does_not_schedule(fake_bpy):
+    """懒同步开启：_mark_dirty 只置脏不调度防抖 timer（编辑不自动推）。
+
+    回归（2026-08-18）：MagicMock scene 的 lazy_sync 属性 truthy 会让普通
+    路径误走懒同步分支——_vis_scene 已显式关掉。这里验证懒同步真正不调度。
+    """
+    from blender_addon import watcher
+    scene = _vis_scene(_FakeVisObj("C", "c1"))
+    scene.blockblend_lazy_sync = True
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    watcher._dirty = False
+    watcher._timer = None
+    registered = []
+    with mock.patch.object(watcher, "_debounce_ms", return_value=500), \
+            mock.patch.object(
+                watcher.bpy.app.timers, "register",
+                side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        watcher._mark_dirty()
+    assert watcher._dirty is True, "编辑仍要标脏（面板提示）"
+    assert registered == [], "懒同步不调度防抖 timer"
+    assert watcher._timer is None
+
+
+def test_lazy_confirm_flushes_on_transform_end(fake_bpy):
+    """懒同步：active_operator 非空→空（变换左键确认）且有 dirty → flush。"""
+    from blender_addon import watcher
+    scene = _vis_scene(_FakeVisObj("C", "c1"))
+    scene.blockblend_lazy_sync = True
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    watcher._dirty = True
+    watcher._last_active_op = None
+    flushed = []
+
+    # 变换进行中：active_operator 非空 → 不推
+    op = mock.MagicMock()
+    op.bl_idname = "TRANSFORM_OT_translate"
+    watcher.bpy.context.active_operator = op
+    with mock.patch.object(watcher, "flush_pending",
+                           side_effect=lambda: flushed.append(1)):
+        watcher._check_lazy_confirm()
+    assert flushed == [], "变换进行中不推送"
+    assert watcher._last_active_op == "TRANSFORM_OT_translate"
+
+    # 变换结束（左键确认）：active_operator 变空 + dirty → 推送
+    watcher.bpy.context.active_operator = None
+    with mock.patch.object(watcher, "flush_pending",
+                           side_effect=lambda: flushed.append(1)):
+        watcher._check_lazy_confirm()
+    assert flushed == [1], "变换确认后推送挂起编辑"
+    assert watcher._last_active_op is None
+
+    # 无 dirty（确认但没编辑）→ 不推
+    watcher._dirty = False
+    watcher._last_active_op = "TRANSFORM_OT_translate"
+    watcher.bpy.context.active_operator = None
+    with mock.patch.object(watcher, "flush_pending",
+                           side_effect=lambda: flushed.append(1)):
+        watcher._check_lazy_confirm()
+    assert flushed == [1], "无编辑不推"
+
+
+def test_flush_pending_immediate_push(fake_bpy):
+    """flush_pending 立即序列化+发送（不依赖防抖 timer），发送后清脏。"""
+    from blender_addon import watcher
+    watcher._dirty = True
+    watcher._timer = None
+    watcher._sending = False
+    watcher._last_acked_fp = "other-fp"
+    watcher._sent_fps = None
+    watcher._sent_fps_scene_id = None
+    with mock.patch.object(watcher, "_serialize", return_value=PAYLOAD), \
+            mock.patch.object(watcher, "_debounce_ms", return_value=500), \
+            mock.patch.object(watcher, "payload_fingerprint",
+                              return_value="fp-new"), \
+            mock.patch.object(watcher, "_start_send",
+                              return_value=True) as send:
+        watcher.flush_pending()
+    send.assert_called_once()
+    assert watcher._dirty is False, "发送成功清脏"
+
+
 def test_depsgraph_update_still_marks_dirty(fake_bpy):
     """depsgraph 变更仍走置脏调度（_mark_dirty 重构不回归）。"""
     from blender_addon import watcher
     scene = _vis_scene(_FakeVisObj("C", "c1"))
     scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene  # _mark_dirty 读 context.scene（非参数）
     watcher._dirty = False
     watcher._timer = None
     registered = []

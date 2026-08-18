@@ -59,11 +59,26 @@ def _on_enabled_changed(self, context):
     bpy.app.timers.register(watcher.sync_now, first_interval=0)
 
 
+def _on_lazy_sync_changed(self, context):
+    """开启懒同步：取消挂起防抖 timer（编辑改由变换确认/按钮触发推送）。
+
+    dirty 保留（面板提示「有未同步修改」），只清 timer 停自动推。
+    """
+    from . import watcher
+    if self.blockblend_lazy_sync:
+        watcher.cancel_debounce()
+
+
 def register():
     bpy.types.Scene.blockblend_enabled = bpy.props.BoolProperty(
         name="已开启", default=False,
         description="同步已开启；开启即立即推送一次全量快照，之后编辑完成后自动双向同步",
         update=_on_enabled_changed,
+    )
+    bpy.types.Scene.blockblend_lazy_sync = bpy.props.BoolProperty(
+        name="懒同步", default=False,
+        description="开启后编辑不自动推送；拖拽变换左键确认后（或点「确认同步」）才推送到 Blockbench，避免拖拽过程卡顿",
+        update=_on_lazy_sync_changed,
     )
     # 偏好设置（Preferences > Add-ons > BlockBlend）
     bpy.utils.register_class(BlockBlendPreferences)
@@ -104,7 +119,7 @@ def register():
 
 def unregister():
     for prop in (
-        "blockblend_enabled", "blockblend_time_mode",
+        "blockblend_enabled", "blockblend_lazy_sync", "blockblend_time_mode",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
         "blockblend_anim_warning", "blockblend_validation",
     ):
