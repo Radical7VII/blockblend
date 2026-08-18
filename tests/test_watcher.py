@@ -776,11 +776,12 @@ def test_vis_poll_idles_when_disabled(fake_bpy):
     assert watcher._last_vis_sig == (), "空转不得更新基线"
 
 
-def test_mark_dirty_lazy_mode_does_not_schedule(fake_bpy):
-    """懒同步开启：_mark_dirty 只置脏不调度防抖 timer（编辑不自动推）。
+def test_mark_dirty_always_schedules_with_confirm(fake_bpy):
+    """变换确认同步开启时 _mark_dirty 仍调度防抖（非变换编辑不被阻塞）。
 
-    回归（2026-08-18）：MagicMock scene 的 lazy_sync 属性 truthy 会让普通
-    路径误走懒同步分支——_vis_scene 已显式关掉。这里验证懒同步真正不调度。
+    2026-08-18 定稿：复选框只控制变换确认即时 flush；非变换编辑（属性/
+    增删/动画）是点击类操作不卡，仍按防抖自动推——否则删对象/改属性在
+    默认勾选下永不自动同步。
     """
     from blender_addon import watcher
     scene = _vis_scene(_FakeVisObj("C", "c1"))
@@ -795,13 +796,14 @@ def test_mark_dirty_lazy_mode_does_not_schedule(fake_bpy):
                 watcher.bpy.app.timers, "register",
                 side_effect=lambda cb, **kw: registered.append(cb) or object()):
         watcher._mark_dirty()
-    assert watcher._dirty is True, "编辑仍要标脏（面板提示）"
-    assert registered == [], "懒同步不调度防抖 timer"
-    assert watcher._timer is None
+    assert watcher._dirty is True
+    assert watcher._timer_callback in registered, "非变换编辑仍按防抖推"
 
 
-def test_lazy_confirm_flushes_on_transform_end(fake_bpy):
-    """懒同步：active_operator 非空→空（变换左键确认）且有 dirty → flush。"""
+def test_transform_confirm_flushes_on_left_click(fake_bpy):
+    """变换确认同步（默认勾选）：active_operator 非空→空（左键确认）且有
+    dirty → flush（立即推，不等防抖）。复选框关闭时不做确认即时 flush。
+    """
     from blender_addon import watcher
     scene = _vis_scene(_FakeVisObj("C", "c1"))
     scene.blockblend_lazy_sync = True
@@ -817,7 +819,7 @@ def test_lazy_confirm_flushes_on_transform_end(fake_bpy):
     watcher.bpy.context.active_operator = op
     with mock.patch.object(watcher, "flush_pending",
                            side_effect=lambda: flushed.append(1)):
-        watcher._check_lazy_confirm()
+        watcher._check_transform_confirm()
     assert flushed == [], "变换进行中不推送"
     assert watcher._last_active_op == "TRANSFORM_OT_translate"
 
@@ -825,7 +827,7 @@ def test_lazy_confirm_flushes_on_transform_end(fake_bpy):
     watcher.bpy.context.active_operator = None
     with mock.patch.object(watcher, "flush_pending",
                            side_effect=lambda: flushed.append(1)):
-        watcher._check_lazy_confirm()
+        watcher._check_transform_confirm()
     assert flushed == [1], "变换确认后推送挂起编辑"
     assert watcher._last_active_op is None
 
@@ -835,8 +837,18 @@ def test_lazy_confirm_flushes_on_transform_end(fake_bpy):
     watcher.bpy.context.active_operator = None
     with mock.patch.object(watcher, "flush_pending",
                            side_effect=lambda: flushed.append(1)):
-        watcher._check_lazy_confirm()
+        watcher._check_transform_confirm()
     assert flushed == [1], "无编辑不推"
+
+    # 复选框关闭：变换确认不 flush（保持防抖）
+    scene.blockblend_lazy_sync = False
+    watcher._dirty = True
+    watcher._last_active_op = "TRANSFORM_OT_translate"
+    watcher.bpy.context.active_operator = None
+    with mock.patch.object(watcher, "flush_pending",
+                           side_effect=lambda: flushed.append(1)):
+        watcher._check_transform_confirm()
+    assert flushed == [1], "复选框关闭不做确认即时 flush"
 
 
 def test_flush_pending_immediate_push(fake_bpy):

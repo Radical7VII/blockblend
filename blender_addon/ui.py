@@ -134,10 +134,10 @@ class BlockBlendPanel(bpy.types.Panel):
         row = layout.row(align=True)
         row.operator("blockblend.pull", text="同步到 Blender", icon='IMPORT')
 
-        # 懒同步模式：开启后编辑不自动推送（避免拖拽过程卡顿），拖拽变换
-        # 左键确认后自动推，或点「确认同步」手动推。dirty 保留时面板提示。
+        # 变换确认同步（默认勾选）：拖拽变换左键确认后立即同步，拖拽过程
+        # 不推送（不卡）；取消勾选 = 全部按防抖自动同步。
         row = layout.row(align=True)
-        row.prop(scene, "blockblend_lazy_sync", text="懒同步", icon='TIME')
+        row.prop(scene, "blockblend_lazy_sync", text="变换确认同步", icon='TIME')
         sub = row.row(align=True)
         sub.enabled = scene.blockblend_lazy_sync and scene.blockblend_enabled
         sub.operator("blockblend.confirm", text="确认同步", icon='CHECKMARK')
@@ -150,7 +150,7 @@ class BlockBlendPanel(bpy.types.Panel):
             if has_pending:
                 box = layout.box()
                 box.label(text="有未同步修改", icon='ERROR')
-                box.label(text="拖拽变换后左键确认，或点「确认同步」推送")
+                box.label(text="拖拽变换后左键确认推送，或点「确认同步」")
 
         # 连接：端口在偏好设置
         # 动画时间映射：帧号直映（默认）/ 时间归一化

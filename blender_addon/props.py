@@ -60,9 +60,9 @@ def _on_enabled_changed(self, context):
 
 
 def _on_lazy_sync_changed(self, context):
-    """开启懒同步：取消挂起防抖 timer（编辑改由变换确认/按钮触发推送）。
-
-    dirty 保留（面板提示「有未同步修改」），只清 timer 停自动推。
+    """切换变换确认同步：开启时清掉挂起防抖 timer（挂起编辑改由变换
+    确认/按钮触发，避免刚开启就自动推旧编辑）。非变换编辑不受影响——
+    _mark_dirty 仍走防抖（点击类操作不卡，不该被手动确认阻塞）。
     """
     from . import watcher
     if self.blockblend_lazy_sync:
@@ -76,8 +76,8 @@ def register():
         update=_on_enabled_changed,
     )
     bpy.types.Scene.blockblend_lazy_sync = bpy.props.BoolProperty(
-        name="懒同步", default=False,
-        description="开启后编辑不自动推送；拖拽变换左键确认后（或点「确认同步」）才推送到 Blockbench，避免拖拽过程卡顿",
+        name="变换确认同步", default=True,
+        description="勾选（默认）：拖拽变换左键确认（或 Enter）后立即同步到 Blockbench，拖拽过程中不推送（不卡）；右键取消位置已回滚不推。非变换编辑（属性/增删/动画）仍按防抖自动同步。取消勾选 = 全部按防抖自动同步（无确认即时）",
         update=_on_lazy_sync_changed,
     )
     # 偏好设置（Preferences > Add-ons > BlockBlend）
