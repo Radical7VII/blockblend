@@ -65,6 +65,12 @@ def cube_size_from_dims(dims: Vec3, scale: float) -> List[float]:
     return [float(dims[0]) * s, float(dims[2]) * s, float(dims[1]) * s]
 
 
+
+def cube_box_center(origin: Vec3, size: Vec3) -> List[float]:
+    """盒子几何中心（BB 模型坐标）= origin + size/2。"""
+    return [float(origin[i]) + float(size[i]) / 2.0 for i in range(3)]
+
+
 def cube_origin_from_pivot_size(pivot: Vec3, size: Vec3) -> List[float]:
     """BB cube 最小角点 = pivot - size/2（仅当 pivot 在盒子中心时正确）。
 
