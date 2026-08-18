@@ -7,9 +7,7 @@ Blender ↔ Blockbench 同步插件。
 - **三期（BB → Blender）**：点「同步到 Blender」把 Blockbench 工程全部内容（bones/cubes/animations）拉取合并进 Blender 当前场景（BB 为权威源）。
 - **四期（双向同步 v2，2026-08-04）**：BL 编辑静默后推 BB；BB 编辑完成后自动推 BL。**2026-08-18 起调整为单向实时 + 手动反向**（见下）。
 
-**当前同步架构（2026-08-18 用户决策）**：**BL→BB 实时**（Blender 编辑 → 500ms 防抖 → 推 Blockbench）+ **BB→BL 手动**（在 Blender 点「同步到 Blender」才拉取合并）。BB 端不再自动推回，消除双向回声死循环。
-
-贴图同步在后续路线。
+**当前同步架构（2026-08-18 用户决策）**：**BL→BB 实时**（Blender 编辑 → 500ms 防抖 → 推 Blockbench）+ **BB→BL 手动**（在 Blender 点「同步到 Blender」才拉取合并）。BB 端不再自动推回，消除双向回声死循环。**纹理位图随 BB→BL 同步传输**（2026-08-18 起）。
 
 ## 架构
 
@@ -106,7 +104,7 @@ Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-b
 
 ## 已知限制
 
-- 仅同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）、UV 层与材质名、inflate、可见性、Empty 动画。**纹理位图不随快照传输**（体积/URL 不可靠）：材质名与 UV 已精确还原，贴图需在 Blender 里手动指定图像文件。**per-face 贴图（BB 六面各贴不同纹理）在 BL→BB 方向被保留**——Blender 只有一个材质名，`applyCubeFaces` 只在面原本无纹理时指派，不会抹掉 BB 手工维护的每面贴图；BB→BL 导入方向仍按 cube 主纹理归一化（per-face 差异是已知限制）。
+- 同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）、UV 层与材质、纹理位图（BB→BL，2026-08-18 起：payload 带 PNG base64，Blender 自动创建 image 赋给材质节点并内嵌 .blend）、inflate、可见性、Empty 动画。**per-face 贴图（BB 六面各贴不同纹理）在 BL→BB 方向被保留**——Blender 只有一个材质名，`applyCubeFaces` 只在面原本无纹理时指派，不会抹掉 BB 手工维护的每面贴图；BB→BL 导入方向仍按 cube 主纹理归一化（per-face 差异是已知限制）。
 - **一个 Blender mesh 对象 = 一个 Bedrock cube**：`size` 取 `dimensions`、`origin` 从 `bound_box` 反推，**不看网格拓扑**。所以编辑模式里挤出/环切/细分、或一个 mesh 里放多个分离盒子，都只会得到一个轴对齐包围盒。要多个 cube 就用多个对象（编辑模式按 P 拆分）。「检查模型」按钮会把这些情况列出来，不再静默变形。
 - **正向 UV 需要纹理尺寸**：Blender 的 UV 是 0..1 归一化的，换算成 Bedrock 像素坐标需要知道纹理尺寸。优先读材质里图像纹理节点的实际尺寸；没有图像时回退对象属性 `blockblend_texture_size`（BB→BL 导入时自动记下）。两者都没有时正向发 `uv: null`，Blockbench 端**保持原有 UV 不动**（不会被清空）。
 - **inflate 会在 BB→BL 方向被烘焙**：Blockbench 序列化时把 inflate 烘进 origin/size 并发 `inflate: 0`。所以在 Blender 设了 inflate 推给 BB 后，若再从 BB 推回来，该值会变成几何尺寸、`blockblend_inflate` 归零。视觉结果始终一致，只是失去参数化手柄。
@@ -184,6 +182,6 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 
 ## 后续路线
 
-1. 纹理位图传输（材质名 + UV 已就绪，缺位图与 per-face 材质差异）
+1. per-face 材质差异传输（当前 BL→BB 方向保留 BB per-face 贴图；BB→BL 导入按 cube 主纹理归一化）
 2. 冲突提示（当前后改者赢无提示；后续可加同对象冲突标记）
 3. 多会话（同时连多个 Blockbench 窗口）

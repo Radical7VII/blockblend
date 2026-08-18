@@ -33,6 +33,15 @@ export interface CubePayload {
 }
 
 
+export interface TexturePayload {
+  /** 纹理名（与 cube.texture / 材质名对应） */
+  name: string;
+  width: number;
+  height: number;
+  /** PNG 位图 base64（data URL 或纯 base64）。可选：位图不过协议时 BL 端用户手动指定 */
+  source?: string;
+}
+
 export interface SyncPayload {
   protocol: 'blockblend';
   /** v3（2026-08-04）：新增 deleted 字段（增量同步）。旧端（v2）会拒绝 v3。 */
@@ -45,6 +54,9 @@ export interface SyncPayload {
   bones: BonePayload[];
   cubes: CubePayload[];
   animations: AnimationPayload[];
+  /** 纹理位图（BB→BL，2026-08-18）：BL 端据此创建 Blender image 赋给材质。
+   *  可选：旧端/无位图时不带，BL 端用户手动指定图像。 */
+  textures?: TexturePayload[];
   /** 增量模式：已删除的对象 id（bone/cube/animation，接收端按 blockblend_id 删除）。
    *  字段存在（含空数组）= 增量快照（只 upsert payload 内对象 + 删 deleted）；
    *  字段缺失 = 全量快照（接收端按 keep_ids 差集删除，旧行为）。 */

@@ -600,6 +600,64 @@ def _dims_close(a: Tuple, b: Tuple, tol: float = 1e-4) -> bool:
     return all(abs(x - y) <= tol for x, y in zip(a, b))
 
 
+def _apply_textures(data: Any, textures) -> int:
+    """payload.textures → Blender images（PNG base64 → images.load）。
+
+    2026-08-18：BB→BL 位图传输——同步过来的模型材质不再只有名字，直接
+    创建 Blender image（内嵌 .blend）赋给 Image Texture 节点。位图缺失
+    （source 空 / 旧端不带 textures）→ 跳过，BL 端用户手动指定（既有行为）。
+
+    Blender 5.1 Python 无 PIL（实测），用自带 images.load 解码 PNG：
+    base64 写临时文件 → load → 复制像素 → pack() 内嵌 .blend。幂等：
+    同名 image 已存在则更新像素（重拉取覆盖）。
+
+    返回创建/更新的 image 数。解码/加载失败 → 跳过该纹理不崩。
+    """
+    if not textures:
+        return 0
+    import base64
+    import os
+    import tempfile
+    images = getattr(data, "images", None)
+    if images is None:
+        return 0
+    count = 0
+    for tex in textures or []:
+        name = tex.get("name")
+        source = tex.get("source") or ""
+        if not name or not source:
+            continue
+        try:
+            b64 = source.split(",", 1)[-1]
+            png = base64.b64decode(b64)
+            fd, path = tempfile.mkstemp(suffix=".png")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(png)
+                bl_img = images.get(name)
+                if bl_img is None:
+                    bl_img = images.load(path)
+                    bl_img.name = name
+                else:
+                    # 重拉取：已有同名 → load 临时图复制像素再删临时
+                    tmp = images.load(path)
+                    bl_img.pixels = tmp.pixels
+                    images.remove(tmp)
+                try:
+                    bl_img.pack()  # 内嵌 .blend，跨会话保留
+                except Exception:
+                    pass
+                count += 1
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        except Exception:
+            continue  # 单纹理失败不崩，其余照常
+    return count
+
+
 def _set_material_closest(scene: Any) -> int:
     """把场景所有材质里 Image Texture 节点的图像采样设为 Closest。
 
@@ -663,6 +721,17 @@ def _ensure_material_nodes(mat: Any, texture_name: str) -> None:
                 nt.links.new(
                     tex_node.outputs["Color"], principled.inputs["Base Color"])
         img = getattr(tex_node, "image", None)
+        # 赋位图（BB→BL 传输，2026-08-18）：按纹理名匹配 data.images——
+        # _apply_textures 已创建同名 image。位图缺失（旧端/无源）→ 保持现状
+        # 用户手动指定。
+        try:
+            import bpy as _bpy
+            bl_img = _bpy.data.images.get(texture_name)
+            if bl_img is not None and img is not bl_img:
+                tex_node.image = bl_img
+                img = bl_img
+        except Exception:
+            pass
         # 采样是节点属性（ShaderNodeTexImage.interpolation），不是 Image——
         # Blender 5.x 实测 Image 无 interpolation。有图像时设 Closest（像素风）；
         # 图像为空时也设（用户拖入图像后保持 Closest）。
@@ -1083,6 +1152,10 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
     if data is None:
         import bpy
         data = bpy.data
+
+    # 纹理位图（BB→BL，2026-08-18）：先创建 Blender images，后续 _apply_material
+    # 赋给材质节点。位图缺失/旧端不带 → 0，用户手动指定。
+    _apply_textures(data, payload.get("textures"))
 
     # 增量模式（v3）：payload.deleted 存在（含空数组）= 增量快照，只 upsert
     # payload 内的对象 + 显式删除 deleted；缺失 = 全量快照（keep_ids 差集删除）。

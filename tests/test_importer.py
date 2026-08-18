@@ -318,13 +318,46 @@ class FakeObjects:
         return len(self.items)
 
 
+class FakeImage:
+    def __init__(self, name):
+        self.name = name
+        self.pixels = []
+        self.packed_file = object()  # 模拟 pack() 后非 None
+
+
+class FakeImages:
+    """模拟 bpy.data.images：get/load/remove + 记录 load 调用。"""
+
+    def __init__(self):
+        self._items = {}
+        self.loaded = []  # (path, image) 记录
+
+    def get(self, name):
+        return self._items.get(name)
+
+    def load(self, path):
+        img = FakeImage(path)
+        self._items[path] = img
+        self.loaded.append((path, img))
+        return img
+
+    def remove(self, img):
+        for k, v in list(self._items.items()):
+            if v is img:
+                del self._items[k]
+
+    def __iter__(self):
+        return iter(self._items.values())
+
+
 class FakeData:
-    """模拟 bpy.data：objects / meshes / actions / materials。"""
+    """模拟 bpy.data：objects / meshes / actions / materials / images。"""
     def __init__(self):
         self.objects = FakeObjects()
         self.meshes = self._NamedCollection(lambda n: FakeMesh(n))
         self.actions = self._ActionCollection(lambda n: FakeAction(n))
         self.materials = self._NamedCollection(lambda n: FakeMaterial(n))
+        self.images = FakeImages()
 
     class _NamedCollection:
         def __init__(self, factory):
@@ -628,6 +661,35 @@ def test_cube_without_texture_has_no_uv_layer_or_material():
     mesh = next(o for o in scene.objects if o.blockblend_id == "c1").data
     assert mesh.uv_layers.active is None
     assert mesh.materials == []
+
+
+def test_apply_textures_creates_images_from_base64():
+    """payload.textures → Blender images（base64 → images.load）。
+
+    2026-08-18：BB→BL 位图传输——同步过来的模型材质自动带贴图，不再让
+    用户手动指定。Blender 5.x 无 PIL，用自带 images.load 解码临时 PNG。
+    """
+    from blender_addon.importer import _apply_textures
+    data = FakeData()
+    # 无 textures → 0
+    assert _apply_textures(data, None) == 0
+    assert _apply_textures(data, []) == 0
+
+    b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    count = _apply_textures(data, [
+        {"name": "skin", "width": 1, "height": 1,
+         "source": "data:image/png;base64," + b64},
+        {"name": "no-src", "width": 1, "height": 1, "source": ""},  # 跳过
+    ])
+    assert count == 1, "有效位图创建 image，无源跳过"
+    assert len(data.images.loaded) == 1
+    img = data.images.loaded[0][1]
+    assert img.name == "skin", "image 名设为纹理名"
+    # 幂等：重拉取同名 → 更新像素（load 新临时 + remove 旧的）
+    count2 = _apply_textures(data, [
+        {"name": "skin", "width": 1, "height": 1,
+         "source": "data:image/png;base64," + b64}])
+    assert count2 == 1
 
 
 def test_apply_material_replaces_existing_slot_on_texture_rename():

@@ -199,6 +199,39 @@ export type IncrementalResult =
  *  - prevFps 为空（首推/重载）→ 全量快照（不带 deleted，接收端按差集删除）
  *  - 增量 → 只含变化的 bones/cubes/animations + deleted（显式删除列表）
  *  - 手动按钮（serializeProject）仍走全量，本函数不参与 */
+// 纹理位图（BB→BL，2026-08-18）：把 Project.textures 的位图数据（PNG base64）
+// 放进 payload.textures，BL 端据此创建 Blender image 赋给材质节点——否则
+// 同步过来的模型材质只有名字没有贴图，用户还得手动指定。canvas 是 4.9+ 的
+// 主数据源，toDataURL 拿 PNG；位图源（desktop 路径）data: 开头直接用。
+function serializeTextures(): TexturePayload[] {
+  if (typeof Project === 'undefined' || !Array.isArray(Project.textures)) {
+    return [];
+  }
+  const out: TexturePayload[] = [];
+  for (const t of Project.textures) {
+    if (!t) continue;
+    let src = '';
+    try {
+      const canvas = (t as any).canvas;
+      if (canvas && typeof canvas.toDataURL === 'function') {
+        src = canvas.toDataURL('image/png') ?? '';
+      }
+    } catch { /* 忽略画布异常 */ }
+    if (!src && typeof (t as any).source === 'string'
+        && (t as any).source.startsWith('data:')) {
+      src = (t as any).source;
+    }
+    if (!src) continue; // 拿不到位图（纯路径/异常）→ 不带，BL 端用户手动指定
+    out.push({
+      name: t.name,
+      width: t.width,
+      height: t.height,
+      source: src,
+    });
+  }
+  return out;
+}
+
 export function serializeIncremental(
   prevFps: Map<string, string>,
 ): IncrementalResult {
@@ -217,6 +250,7 @@ export function serializeIncremental(
       bones: all.bones,
       cubes: all.cubes,
       animations: all.animations,
+      textures: serializeTextures(),
     };
     return { ok: true, payload, nextFps: currFps };
   }
@@ -289,6 +323,7 @@ export function serializeIncremental(
     bones: all.bones,
     cubes: all.cubes,
     animations: all.animations,
+    textures: serializeTextures(),
     deleted,
   };
 
@@ -467,6 +502,7 @@ export function serializeProject(): SnapshotResult {
     bones: all.bones,
     cubes: all.cubes,
     animations: all.animations,
+    textures: serializeTextures(),
   };
   return { ok: true, payload };
 }
