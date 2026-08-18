@@ -548,8 +548,15 @@ def test_cube_world_corners_match_bb_corners():
         assert all(abs(world[k] - expected[k]) < 1e-9 for k in range(3)), i
 
 
-def test_import_places_origin_at_box_center():
-    """对象原点在盒心；BB 关节 pivot 记 offset，世界角点仍对齐 from。"""
+def test_import_keeps_joint_pivot_not_box_center():
+    """回归：BB cube pivot 在盒底（关节），导入必须停在关节，不得挪到盒心。
+
+    实体模型常见：from=[0,0,0] size=16 pivot=[8,0,8]（底面中心）。
+    盒心相对关节 = BB +Y 8px = BL +Z 0.5m。自动归中会让所有这类 cube
+    朝 +Z 漂；序列化再把 from 算成相对新枢轴 → BB 看起来朝 -Y。
+    Blockbench cube.js：mesh.position = origin，几何 = from−origin；
+    Group.use_absolute_position=true，导入应对齐这个语义。
+    """
     scene = FakeScene()
     data = FakeData()
     origin, size, pivot = (0.0, 0.0, 0.0), (16.0, 16.0, 16.0), (8.0, 0.0, 8.0)
@@ -558,13 +565,12 @@ def test_import_places_origin_at_box_center():
         _payload(cubes=[_cube("c1", origin=origin, size=size, pivot=pivot)]),
         16.0, data=data)
     obj = next(o for o in scene.objects if o.blockblend_id == "c1")
-    # 盒心 [8,8,8] → (-0.5, 0.5, 0.5)，不是关节 [8,0,8]→(-0.5, 0.5, 0)
+    # 对象原点 = 关节 pivot，不是盒心 [8,8,8]→(-0.5, 0.5, 0.5)
     assert [abs(obj.location[i] - e) < 1e-9
-            for i, e in enumerate((-0.5, 0.5, 0.5))] == [True] * 3, obj.location
-    assert tuple(obj["blockblend_pivot_offset"]) == (0.0, -8.0, 0.0)
+            for i, e in enumerate((-0.5, 0.5, 0.0))] == [True] * 3, obj.location
+    # 盒底角仍在 to_bl(origin)=0；若归中后只改 location 不改顶点，角会漂 +Z
     world0 = [obj.location[k] + obj.data.vertices[0][k] for k in range(3)]
     assert all(abs(world0[k]) < 1e-9 for k in range(3)), world0
-
 
 
 
@@ -601,10 +607,10 @@ def test_cube_update_rebuilds_mesh():
     assert len(scene.objects) == 1
     assert next(o for o in scene.objects if o.blockblend_id == "c1") is obj
     assert obj.data is mesh  # 复用同一 mesh，原地重建
-    # 角点 (32,0,0) 相对新盒心 (16,8,8) = (16,-8,-8) → [-1, -0.5, -0.5]
+    assert len(mesh.vertices) == 8
+    # 角点 (32,0,0)：d=(24,-8,-8) → [-x,z,y]/16 → [-1.5, -0.5, -0.5]
     assert [abs(mesh.vertices[1][i] - e) < 1e-9
-            for i, e in enumerate((-1.0, -0.5, -0.5))] == [True] * 3
-
+            for i, e in enumerate((-1.5, -0.5, -0.5))] == [True] * 3
 
 
 def _uv_cube(cid, **kw):
@@ -1246,28 +1252,33 @@ def test_upsert_cube_zero_size_uses_legacy_path():
 
 
 def test_upsert_cube_rebuilds_on_origin_move():
-    """BB 移动盒子（origin 变、size 不变）→ 签名变必须重建；顶点相对新盒心。"""
+    """BB 移动 cube 盒子（from/to += Δ，pivot 不动）→ payload origin 变化、
+    size/pivot/rotation 全不变 → mesh 必须重建（顶点 = 角点 − pivot）。
+
+    回归（2026-08-07）：旧实现只比较 name/rotation/dimensions，origin 变化
+    不触发重建，Blender 里 cube 纹丝不动。BB 源码（js/modeling/transform.js
+    moveElementsInSpace + cube.js moveVector）证实：移动 cube 只改 from/to，
+    origin(pivot) 仅在根节点无旋转父时才跟随移动。
+    """
     scene = FakeScene()
     data = FakeData()
     apply_snapshot(scene, _payload(cubes=[_cube("c1")]), 16.0, data=data)
     obj = next(o for o in scene.objects if o.blockblend_id == "c1")
-    # 相对盒心 (8,8,8)：角(0,0,0) → (0.5,-0.5,-0.5)
+    # 角(0,0,0)−pivot(8,8,8) = (−8,−8,−8) → [-x,z,y]/16 = (0.5,−0.5,−0.5)
     assert obj.data.vertices[0] == (0.5, -0.5, -0.5)
 
+    # BB 移动盒子：origin += Δ，size/pivot 不变（等价 from/to += Δ）
     apply_snapshot(
         scene, _payload(cubes=[_cube("c1", origin=(16.0, 0.0, 0.0))]),
         16.0, data=data)
-    # 新盒心 (24,8,8)，角(16,0,0) 相对中心仍是 (-8,-8,-8) → 同局部顶点
-    assert obj.data.vertices[0] == (0.5, -0.5, -0.5), "origin 变化必须重建 mesh"
-    assert all(abs(a - e) < 1e-9
-               for a, e in zip(obj.location, (-1.5, 0.5, 0.5))), obj.location
-
+    # 角(16,0,0)−pivot(8,8,8) = (8,−8,−8) → [-x,z,y]/16 = (−0.5,−0.5,−0.5)
+    assert obj.data.vertices[0] == (-0.5, -0.5, -0.5), "origin 变化必须重建 mesh"
+    # 相同 payload 再次 apply：签名一致 → 不再重建（幂等）
     obj.data.vertices[0] = ("SENTINEL",)
     apply_snapshot(
         scene, _payload(cubes=[_cube("c1", origin=(16.0, 0.0, 0.0))]),
         16.0, data=data)
     assert obj.data.vertices[0] == ("SENTINEL",), "同签名应跳过重建"
-
 
 
 def test_cube_geom_sig_covers_geometry_and_uv():
@@ -1491,10 +1502,10 @@ def test_incremental_cube_move_keeps_bone_parent():
         deleted=[])
     apply_snapshot(scene, inc, 16.0, data=data)
     assert c.parent is b, "增量移动 cube 不得摘挂到根（父链锚点）"
-    # 新盒心 origin(16,0,0)+size/2 = (24,8,8) → to_bl = (-1.5, 0.5, 0.5)
-    assert all(abs(x - e) < 1e-9 for x, e in zip(c.location, (-1.5, 0.5, 0.5))), \
-        "cube 位置按新盒心父局部更新"
-
+    # 位置：location = pivot_c − pivot_b（父局部），父 B 在原点
+    # pivot=(8,8,8) → to_bl_vec([8,8,8],16) = (−0.5, 0.5, 0.5)
+    assert all(abs(x - e) < 1e-9 for x, e in zip(c.location, (-0.5, 0.5, 0.5))), \
+        "cube 位置按父局部更新"
 
 
 def test_incremental_cube_keeps_unchanged_bone_parent():

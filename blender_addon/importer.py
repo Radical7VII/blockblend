@@ -341,35 +341,6 @@ def _shift_fcurve_points(fc: Any, delta: float) -> None:
             kp.co = (kp.co[0], kp.co[1] + delta)
 
 
-def _apply_xzy(eul: Tuple, vec: Tuple) -> Tuple:
-    """Blender XZY：先 Rx 再 Rz 再 Ry（与 rotation_mode='XZY' 一致）。"""
-    x, y, z = float(vec[0]), float(vec[1]), float(vec[2])
-    cx, sx = math.cos(eul[0]), math.sin(eul[0])
-    y, z = y * cx - z * sx, y * sx + z * cx
-    cz, sz = math.cos(eul[2]), math.sin(eul[2])
-    x, y = x * cz - y * sz, x * sz + y * cz
-    cy, sy = math.cos(eul[1]), math.sin(eul[1])
-    x, z = x * cy + z * sy, -x * sy + z * cy
-    return (x, y, z)
-
-
-def _cube_center_bb(cube: Dict[str, Any]) -> List:
-    return coord.cube_box_center(cube["origin"], cube["size"])
-
-
-def _cube_place_bl(cube: Dict[str, Any], scale: float) -> Tuple:
-    """对象原点放在旋转后的盒心（BL 坐标），橙色原点落在网格正中。
-
-    顶点相对盒心；cube.rotation 仍绕 BB pivot：把原点放到
-    P + R·(C−P)，则 world = loc + R·(corner−C) = P + R·(corner−P)。
-    """
-    p = coord.to_bl_vec(cube["pivot"], scale)
-    c = coord.to_bl_vec(_cube_center_bb(cube), scale)
-    e = coord.rotation_to_blender_euler(cube["rotation"])
-    d = _apply_xzy(tuple(e), (c[0] - p[0], c[1] - p[1], c[2] - p[2]))
-    return (p[0] + d[0], p[1] + d[1], p[2] + d[2])
-
-
 def _reset_parent_inverse(obj: Any) -> None:
     """强制 matrix_parent_inverse = I。
 
@@ -539,21 +510,22 @@ def _rebuild_mesh_mc(mesh: Any, obj: Any, cube: Dict[str, Any], scale: float,
             for side, f in uv_data.items():
                 u0, v0, u1, v1 = (float(x) for x in f["uv"])
                 if u1 - u0 == 0.0 and v1 - v0 == 0.0:
-                    default = default_uv_for(cast_size(size))[side]
+                    # autouv 元素：BB 未展开（face.uv 缺失 → [0,0,0,0]），
+                    # 用 Bedrock 默认 box 展开生成可见 UV
+                    default = default_uv_for(
+                        cast_size(size))[side]
                     uv_mc[side] = default
                 else:
                     uv_mc[side] = {"uv": [u0, v0],
                                    "uv_size": [u1 - u0, v1 - v0]}
             _set_uv(conv, cp, uv_mc, active)
 
-    # 3. 几何：原点在盒心，mcpivot=center → translate delta = 0
+    # 3. 几何：scale 归一化后走 mcblend 变换
     s = 16.0 / scale
-    center = _cube_center_bb(cube)
     _mc_set_size(obj, [v * s for v in size],
                  inflate=float(cube.get("inflate") or 0.0) * s)
     _mc_translate(obj, [v * s for v in origin], [v * s for v in size],
-                  [v * s for v in center])
-
+                  [v * s for v in pivot])
 
 
 def cast_size(size: Any) -> Any:
@@ -572,7 +544,7 @@ def _rebuild_mesh_legacy(mesh: Any, cube: Dict[str, Any], scale: float) -> None:
     """
     origin = cube["origin"]
     size = cube["size"]
-    center = _cube_center_bb(cube)
+    pivot = cube["pivot"]
     neg = any(s < 0 for s in size)
     uv_data = cube.get("uv") or {}
     tex_size = cube.get("texture_size")
@@ -589,9 +561,9 @@ def _rebuild_mesh_legacy(mesh: Any, cube: Dict[str, Any], scale: float) -> None:
             origin[1] + (size[1] if i & 2 else 0.0),
             origin[2] + (size[2] if i & 4 else 0.0),
         ]
-        d = [p[j] - center[j] for j in range(3)]
+        d = [p[j] - pivot[j] for j in range(3)]
+        # 顶点相对对象原点（= 枢轴映射处）：[-dx, dz, dy] / scale
         verts.append(coord.to_bl_vec(d, scale))
-
     all_faces = coord.CUBE_MESH_FACES  # 与正向 face_corner_uv_map 同源
     faces = []
     corners = []  # 与 faces 平行的 UV 角序列
@@ -841,15 +813,23 @@ def _cube_geom_sig(cube: Dict[str, Any]) -> tuple:
         tuple(float(x) for x in cube.get("size") or ()),
         tuple(float(x) for x in cube.get("pivot") or ()),
         uv_sig,
-        tuple(int(x) for x in tex_size) if tex_size else (),
         cube.get("texture"),
-        float(cube.get("inflate") or 0.0),
+        tuple(float(x) for x in tex_size) if tex_size else None,
     )
 
 
-
 def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> Any:
-    """创建/更新 Mesh。对象原点在盒心；BB 关节枢轴记 offset 回写。"""
+    """按 payload cube 创建/更新 Mesh（mcblend 风格：位置 = 绝对 pivot，
+    随后 parenting 阶段转父局部）。网格顶点 = 角点 − pivot
+    （与 mcblend 的 ±size/2 + (origin−pivot+size/2) 数学等价）。
+
+    增量对账（spec 2026-08-04）：已有 Mesh 且 name/rotation/几何签名与目标
+    一致时跳过重建（模型跟随每 1s 触发，全量重建不可接受）。几何签名
+    （_cube_geom_sig）覆盖 origin/size/pivot/UV/纹理——BB 移动 cube 盒子时
+    origin 变化而 size/pivot/rotation 不变，只比 dims 会漏重建（2026-08-07
+    bug 修复）。旧对象无签名 → 保守重建一次并写入（方向安全）。
+    location rest 由 parenting 阶段统一处理（标准 parent 下是父局部）。
+    """
     cid = cube["id"]
     existing = _find_by_id(scene, cid)
     if existing is not None and existing.type != 'MESH':
@@ -862,7 +842,7 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
         _link_object(scene, obj)
         obj.rotation_mode = 'XZY'
         obj.rotation_euler = coord.rotation_to_blender_euler(cube["rotation"])
-        obj.location = _cube_place_bl(cube, scale)
+        obj.location = coord.to_bl_vec(cube["pivot"], scale)
         obj["blockblend_rest_loc"] = tuple(obj.location)
         _rebuild_mesh(mesh, obj, cube, scale)
         _apply_material(data, mesh, cube)
@@ -873,7 +853,6 @@ def _upsert_cube(scene: Any, data: Any, cube: Dict[str, Any], scale: float) -> A
                      f"origin={debuglog.fmt(cube['origin'])} size={debuglog.fmt(cube['size'])} "
                      f"pivot={debuglog.fmt(cube['pivot'])} rot={debuglog.fmt(cube['rotation'])} → "
                      f"loc={debuglog.fmt(obj.location)} euler={debuglog.fmt(obj.rotation_euler)} (XZY)")
-
     else:
         obj = existing
         mesh = obj.data
@@ -946,14 +925,6 @@ def _store_roundtrip_props(obj: Any, cube: Dict[str, Any]) -> None:
             -1.0 if float(s) < 0 else 1.0 for s in cube.get("size") or (1, 1, 1))
     except (TypeError, ValueError):
         pass
-    try:
-        c = _cube_center_bb(cube)
-        p = cube.get("pivot") or c
-        obj["blockblend_pivot_offset"] = (
-            float(p[0]) - c[0], float(p[1]) - c[1], float(p[2]) - c[2])
-    except (TypeError, ValueError, IndexError):
-        pass
-
     # visibility → Blender 原生隐藏开关（缺失 = 可见，兼容旧端）。
     # 写 hide_viewport 而非 hide_set()：前者随 .blend 保存且不依赖 view
     # layer；正向 _cube_visible 两个开关都看，round-trip 一致。
@@ -1242,16 +1213,18 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
         cube_objs[c["id"]] = _upsert_cube(scene, data, c, scale)
         stats["cubes"] += 1
 
-    # 3. 刷新矩阵
+    # 3. 刷新矩阵（真实 bpy 需要 depsgraph 更新后 matrix_world 才反映新位置）
     _refresh_matrices()
 
-    # 4. parenting：cube 用盒心（旋转后），不是关节 pivot
+    # 4. parenting（标准 Blender parent：子跟随父移动/旋转，与 BB 一致；
+    #    location = 模型坐标差（payload pivot 直算，不依赖当前世界矩阵）；
+    #    matrix_parent_inverse 重置 identity 清 keep-transform 残留。
+    #    location rest 变化时平移 fcurve 保持动画 delta）
     pivots = {BB_ROOT: (0.0, 0.0, 0.0)}
     for b in bones:
         pivots[b["id"]] = coord.to_bl_vec(b["pivot"], scale)
     for c in cubes:
-        pivots[c["id"]] = _cube_place_bl(c, scale)
-
+        pivots[c["id"]] = coord.to_bl_vec(c["pivot"], scale)
 
     def _bone_ctx(bone_id: str):
         """增量模式下父 bone 可能不在本轮 payload（bones 只带变化）：

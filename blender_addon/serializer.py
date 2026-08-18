@@ -1003,30 +1003,20 @@ def _serialize_bones_cubes(objects: Any, scale: float):
                 _part_cache.clear()
             _part_cache[key] = (sig, rec)
         wt = _model_position(obj, bone_empty, scale)
-        center = coord.pivot_from_translation(wt, scale)
+        pivot = coord.pivot_from_translation(wt, scale)
         size = rec["size"]
         bb = getattr(obj, "bound_box", None)
         if bb is not None:
             try:
                 origin = coord.cube_origin_from_bbox(
-                    bb, center, scale, _world_scale(obj), rec.get("mirror"))
+                    bb, pivot, scale, _world_scale(obj), rec.get("mirror"))
             except Exception:
-                origin = coord.cube_origin_from_pivot_size(center, size)
+                origin = coord.cube_origin_from_pivot_size(pivot, size)
         else:
-            origin = coord.cube_origin_from_pivot_size(center, size)
-        off = None
-        try:
-            off = obj.get("blockblend_pivot_offset")
-        except Exception:
-            off = None
-        if off and len(off) >= 3:
-            pivot = [float(center[i]) + float(off[i]) for i in range(3)]
-        else:
-            pivot = center
+            origin = coord.cube_origin_from_pivot_size(pivot, size)
         out = {k: rec[k] for k in rec if k != "mirror"}
         out["pivot"] = pivot
         out["origin"] = origin
-
 
         cubes.append(out)
     return bones, cubes
