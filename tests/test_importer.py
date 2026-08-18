@@ -811,12 +811,8 @@ def test_nested_bones_absolute_pivot_standard_parent():
         _bone("b1", pivot=(0.0, 16.0, 0.0)),
         _bone("b2", parent="b1", pivot=(0.0, 32.0, 0.0)),
         _bone("b3", parent="b2", pivot=(0.0, 48.0, 0.0)),
-        # cube 坐标是**局部**（相对父 bone，BB/bedrock 语义）：pivot = 相对 b3
-        # 的枢轴（8px），origin = 相对 b3 的盒子角（0px）。此前测试用手工
-        # 模型坐标（56/48），与真实 BB（snapshot.ts 发局部）不一致，且掩盖了
-        # importer pivots 混用局部/模型的偏移 bug（2026-08-18 修）。
-    ], cubes=[_cube("c1", bone="b3", pivot=(0.0, 8.0, 0.0),
-                    origin=(0.0, 0.0, 0.0))])
+    ], cubes=[_cube("c1", bone="b3", pivot=(0.0, 56.0, 0.0),
+                    origin=(0.0, 48.0, 0.0))])
     apply_snapshot(scene, payload, 16.0, data=data)
     by_id = {o.blockblend_id: o for o in scene.objects}
     # location 存父局部（[-x,z,y]/16，父无旋转时 = 与父的绝对差）

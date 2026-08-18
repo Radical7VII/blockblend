@@ -478,18 +478,11 @@ _GEOM_CACHE_LIMIT = 32
 
 
 def _matrix_sig(mw: Any) -> tuple:
-    """矩阵指纹:取 4x4 全部元素(真实 bpy Matrix 与测试 FakeMatrix 均支持下标)。
-
-    round(4) 容差（2026-08-18）：cube 局部矩阵 = anc⁻¹ @ obj，bone 移动后
-    理论不变但浮点 1e-6 抖动 → 全精度比对致 cube 缓存误 miss（937 cube 模型
-    361/937 签名变 → 全量重算）。round 后稳定。真实变换（移动/缩放 > 1e-4
-    Blender 单位 = 0.0016px）仍捕获。
-    """
+    """矩阵指纹:取 4x4 全部元素(真实 bpy Matrix 与测试 FakeMatrix 均支持下标)。"""
     if mw is None:
         return ()
     try:
-        return tuple(round(float(mw[r][c]), 4)
-                     for r in range(4) for c in range(4))
+        return tuple(float(mw[r][c]) for r in range(4) for c in range(4))
     except Exception:
         return ()
 
@@ -521,15 +514,6 @@ def _obj_sig(obj: Any) -> tuple:
     otype = getattr(obj, "type", None)
     mw = getattr(obj, "matrix_world", None)
     anc = _find_empty_ancestor(obj) if otype in ('EMPTY', 'MESH') else None
-    # cube 的输出是**局部坐标**（相对 bone，2026-08-18 改，与 BB/bedrock 语义
-    # 一致）→ 签名用局部矩阵（父逆 @ obj）：bone 移动时 cube 相对 bone 不变
-    # → cube 签名不变 → 指纹只反映 bone 变化，增量只推 bone（性能）。
-    # bone（EMPTY）输出 pivot 是模型坐标 → 保持世界矩阵，bone 移动签名变。
-    # 挂根（anc None）的 cube 世界即局部 → 用世界矩阵。
-    if otype == 'MESH' and anc is not None:
-        inv = _safe_inverse(anc.matrix_world)
-        if inv is not None:
-            mw = inv @ obj.matrix_world
     dims = getattr(obj, "dimensions", None) if otype == 'MESH' else None
     return (
         otype,
@@ -662,9 +646,9 @@ def _model_position(obj: Any, ancestor: Any, scale: float,
 # 调 clear_uv_cache() 失效。上限防止大场景缓存无限膨胀。
 _uv_cache: Dict[int, Any] = {}
 _uv_sig_cache: Dict[int, tuple] = {}
-_cube_out_cache: Dict[int, tuple] = {}  # id(obj) -> (sig, cube_dict)
+# 上限必须覆盖大场景 cube 数（937 cube 模型之前 256 频繁 clear → UV 缓存
+# 命中率低，移动 bone 全量重算 UV 97ms；2026-08-18 提到 8192 覆盖千级 cube）
 _UV_CACHE_LIMIT = 8192
-_CUBE_CACHE_LIMIT = 1024
 
 
 def clear_uv_cache() -> None:
@@ -672,12 +656,6 @@ def clear_uv_cache() -> None:
     global _uv_cache, _uv_sig_cache
     _uv_cache = {}
     _uv_sig_cache = {}
-
-
-def clear_cube_cache() -> None:
-    """清空 cube 输出缓存（scene 切换/调试限制变化时）。"""
-    global _cube_out_cache
-    _cube_out_cache = {}
 
 
 def _material_name(mesh: Any):
@@ -932,29 +910,12 @@ def _serialize_bones_cubes(objects: Any, scale: float):
         if max_cubes is not None and len(cubes) >= max_cubes:
             debuglog.log(f"[BL→BB] 调试限制：只同步前 {max_cubes} 个 cube，跳过 {obj.name}")
             break
-        # cube 输出缓存（2026-08-18 性能）：cube 序列化是**局部坐标**（相对
-        # bone，与 BB 语义一致）→ 只依赖 cube 自身（局部变换/dims/UV/材质）。
-        # bone 移动不改 cube 局部 → 签名（_obj_sig 用局部矩阵）不变 → 直接
-        # 复用上次输出，跳过坐标计算。937 cube 模型拖拽 bone 从 197ms 降到
-        # ~50ms（bone 重算 + 937 次签名比对，快）。
-        # 失效：cube 自身变换/dims/UV/材质/父链变化 → 签名变 → 重算；对象
-        # 删除 → id 不复用（Python 对象长期存活）；场景切换 → 父链 id 变。
-        sig = _obj_sig(obj)
-        cached = _cube_out_cache.get(id(obj))
-        if cached is not None and cached[0] == sig:
-            cube = cached[1]
-            cubes.append(cube)
-            continue
         bone_empty = _find_empty_ancestor(obj)
-        # pivot/origin 用**相对 bone 的局部坐标**（与 BB 端 cube 数据语义一致）：
-        # bone 移动时 cube 局部数据不变 → cube 输出不变 → 指纹缓存命中、增量
-        # 只推 bone（BB 端 bone 移动 cube 跟随）。此前用模型坐标（含 bone 链）
-        # → bone 一动所有 cube 重算重推，937 cube 模型拖拽 bone 卡（2026-08-18）。
-        # cube 缩放改 dimensions/size（局部），UV 面矩形不随缩放变（mesh 数据
-        # 不变，_uv_cache 保留）——与 BB 设计一致：只有 UV 编辑才重算纹理。
-        local_t, e, _ = _local_matrix_parts(obj, bone_empty)
-        pivot = coord.pivot_from_translation(local_t, scale)
+        # pivot/origin 模型坐标(相对模型根、未旋转);rotation 相对父(局部)
+        wt = _model_position(obj, bone_empty, scale)
+        pivot = coord.pivot_from_translation(wt, scale)
         d = tuple(obj.dimensions)
+        _, e, _ = _local_matrix_parts(obj, bone_empty)
         rot = coord.rotation_from_xzy_euler(e)
         size = coord.cube_size_from_dims(d, scale)
         # 镜像 cube：importer 记的每轴符号（blockblend_mirror，2026-08-18）。
@@ -966,6 +927,7 @@ def _serialize_bones_cubes(objects: Any, scale: float):
         # 无 bound_box（离线 fake/异常对象）回退 pivot−size/2（旧公式）。
         # bound_box 不含物体缩放而 dimensions 含 → 必须把世界缩放传进去，
         # 否则 S 缩放后 size 对、origin 不动，BB 里盒子整体偏移。
+        # mirror：负 size 轴的 from 角在 max 端（cube_origin_from_bbox 选角）。
         bb = getattr(obj, "bound_box", None)
         if bb is not None:
             try:
@@ -981,7 +943,7 @@ def _serialize_bones_cubes(objects: Any, scale: float):
         tex_name = _material_name(mesh)
         tex_size = _texture_size(obj, mesh)
         uv = _cube_uv(obj, mesh, tex_size)
-        cube = {
+        cubes.append({
             "id": cid, "name": obj.name, "bone": bone_id,
             "origin": origin, "size": size, "pivot": pivot,
             "rotation": rot, "inflate": _cube_inflate(obj),
@@ -991,11 +953,7 @@ def _serialize_bones_cubes(objects: Any, scale: float):
             "texture": tex_name,
             "texture_size": tex_size if uv is not None else None,
             "visibility": _cube_visible(obj),
-        }
-        cubes.append(cube)
-        if len(_cube_out_cache) >= _CUBE_CACHE_LIMIT:
-            _cube_out_cache.clear()
-        _cube_out_cache[id(obj)] = (sig, cube)
+        })
         debuglog.log(f"[BL→BB] cube {obj.name}({cid}) "
                      f"origin={debuglog.fmt(origin)} size={debuglog.fmt(size)} "
                      f"pivot={debuglog.fmt(pivot)} rot={debuglog.fmt(rot)} "

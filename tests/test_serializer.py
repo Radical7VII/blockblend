@@ -613,19 +613,12 @@ def test_child_rotation_world_axis_under_rotated_parent():
     assert abs(cube_payload["rotation"][2]) < 1e-6
 
 
-def test_child_cube_pivot_is_local_to_parent():
+def test_child_cube_pivot_is_world_absolute():
     """父 Empty 平移到 (0, 8, 0)，子 cube 相对父位于 (0, 0, 0)（同世界位置）。
 
-    BB/Bedrock 语义：cube 的 origin/pivot 是**相对父 bone 的局部**（bedrock
-    geometry json：bone.pivot 是模型坐标、cube.origin/pivot 是局部；Blockbench
-    outliner 层级子节点坐标相对父）。BL 端 cube 挂标准 parent，局部 = 相对
-    bone 的位置。bone 移动时 cube 局部不变 → 只推 bone（性能，2026-08-18）。
-
-    回归（2026-08-18）：此前序列化 cube pivot 用模型坐标（含 bone），bone
-    移动 → 所有 cube 模型坐标变 → 全量重算重推（937 cube 模型拖拽卡）；且
-    importer 建 cube 时 relative bone 位置偏移（pivots 混用局部/模型），round
-    -trip 靠偏移抵消假对。修：importer cube 模型坐标 = bone + 局部；序列化
-    发局部。
+    BB/Bedrock 语义：cube pivot 是绝对坐标（相对模型根，bedrock.js 导入时
+    origin: b.pivot 直接赋值、addTo 不换算）。payload pivot 应送世界位置
+    (0, 8, 0) 而非局部 (0, 0, 0)。
     """
     empty = FakeObj("Body", "uE", 'EMPTY', FakeMatrix((0.0, 8.0, 0.0)))
     cube = FakeObj("Head", "uC", 'MESH', FakeMatrix((0.0, 8.0, 0.0)), parent=empty)
@@ -633,33 +626,37 @@ def test_child_cube_pivot_is_local_to_parent():
     payload = serialize_scene(scene, scale=1.0)
 
     cube_payload = payload["cubes"][0]
-    # 局部（相对 bone）：cube 与 bone 同世界位置 → 局部 [0,0,0]
-    assert all(abs(cube_payload["pivot"][i]) < 1e-9 for i in range(3)), \
-        f"cube pivot 应为局部（相对 bone），实际 {cube_payload['pivot']}"
+    # 世界 (0,8,0) → 轴映射 [-x,z,y] → [0, 0, 8]
+    assert abs(cube_payload["pivot"][0]) < 1e-9
+    assert abs(cube_payload["pivot"][1]) < 1e-9
+    assert abs(cube_payload["pivot"][2] - 8.0) < 1e-9
 
 
-def test_bone_move_does_not_change_cube_local_payload():
-    """bone 移动 → cube 局部输出不变（性能语义：只推 bone 不推 cube）。"""
-    empty = FakeObj("Body", "uE", 'EMPTY', FakeMatrix((0.0, 8.0, 0.0)))
-    cube = FakeObj("Head", "uC", 'MESH', FakeMatrix((0.0, 8.0, 0.0)), parent=empty)
-    scene = {"objects": [empty, cube], "name": "x"}
-    p1 = serialize_scene(scene, scale=1.0)
+def test_mirrored_cube_restores_negative_size():
+    """镜像 cube（importer 记 blockblend_mirror）序列化恢复 size 负号。
 
-    # bone 移动（模拟拖拽）→ cube 世界位置变，但相对 bone 不变
-    empty.matrix_world = FakeMatrix((0.0, 12.0, 0.0))
-    cube.matrix_world = FakeMatrix((0.0, 12.0, 0.0))  # cube 跟随 bone
-    scene = {"objects": [empty, cube], "name": "x"}
-    p2 = serialize_scene(scene, scale=1.0)
-    assert p1["cubes"][0]["pivot"] == p2["cubes"][0]["pivot"], \
-        "bone 移动 cube 局部 pivot 不变"
-    assert p1["cubes"][0]["origin"] == p2["cubes"][0]["origin"], \
-        "bone 移动 cube 局部 origin 不变"
-    # bone 的 pivot（模型坐标）变了（bones[1] = 真实 bone，[0] 是 bb_root）
-    assert p1["bones"][1]["pivot"] != p2["bones"][1]["pivot"], \
-        "bone pivot 应变（拖拽位置）"
+    Blender dimensions 恒正，负 size（BB 镜像 cube）重建后符号丢失 → 推回 BB
+    盒子翻转错位（cat 24 cube，2026-08-18 render_cmp 实测 2.8-3.8px）。
+    序列化按 mirror 每轴符号恢复；无属性对象默认全 +1 不翻转。
+    """
+    cube = FakeObj("Cat", "uC", 'MESH', FakeMatrix((0.0, 0.0, 0.0)),
+                   dims=(2.0, 4.0, 6.0))
+    cube["blockblend_mirror"] = (-1.0, 1.0, -1.0)
+    payload = serialize_scene({"objects": [cube], "name": "x"}, scale=1.0)
+    size = payload["cubes"][0]["size"]
+    # dims [2,4,6] → size 轴映射 [x,z,y] = [2,6,4] → mirror (-1,1,-1) → [-2,6,-4]
+    assert size[0] == -2.0, "镜像 x 轴恢复负号"
+    assert size[1] == 6.0, "非镜像 y 轴保持正"
+    assert size[2] == -4.0, "镜像 z 轴恢复负号"
+
+    # 无 mirror 属性 → 全 +1，size 保持正（用户自建对象安全路径）
+    cube2 = FakeObj("Plain", "uP", 'MESH', FakeMatrix((0.0, 0.0, 0.0)),
+                    dims=(2.0, 4.0, 6.0))
+    payload2 = serialize_scene({"objects": [cube2], "name": "x"}, scale=1.0)
+    assert all(s > 0 for s in payload2["cubes"][0]["size"])
 
 
-def test_empty_blockblend_id_auto_generates_and_persists():
+
     """blockblend_id 为空串时自动生成 uuid 并写回（无需人工干预），不是回退指针。"""
     cube = FakeObj("Cube", "", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))
     payload = serialize_scene({"objects": [cube], "name": "x"}, scale=1.0)
