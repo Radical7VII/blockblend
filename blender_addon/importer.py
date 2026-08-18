@@ -1200,14 +1200,7 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
     for b in bones:
         pivots[b["id"]] = coord.to_bl_vec(b["pivot"], scale)
     for c in cubes:
-        # cube 的**模型坐标** pivot = bone 模型坐标 + cube 局部 pivot（BB
-        # bedrock 格式：cube.pivot 是相对 bone 的局部；bone.pivot 是模型坐标）。
-        # 此前只存局部 → _parent_bone 当模型坐标用（location = abs − parent_abs）
-        # 多减了 bone 位置，cube 相对 bone 偏移一个 bone 位置（2026-08-18 修）。
-        # 同一坐标系（to_bl_vec 已映射+除 scale），加法成立。
-        parent_p = pivots.get(c.get("bone"), (0.0, 0.0, 0.0))
-        local_p = coord.to_bl_vec(c["pivot"], scale)
-        pivots[c["id"]] = tuple(parent_p[i] + local_p[i] for i in range(3))
+        pivots[c["id"]] = coord.to_bl_vec(c["pivot"], scale)
 
     def _bone_ctx(bone_id: str):
         """增量模式下父 bone 可能不在本轮 payload（bones 只带变化）：
