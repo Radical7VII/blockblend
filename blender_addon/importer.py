@@ -341,6 +341,31 @@ def _shift_fcurve_points(fc: Any, delta: float) -> None:
             kp.co = (kp.co[0], kp.co[1] + delta)
 
 
+def _reset_parent_inverse(obj: Any) -> None:
+    """强制 matrix_parent_inverse = I。
+
+    `obj.parent = x` 在 Blender 5.x 默认 Keep Transform，会写入非单位
+    inverse 把父旋转抵消掉——视觉变成未旋转绑定姿势（胳膊更贴身、
+    耳朵更平），回写 BB 再叠一次旋转就会「炸开」。赋值 Identity 在
+    5.2 可能被 depsgraph 覆盖，优先原地 .identity()。
+    """
+    mpi = getattr(obj, "matrix_parent_inverse", None)
+    if mpi is None:
+        return
+    ident = getattr(mpi, "identity", None)
+    if callable(ident):
+        try:
+            ident()
+            return
+        except Exception:
+            pass
+    try:
+        import mathutils
+        obj.matrix_parent_inverse = mathutils.Matrix.Identity(4)
+    except Exception:
+        pass
+
+
 def _parent_bone(obj: Any, parent: Any, abs_loc: Tuple,
                  parent_abs_loc: Tuple = (0.0, 0.0, 0.0)) -> None:
     """设置 parent + location rest（标准 Blender 语义：移动/旋转父时子跟随）。
@@ -348,16 +373,7 @@ def _parent_bone(obj: Any, parent: Any, abs_loc: Tuple,
     abs_loc / parent_abs_loc = 模型坐标（BB 语义未旋转绝对，Blender 分量、
     已映射/缩放，来自 payload pivot）。location = abs_loc − parent_abs_loc
     （模型坐标差）：BB 渲染公式（子显示 = 父世界 + R_parent·(oc − oc_parent)）
-    与 Blender 标准 parent（world = 父矩阵 × 局部）同构，R⁻¹ 已在模型坐标
-    定义中消掉。顶层对象（parent=None）：location = abs_loc（根无旋转，
-    模型坐标 = 世界）。
-
-    2026-08-05 从 mcblend keep-transform 改（详见 337e516 前注释）：
-    keep-transform（matrix_parent_inverse 抵消）下移动/旋转父时子世界位置
-    不动，而 BB 端移动 group 时子绝对位置跟随 → 双向同步两端不一致。
-
-    matrix_parent_inverse 显式重置为 identity：旧场景（keep-transform 导入）
-    残留的非单位 inverse 会继续抵消父变换，必须清掉（顺带迁移）。
+    与 Blender 标准 parent（world = 父矩阵 × 局部）同构。
     """
     if parent is None:
         _set_rest_location(obj, abs_loc)
@@ -367,13 +383,12 @@ def _parent_bone(obj: Any, parent: Any, abs_loc: Tuple,
                      f"abs_loc={debuglog.fmt(abs_loc)}")
         return
     new_loc = tuple(abs_loc[i] - parent_abs_loc[i] for i in range(3))
-    _set_rest_location(obj, new_loc)
+    # 先挂父再写局部：避免「先写成局部当世界、再 Keep Transform」把
+    # inverse 算到错误世界位置上。
     obj.parent = parent
-    try:
-        import mathutils
-        obj.matrix_parent_inverse = mathutils.Matrix.Identity(4)
-    except Exception:
-        pass
+    _reset_parent_inverse(obj)
+    _set_rest_location(obj, new_loc)
+    _reset_parent_inverse(obj)
     debuglog.log(f"[BB→BL] parent {getattr(obj, 'name', '?')}"
                  f"({getattr(obj, 'type', '?')}, {getattr(obj, 'blockblend_id', '?')}) → "
                  f"{getattr(parent, 'name', '?')} "
@@ -1255,8 +1270,15 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
             _parent_bone(obj, parent, pivots[c["id"]],
                          pivots.get(bone_id, (0.0, 0.0, 0.0)))
 
+    # 5.2：parent 赋值后 depsgraph 可能重写 inverse。刷新后再清一次。
+    _refresh_matrices()
+    for o in list(bone_objs.values()) + list(cube_objs.values()):
+        if o is not None:
+            _reset_parent_inverse(o)
+
     # 导入不得把 cube 枢轴挪到盒心：BB origin 是关节，盒体常沿 +Y 伸出，
     # 归中 = 对象 origin 朝 BL +Z 漂；回写 BB 时 from 相对新枢轴变 -Y。
+
 
     # 5. 删除：全量 = blockblend_id 非空且不在新 payload 的对象（子先于父）；
     #    增量 = 只删 deleted 显式列出的 id（不碰 payload 外的对象）

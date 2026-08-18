@@ -382,3 +382,35 @@ def test_multi_layer_rotated_roundtrip_preserves_positions():
         for i in range(3):
             assert abs(fc["origin"][i] - c["origin"][i]) < 1e-1, \
                 f'cube {c["id"]} origin[{i}] 漂移: {fc["origin"][i]} vs {c["origin"][i]}'
+
+    # 视觉：BL 合成世界网格中心（BB 坐标）必须等于 BB 按父旋转绕 pivot 转出来的位置。
+    import math
+    from blender_addon import coord as _coord
+
+    def _rz(deg, v):
+        a = math.radians(deg)
+        c, s = math.cos(a), math.sin(a)
+        return (v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2])
+
+    def _bb_visual(p, chain):
+        for pivot, rz in reversed(chain):
+            d = (p[0] - pivot[0], p[1] - pivot[1], p[2] - pivot[2])
+            d = _rz(rz, d)
+            p = (pivot[0] + d[0], pivot[1] + d[1], pivot[2] + d[2])
+        return p
+
+    dabi = next(o for o in scene.objects if o.blockblend_id == "DaBi")
+    vs = dabi.data.vertices
+    ctr = tuple(sum(v[i] for v in vs) / len(vs) for i in range(3))
+    mw = dabi.matrix_world
+    w = (
+        mw[0][0] * ctr[0] + mw[0][1] * ctr[1] + mw[0][2] * ctr[2] + mw[0][3],
+        mw[1][0] * ctr[0] + mw[1][1] * ctr[1] + mw[1][2] * ctr[2] + mw[1][3],
+        mw[2][0] * ctr[0] + mw[2][1] * ctr[1] + mw[2][2] * ctr[2] + mw[2][3],
+    )
+    got = _coord.pivot_from_translation(w, SCALE)
+    box_c = (-4.9 + 2.55 / 2, 19.99 + 6.0 / 2, -1.5 + 3.0 / 2)
+    exp = _bb_visual(box_c, [((0, -4, 0), 0), ((0, 16, 0), 0), ((-3.65, 25.95, 0), -18)])
+    for i in range(3):
+        assert abs(got[i] - exp[i]) < 1e-4, f"DaBi 视觉中心[{i}] {got[i]} vs {exp[i]}"
+
