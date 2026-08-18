@@ -134,10 +134,6 @@ class BlockBlendPanel(bpy.types.Panel):
         row = layout.row(align=True)
         row.operator("blockblend.pull", text="同步到 Blender", icon='IMPORT')
 
-        # 懒同步（复选框开关，默认勾选）：编辑不自动推送——拖拽变换左键确认
-        # 后立即同步，或编辑停止后自动同步；拖拽过程不推送（不卡）。
-        layout.prop(scene, "blockblend_lazy_sync", text="懒同步", icon='TIME')
-
         # 连接：端口在偏好设置
         # 动画时间映射：帧号直映（默认）/ 时间归一化
         layout.prop(scene, "blockblend_time_mode")

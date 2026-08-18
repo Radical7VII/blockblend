@@ -6,7 +6,6 @@
 """
 import bpy
 import threading
-import time
 import traceback
 from datetime import datetime
 from typing import Dict
@@ -211,41 +210,13 @@ def _frame_range_changed(scene) -> bool:
     return False
 
 
-def _clear_timer():
-    """注销挂起的防抖 timer（幂等；timer 可能已被执行/注销，吞异常）。"""
-    global _timer
-    if _timer is not None:
-        try:
-            bpy.app.timers.unregister(_timer)
-        except Exception:
-            pass
-        _timer = None
-
-
 def _mark_dirty():
-    """置脏并调度防抖 timer。depsgraph 更新与可见性轮询共用的触发入口。
-
-    防抖语义（2026-08-18 修）：每次更新都**重置** timer——此前只在
-    `_timer is None` 时注册，拖拽 bone/cube >500ms 时 timer 触发推送
-    （**拖拽进行中**）→ BB 端反复 apply → 明显卡顿。现在重置：松手静默
-    `_debounce_ms` 后推一次（拖拽中不推）。
-
-    懒同步（`blockblend_lazy_sync`，默认勾选）：只标 dirty + 记录编辑时刻，
-    **不调度防抖 timer**（编辑不自动推）——靠 `_on_vis_poll` 的变换确认
-    检测（active_operator 非空→空，尽力）或**静止兜底**（编辑停止
-    `_LAZY_STALL_MS` 后自动推，保证不卡死）。拖拽中持续重置编辑时刻 →
-    静止兜底不触发；左键确认后静止 → 推。取消勾选 = 防抖自动推。
-    """
-    global _dirty, _timer, _last_edit_time
+    """置脏并调度防抖 timer。depsgraph 更新与可见性轮询共用的触发入口。"""
+    global _dirty, _timer
     _dirty = True
-    _last_edit_time = time.time()
-    scene = bpy.context.scene
-    lazy = bool(getattr(scene, "blockblend_lazy_sync", True)) if scene else False
-    _clear_timer()
-    if lazy:
-        return
-    delay = max(0.001, _debounce_ms() / 1000.0)
-    _timer = bpy.app.timers.register(_timer_callback, first_interval=delay)
+    if _timer is None:
+        delay = max(0.001, _debounce_ms() / 1000.0)
+        _timer = bpy.app.timers.register(_timer_callback, first_interval=delay)
 
 
 def _has_action_change(depsgraph) -> bool:
@@ -329,8 +300,6 @@ def _on_vis_poll():
     常规防抖+发送链路（序列化/指纹/回声判定全部复用）。返回下次间隔
     保持常驻。enabled=False 时空转（不更新基线：开启后首轮对比旧基线
     若触发，内容与 sync_now 全量一致，被回声判定吞掉，无多余推送）。
-    变换确认检测（_check_transform_confirm）与懒同步静止兜底复用本轮询，
-    不新增 timer。
     """
     global _vis_timer, _last_vis_sig
     scene = bpy.context.scene
@@ -339,72 +308,11 @@ def _on_vis_poll():
         return None
     if not scene.blockblend_enabled:
         return _VIS_POLL_INTERVAL
-    _check_transform_confirm()
-    # 懒同步静止兜底：编辑已停止 _LAZY_STALL_MS（左键确认/松手后静止）→ 自动推
-    if (_dirty and getattr(scene, "blockblend_lazy_sync", True)
-            and time.time() - _last_edit_time > _LAZY_STALL_MS / 1000.0):
-        debuglog.log("[BL→BB] 懒同步：编辑静止，推送挂起编辑")
-        flush_pending()
     sig = _visibility_sig(scene)
     if sig != _last_vis_sig:
         _last_vis_sig = sig
         _mark_dirty()
     return _VIS_POLL_INTERVAL
-
-
-# 懒同步（2026-08-18）：上次编辑时刻（_mark_dirty 记录）——静止兜底用。
-# active_operator 检测不可靠（Blender API 返回「最后执行的 operator」而非
-# 当前 modal 状态，社区确认），懒同步必须有「编辑静止 N ms 自动推」兜底，
-# 否则可能永不推。
-_last_edit_time: float = 0.0
-# 懒同步静止兜底：编辑停止后自动推（拖拽中持续重置 _last_edit_time 不触发）
-_LAZY_STALL_MS = 3000
-
-# 懒同步：上次轮询时的 active_operator（变换 modal 进行中非空，结束变空）
-_last_active_op: str | None = None
-
-
-def _check_transform_confirm():
-    """变换确认同步（默认启用，2026-08-18）：active_operator 非空 → 空
-    = 变换（G/R/S）左键确认/Enter 结束 → 立即 flush 挂起编辑（不等防抖）。
-
-    用户语义：拖拽变换 → 左键点击确认变换结果 → 此时同步到 BB。取消
-    （右键/Esc）位置已回滚 → 序列化指纹 = ack 基线 → 回声跳过不推。
-    非变换编辑（属性面板/增删对象/动画）不走 modal → 不触发，走常规防抖。
-    「变换确认同步」复选框关闭时不做确认即时 flush（全部防抖）。
-    250ms 粒度（复用可见性轮询），确认到推送延迟 ≤250ms，可接受。
-    """
-    global _last_active_op
-    scene = bpy.context.scene
-    if scene is None or not scene.blockblend_enabled:
-        _last_active_op = None
-        return
-    cur = None
-    try:
-        ao = bpy.context.active_operator
-        cur = ao.bl_idname if ao is not None else None
-    except Exception:
-        cur = None
-    if (_last_active_op is not None and cur is None and _dirty
-            and getattr(scene, "blockblend_lazy_sync", True)):
-        debuglog.log("[BL→BB] 变换确认，推送挂起编辑")
-        flush_pending()
-    _last_active_op = cur
-
-
-def cancel_debounce():
-    """取消挂起的防抖 timer（开启懒同步时 props 回调调用）；dirty 保留。"""
-    _clear_timer()
-
-
-def flush_pending():
-    """懒同步手动确认：立即推送挂起的编辑（面板「确认同步」按钮/变换确认）。
-
-    直接走 _timer_callback 的完整链路（序列化/指纹/回声判定/增量/发送），
-    只是不依赖 timer。_timer_callback 返回的下一间隔被忽略（无 timer）。
-    """
-    _clear_timer()
-    _timer_callback()
 
 
 def _start_vis_poll():

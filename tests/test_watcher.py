@@ -689,9 +689,6 @@ class _FakeVisObj:
 def _vis_scene(*objs):
     scene = mock.MagicMock()
     scene.objects = list(objs)
-    # MagicMock 属性访问返回 truthy；必须显式关掉懒同步，否则 _mark_dirty
-    # 误判懒同步分支不调度防抖（2026-08-18）。
-    scene.blockblend_lazy_sync = False
     return scene
 
 
@@ -776,151 +773,11 @@ def test_vis_poll_idles_when_disabled(fake_bpy):
     assert watcher._last_vis_sig == (), "空转不得更新基线"
 
 
-def test_mark_dirty_lazy_skips_schedule_false_debounces(fake_bpy):
-    """懒同步勾选：_mark_dirty 只标 dirty + 记编辑时刻，不调度防抖 timer。
-
-    2026-08-18 定稿：懒同步 = 编辑不自动推（等变换确认/静止兜底），否则
-    「没区别」——上一版 _mark_dirty 仍调度导致勾选后松手 500ms 照样推。
-    取消勾选：恢复防抖调度。
-    """
-    from blender_addon import watcher
-    scene = _vis_scene(_FakeVisObj("C", "c1"))
-    scene.blockblend_lazy_sync = True
-    scene.blockblend_enabled = True
-    watcher.bpy.context.scene = scene
-    watcher._dirty = False
-    watcher._timer = None
-    registered = []
-    with mock.patch.object(watcher, "_debounce_ms", return_value=500), \
-            mock.patch.object(
-                watcher.bpy.app.timers, "register",
-                side_effect=lambda cb, **kw: registered.append(cb) or object()):
-        watcher._mark_dirty()
-    assert watcher._dirty is True, "编辑标脏"
-    assert registered == [], "懒同步不调度防抖 timer"
-    assert watcher._last_edit_time > 0, "记录编辑时刻（静止兜底用）"
-
-    # 取消勾选 → 恢复防抖
-    scene.blockblend_lazy_sync = False
-    watcher._dirty = False
-    watcher._timer = None
-    registered.clear()
-    with mock.patch.object(watcher, "_debounce_ms", return_value=500), \
-            mock.patch.object(
-                watcher.bpy.app.timers, "register",
-                side_effect=lambda cb, **kw: registered.append(cb) or object()):
-        watcher._mark_dirty()
-    assert watcher._timer_callback in registered, "取消勾选恢复防抖调度"
-
-
-def test_transform_confirm_flushes_on_left_click(fake_bpy):
-    """变换确认同步（默认勾选）：active_operator 非空→空（左键确认）且有
-    dirty → flush（立即推，不等防抖）。复选框关闭时不做确认即时 flush。
-    """
-    from blender_addon import watcher
-    scene = _vis_scene(_FakeVisObj("C", "c1"))
-    scene.blockblend_lazy_sync = True
-    scene.blockblend_enabled = True
-    watcher.bpy.context.scene = scene
-    watcher._dirty = True
-    watcher._last_active_op = None
-    flushed = []
-
-    # 变换进行中：active_operator 非空 → 不推
-    op = mock.MagicMock()
-    op.bl_idname = "TRANSFORM_OT_translate"
-    watcher.bpy.context.active_operator = op
-    with mock.patch.object(watcher, "flush_pending",
-                           side_effect=lambda: flushed.append(1)):
-        watcher._check_transform_confirm()
-    assert flushed == [], "变换进行中不推送"
-    assert watcher._last_active_op == "TRANSFORM_OT_translate"
-
-    # 变换结束（左键确认）：active_operator 变空 + dirty → 推送
-    watcher.bpy.context.active_operator = None
-    with mock.patch.object(watcher, "flush_pending",
-                           side_effect=lambda: flushed.append(1)):
-        watcher._check_transform_confirm()
-    assert flushed == [1], "变换确认后推送挂起编辑"
-    assert watcher._last_active_op is None
-
-    # 无 dirty（确认但没编辑）→ 不推
-    watcher._dirty = False
-    watcher._last_active_op = "TRANSFORM_OT_translate"
-    watcher.bpy.context.active_operator = None
-    with mock.patch.object(watcher, "flush_pending",
-                           side_effect=lambda: flushed.append(1)):
-        watcher._check_transform_confirm()
-    assert flushed == [1], "无编辑不推"
-
-    # 复选框关闭：变换确认不 flush（保持防抖）
-    scene.blockblend_lazy_sync = False
-    watcher._dirty = True
-    watcher._last_active_op = "TRANSFORM_OT_translate"
-    watcher.bpy.context.active_operator = None
-    with mock.patch.object(watcher, "flush_pending",
-                           side_effect=lambda: flushed.append(1)):
-        watcher._check_transform_confirm()
-    assert flushed == [1], "复选框关闭不做确认即时 flush"
-
-
-def test_lazy_stall_fallback_flushes(fake_bpy):
-    """懒同步静止兜底：编辑停止 _LAZY_STALL_MS 后自动 flush。
-
-    active_operator 检测不可靠（Blender API 返回最后执行的 operator），
-    静止兜底保证懒同步下编辑不会永不推（2026-08-18）。拖拽中持续重置
-    编辑时刻 → 不触发。
-    """
-    from blender_addon import watcher
-    scene = _vis_scene(_FakeVisObj("C", "c1"))
-    scene.blockblend_lazy_sync = True
-    scene.blockblend_enabled = True
-    watcher.bpy.context.scene = scene
-    watcher._dirty = True
-    watcher._last_edit_time = time.time() - 4.0  # 静止超过 3s
-    watcher._last_active_op = None
-    flushed = []
-    with mock.patch.object(watcher, "flush_pending",
-                           side_effect=lambda: flushed.append(1)):
-        watcher._on_vis_poll()
-    assert flushed == [1], "编辑静止超时自动推"
-
-    # 拖拽中（编辑时刻新）→ 不推
-    watcher._dirty = True
-    watcher._last_edit_time = time.time()
-    flushed.clear()
-    with mock.patch.object(watcher, "flush_pending",
-                           side_effect=lambda: flushed.append(1)):
-        watcher._on_vis_poll()
-    assert flushed == [], "拖拽中不推"
-
-
-def test_flush_pending_immediate_push(fake_bpy):
-    """flush_pending 立即序列化+发送（不依赖防抖 timer），发送后清脏。"""
-    from blender_addon import watcher
-    watcher._dirty = True
-    watcher._timer = None
-    watcher._sending = False
-    watcher._last_acked_fp = "other-fp"
-    watcher._sent_fps = None
-    watcher._sent_fps_scene_id = None
-    with mock.patch.object(watcher, "_serialize", return_value=PAYLOAD), \
-            mock.patch.object(watcher, "_debounce_ms", return_value=500), \
-            mock.patch.object(watcher, "payload_fingerprint",
-                              return_value="fp-new"), \
-            mock.patch.object(watcher, "_start_send",
-                              return_value=True) as send:
-        watcher.flush_pending()
-    send.assert_called_once()
-    assert watcher._dirty is False, "发送成功清脏"
-
-
 def test_depsgraph_update_still_marks_dirty(fake_bpy):
     """depsgraph 变更仍走置脏调度（_mark_dirty 重构不回归）。"""
     from blender_addon import watcher
     scene = _vis_scene(_FakeVisObj("C", "c1"))
     scene.blockblend_enabled = True
-    watcher.bpy.context.scene = scene  # _mark_dirty 读 context.scene（非参数）
     watcher._dirty = False
     watcher._timer = None
     registered = []
