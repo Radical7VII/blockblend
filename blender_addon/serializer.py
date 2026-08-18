@@ -638,7 +638,9 @@ def _model_position(obj: Any, ancestor: Any, scale: float,
 # 调 clear_uv_cache() 失效。上限防止大场景缓存无限膨胀。
 _uv_cache: Dict[int, Any] = {}
 _uv_sig_cache: Dict[int, tuple] = {}
-_UV_CACHE_LIMIT = 256
+# 上限必须覆盖大场景 cube 数（937 cube 模型之前 256 频繁 clear → UV 缓存
+# 命中率低，移动 bone 全量重算 UV 97ms；2026-08-18 提到 8192 覆盖千级 cube）
+_UV_CACHE_LIMIT = 8192
 
 
 def clear_uv_cache() -> None:
