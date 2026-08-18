@@ -7,14 +7,18 @@ import blender_addon.serializer as _ser
 
 @pytest.fixture(autouse=True)
 def _clear_anim_cache():
-    """每个测试前清空动画缓存(指纹表 + 懒算快照),避免测试间串扰。"""
+    """每个测试前清空动画缓存(指纹表 + 懒算快照)与 UV 提取缓存,
+    避免测试间串扰。UV 缓存按 id(mesh)——Python 测试里短期对象 id 会复用,
+    不清会导致跨测试命中 stale UV（真实 Blender 场景对象长期存活,无此风险）。"""
     _anim_cache.clear()
     _ser._anim_last_binding = None
     _ser._anim_last_result = None
+    _ser.clear_uv_cache()
     yield
     _anim_cache.clear()
     _ser._anim_last_binding = None
     _ser._anim_last_result = None
+    _ser.clear_uv_cache()
 
 
 def _matmul(a, b):

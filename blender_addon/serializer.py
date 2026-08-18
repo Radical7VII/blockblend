@@ -538,10 +538,17 @@ def _uv_sig(obj: Any) -> tuple:
 
     直接展开全部 loop 的 uv 值：一个 cube 只有 24 个 loop，成本可忽略，
     而按「UV 层是否存在」这种粗粒度签名会漏掉真正的展开编辑。
+
+    缓存：与 _cube_uv 同 key（id(mesh)），拖拽 bone 不改 mesh 数据 → 复用。
+    材质名/纹理尺寸变化也走 depsgraph MESH 更新 → clear_uv_cache() 失效。
     """
     mesh = getattr(obj, "data", None)
     if mesh is None:
         return ()
+    cache_key = id(mesh)
+    cached = _uv_sig_cache.get(cache_key)
+    if cached is not None:
+        return cached
     layers = getattr(mesh, "uv_layers", None)
     layer = getattr(layers, "active", None) if layers is not None else None
     data = getattr(layer, "data", None) if layer is not None else None
@@ -553,7 +560,11 @@ def _uv_sig(obj: Any) -> tuple:
                 for d in data)
         except (TypeError, IndexError, AttributeError):
             uvs = ()
-    return (_material_name(mesh), tuple(_texture_size(obj, mesh) or ()), uvs)
+    result = (_material_name(mesh), tuple(_texture_size(obj, mesh) or ()), uvs)
+    if len(_uv_sig_cache) >= _UV_CACHE_LIMIT:
+        _uv_sig_cache.clear()
+    _uv_sig_cache[cache_key] = result
+    return result
 
 
 def _scene_id(scene: Any, fallback: str) -> str:
@@ -621,6 +632,22 @@ def _model_position(obj: Any, ancestor: Any, scale: float,
         visiting.discard(id(obj))
 
 
+# UV 提取缓存（2026-08-18）：937 cube 全量序列化中 _cube_uv 占 65%。
+# 拖拽 bone/移动对象不改 mesh 数据（UV 不变）→ 按 id(mesh) 缓存复用。
+# mesh 被修改（UV 编辑/apply 重建）由 watcher 的 depsgraph MESH 更新事件
+# 调 clear_uv_cache() 失效。上限防止大场景缓存无限膨胀。
+_uv_cache: Dict[int, Any] = {}
+_uv_sig_cache: Dict[int, tuple] = {}
+_UV_CACHE_LIMIT = 256
+
+
+def clear_uv_cache() -> None:
+    """清空 UV 提取/签名缓存。watcher 在 depsgraph 出现 MESH 数据块更新时调用。"""
+    global _uv_cache, _uv_sig_cache
+    _uv_cache = {}
+    _uv_sig_cache = {}
+
+
 def _material_name(mesh: Any):
     """mesh 的主材质名 → BB 纹理名。无材质槽返回 None。
 
@@ -684,9 +711,18 @@ def _cube_uv(obj: Any, mesh: Any, tex_size):
     Mesh > Cube）面序/环序与 importer 建的网格完全不同，按下标取面必错。
     角点归属靠顶点在 BB 空间的极值位判定，再交给 coord.solve_face_uv 反解
     矩形与 rotation（importer 写 UV 的严格逆）。
+
+    性能缓存（2026-08-18）：937 cube 模型全量序列化 197ms 中 _cube_uv 占
+    127ms。拖拽 bone / 移动对象不改 mesh 数据（UV 不变）→ 提取结果按
+    id(mesh) 缓存复用。mesh 被修改（UV 编辑 / apply 重建新 mesh.data）由
+    watcher 的 depsgraph MESH 更新事件调 clear_uv_cache() 失效。
     """
     if tex_size is None:
         return None
+    cache_key = id(mesh)
+    cached = _uv_cache.get(cache_key)
+    if cached is not None:
+        return cached
     layers = getattr(mesh, "uv_layers", None)
     layer = getattr(layers, "active", None) if layers is not None else None
     data = getattr(layer, "data", None) if layer is not None else None
@@ -761,7 +797,11 @@ def _cube_uv(obj: Any, mesh: Any, tex_size):
         if rot:
             entry["rotation"] = int(rot)
         out[side] = entry
-    return out or None
+    result = out or None
+    if len(_uv_cache) >= _UV_CACHE_LIMIT:
+        _uv_cache.clear()
+    _uv_cache[cache_key] = result
+    return result
 
 
 def _cube_inflate(obj: Any) -> float:

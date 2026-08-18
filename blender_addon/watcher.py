@@ -227,6 +227,17 @@ def _on_depsgraph_update(scene, depsgraph):
     global _anim_dirty
     if not scene.blockblend_enabled:
         return
+    # MESH 数据块更新（UV 编辑 / apply 重建 mesh / 材质槽变化）→ UV 提取
+    # 缓存失效。拖拽 bone（EMPTY 事件）不改 mesh 数据 → 缓存保留，序列化
+    # 省掉 937 cube 的 UV 重提取（2026-08-18 性能优化）。
+    try:
+        has_mesh_update = any(
+            isinstance(upd.id, bpy.types.Mesh) for upd in depsgraph.updates)
+    except Exception:
+        has_mesh_update = False
+    if has_mesh_update:
+        from .serializer import clear_uv_cache
+        clear_uv_cache()
     # 播放范围变化(动画 length 跟随)或几何/动画变更 → 触发
     if _frame_range_changed(scene):
         # 播放范围决定动画 length 与 keyframe time 偏移：必须重算动画
