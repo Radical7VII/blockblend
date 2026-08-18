@@ -2,6 +2,8 @@
 
 Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockbench plugin（TypeScript），HTTP JSON 协议，端口 32456。
 
+**同步架构（2026-08-18 用户决策）**：**BL→BB 实时**（depsgraph 监听 → 防抖 → POST /sync）+ **BB→BL 手动**（Blender 点「同步到 Blender」→ GET /snapshot 拉取合并）。BB 端**不再自动推回**（finished_edit/load_project/new_project 监听器已移除）——消除双向回声死循环。receiver.py 不再启动（`__init__.py` register 已去掉 `receiver.start`），手动拉取走 `client.get_snapshot`。
+
 ## 硬边界（违反就是 bug）
 
 - **Blender 端访问 bpy 数据必须在主线程**。序列化在主线程完成后，纯 dict 交子线程发送。`watcher.py`。
@@ -51,16 +53,22 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **错误报告**：Operator 用 `self.report({'ERROR'},...)`（唯一写 Info Editor 的通道）；timer/线程用 `print('[blockblend]...')` + 写 `scene.blockblend_last_error`（面板状态框）；`errors.py` 装 `sys/threading.excepthook` 兜底（子线程不能碰 bpy）。macOS Finder 启动丢 stdout 是平台限制。
 - **scene_id 是稳定 id**（`Scene.blockblend_id`）非场景名：重命名场景不触发 BB 端全清重建。改 scene_id 语义/指纹键时两者同步。
 
-## 双向同步（四期 v2，详见 `docs/specs/2026-08-04-blockblend-bidirectional-sync.md`）
+## 同步架构（2026-08-18 起：BL→BB 实时 + BB→BL 手动）
 
-- **触发 = 操作完成**：GL 防抖 80ms（无偏好兑底 500）；BB 事件驱动 `finished_edit`（`Undo.finishEdit()` 派发）→ 500ms 静默。不走 Undo 的修改（控制台/脚本/纹理绘制）不触发 BB→GL（已知限制）。BB cube 序列化 origin/size 烘焙 inflate+stretch（源码 `adjustFromAndToForInflateAndStretch` 同式），指纹含 stretch。
-- **回环终止 = 方向感知**：BB apply 后重置 pushBaseline（不推自己 apply 结果）；GL `ack_fingerprint` 基线对比（序列化指纹 == BB 推来内容 → 回声/幂等不推）。**BB 端基线 = 序列化快照时刻指纹**（非完成时指纹，否则吞在途编辑）。GL 端基线前移只在推送成功时。
-- **BB→GL 确认协议**：BB 推送带单调 `seq`（localStorage 持久化），receiver 拒旧包回 `200+stale`（基线不动不重试）；apply 完成回 **200=已应用** / **500=失败/禁用/超时**（`APPLY_CONFIRM_TIMEOUT=8s`）；BB 失败退避重试（1→2→4→8→10s）+ fetch 在途去重（`repushPending`）。**「被更新推送覆盖」= stale 不是失败**：排队中的旧包被新包 supersede 时回 `200+stale`（holder 置 `stale` 标志），回 500 会让 BB 端退避重试、重试又去 supersede 新包，白白多轮往返。协议级坏包（非法 JSON / `deleted` 等字段非 list）回 **400**，不是 500——500 会让发送端对永久性坏包无限重试。
-- **增量同步 v3**：`SyncPayload.deleted` 字段存在 = 增量（只 upsert payload 内对象 + 删 deleted，**不做差集**——否则未发送的未变化对象被误删）；缺失 = 全量。旧端 v2 收 v3 → 400 拒绝。**两端对称增量**：GL `_sent_fps`/`to_incremental` ↔ BB `sentFps`/`serializeIncremental`（变化对象 + deleted，首推/场景切换全量）。BB 端增量加父链锚点展开（`expandAncestors`：挂 bone 的 cube 不摘挂根）。cube 指纹含 UV 面/纹理（`texSig`=name+w×h 非 uuid，纹理改名/改尺寸也触发）。
-- **冲突 = 后改者赢**（last-write-wins），无检测/提示。receiver 随 addon register 启动（`__init__.py`，与「开启」开关无关，BB 推送不需 GL 开同步）。分域权威已移除（无 `bb_model_authority`/方向锁/follow.py/导入 JSON UI；`protectModelDomain` 保留兼容旧客户端）。
-- **BB 端生命周期必须清干净**：`onunload` 要清 `retryTimer`（`clearRetry()`）+ 重置 `pushing`/`repushPending`/`dirtySince`，并置 `unloaded` 让 `pushSnapshot` 入口短路。漏清则退避期禁用/重载后定时器到期仍 POST，且在途 fetch 的 `finally` 会再补一次推送；`pushing` 不重置则重载后每次编辑都被判在途、永不推送。
-- **工程切换用 `projectEpoch` 作废在途基线**：`onProjectChange` 清 `sentFps` 的同时自增 epoch，`pushSnapshot` 成功回调发现 epoch 变了就**不前移** `sentFps`/`pushBaseline`。否则在途推送的成功回调会把**旧工程**指纹表写回刚清空的表，`repushPending` 触发的推送变成「带 deleted 的增量」，破坏「切工程首推必须全量」不变量。
-- **server 必须挂 `on('error')`**：`EADDRINUSE` 是异步 error 事件，无监听器时 EventEmitter 抛未捕获异常且 `start()` 的 Promise 永不 settle → 「端口被占用」提示永不出现，用户开第二个 Blockbench 实例时插件静默失效。
+**方向一（BL→BB，实时）**：
+- **触发 = 操作完成**：GL 防抖 80ms（无偏好兑底 500）→ POST /sync 全量/增量。不走 Undo 的修改（控制台/脚本/纹理绘制）不触发。BB cube 序列化 origin/size 烘焙 inflate+stretch（源码 `adjustFromAndToForInflateAndStretch` 同式），指纹含 stretch。
+- **增量同步 v3**：`SyncPayload.deleted` 字段存在 = 增量（只 upsert payload 内对象 + 删 deleted，**不做差集**——否则未发送的未变化对象被误删）；缺失 = 全量。BL 端 `_sent_fps`/`to_incremental` 增量，首推/场景切换全量。BB 端 applier 按 id diff。
+- **回声终止**：BB apply 后重置 pushBaseline（不推自己 apply 结果——虽然 BB 不再反向推，保留防「BL 推回」的语义兜底）。BL 端 `_last_acked_fp` 推送成功前移。
+
+**方向二（BB→BL，手动，2026-08-18 改）**：
+- 只有 Blender 点「同步到 Blender」（`BlockBlendPullOperator`）→ `client.get_snapshot()` GET /snapshot → `apply_snapshot` 合并进场景。
+- BB 端**不自动推回**：`finished_edit`/`load_project`/`new_project` 监听器已移除（onload 里 `editListener/loadListener/newProjectListener = null`），`markDirty/detectAndPush/pushSnapshot/seq/retry/repushPending` 全部不可达（代码保留潜在复用）。这是 2026-08-18 为消除**双向回声死循环**（BB apply 后 markDirty 静默窗口 + BL 回声可周期性互推）做的决策。
+- `receiver.py` 不再启动（`__init__.py` register 已去 `receiver.start`）。`ack_fingerprint`/`_apply_epoch` 等 apply 路径代码保留但无触发源。
+- **手动拉取幂等**：apply 后不刷 ack 基线会导致回声推回（拉下来的内容原样推回 BB）——PullOperator apply 后调 `watcher.ack_fingerprint()` 防回声（沿用）。
+
+**server 必须挂 `on('error')`**：`EADDRINUSE` 是异步 error 事件，无监听器时 EventEmitter 抛未捕获异常且 `start()` 的 Promise 永不 settle → 「端口被占用」提示永不出现，用户开第二个 Blockbench 实例时插件静默失效。
+
+**冲突 = 后改者赢**（last-write-wins），无检测/提示。分域权威已移除（无 `bb_model_authority`/方向锁/follow.py/导入 JSON UI；`protectModelDomain` 保留兼容旧客户端）。
 
 ## 坐标系（最容易改错的地方）
 
@@ -77,11 +85,11 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。翻 X（用户 2026-08-04
 ## 常用命令
 
 ```bash
-# Python 测试（294 个：291 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
+# Python 测试（296 个：293 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
 # venv 路径按平台：macOS/Linux `.venv/bin/python`，Windows `.venv/Scripts/python.exe`
 .venv/bin/python -m pytest tests/
 
-# TS 测试（94 个，无需 Blockbench）
+# TS 测试（83 个，无需 Blockbench；index.test 已改为验证「禁用自动推送」）
 cd blockbench_plugin && node --test --experimental-strip-types *.test.ts
 
 # 构建 Blockbench 插件 → dist/blockblend.js

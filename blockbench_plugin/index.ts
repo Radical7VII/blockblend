@@ -345,20 +345,19 @@ BBPlugin.register('blockblend', {
       maxCubesSetting = null;
     }
     pushBaseline = projectFingerprint();
-    // 场景切换（load/new_project）重置增量基线 sentFps：旧工程指纹表当
-    // diff 基线时，新工程对象全部算新增、旧工程 id 全部进 deleted → BL 端
-    // 按 deleted 误删共享 id 对象（复制场景 blockblend_id 保留，2026-08-07
-    // 与 BL 端 _sent_fps_scene_id 绑定对称）。重置为空表 → 首推全量（不带
-    // deleted），BL 端按全量差集合并，切工程安全。pushBaseline 不动：旧基线
-    // 与新工程指纹不同 → detectAndPush 判定变化 → 触发全量首推。
-    const onProjectChange = () => {
-      projectEpoch += 1;   // 在途推送的成功回调据此丢弃旧工程基线
-      sentFps = new Map();
-      markDirty();
-    };
-    editListener = Blockbench.on('finished_edit', markDirty);
-    loadListener = Blockbench.on('load_project', onProjectChange);
-    newProjectListener = Blockbench.on('new_project', onProjectChange);
+    // BB → BL 变化检测推送（双向同步 v2，事件驱动）——2026-08-18 起禁用：
+    // 用户决策改为「BL→BB 实时 + BB→BL 手动（BL 点"同步到 Blender"拉取）」。
+    // 不再注册 finished_edit/load_project/new_project 监听器 → BB 从不自动推回
+    // BL，彻底消除双向回声死循环（此前 apply 后 markDirty 静默窗口 + BL 回声
+    // 可形成周期性互推）。手动拉取走 GET /snapshot（onSnapshot → serializeProject），
+    // 不经 pushSnapshot 链路。markDirty/detectAndPush/pushSnapshot 代码保留
+    // （潜在复用），但无事件触发 = 不可达。
+    //
+    // 注：onSync（BL→BB apply）仍会重置 pushBaseline/sentFps —— 虽单向下不再
+    // 需要防反向推，但保留无害且语义清晰（BL 推来内容视为已同步）。
+    editListener = null;
+    loadListener = null;
+    newProjectListener = null;
   },
   onunload() {
     editListener?.delete();

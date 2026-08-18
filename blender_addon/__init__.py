@@ -9,17 +9,18 @@ bl_info = {
 }
 
 def register():
-    from . import props, watcher, ui, receiver, errors
+    from . import props, watcher, ui, errors
     props.register()
     ui.register()
     watcher.register()
-    receiver.start()
+    # 2026-08-18：BB→BL 改为手动（点「同步到 Blender」拉取 GET /snapshot），
+    # 不再自动接收 BB 推送 → 不启动 receiver。receiver.py 保留（潜在复用），
+    # 手动拉取走 client.get_snapshot，不经本地接收端。
     errors.install()
 
 
 def unregister():
-    from . import props, watcher, ui, receiver, errors
-    receiver.stop()
+    from . import props, watcher, ui, errors
     watcher.unregister()
     ui.unregister()
     props.unregister()

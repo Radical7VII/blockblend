@@ -205,7 +205,7 @@ class BlockBlendStartOperator(bpy.types.Operator):
 class BlockBlendStopOperator(bpy.types.Operator):
     bl_idname = "blockblend.stop"
     bl_label = "停止"
-    bl_description = "停止同步（双向）：取消排队推送与重试，不再响应场景变更，也不再接收 Blockbench 推送"
+    bl_description = "停止同步：取消排队推送与重试，不再响应场景变更（BL→BB 实时停止）；BB→BL 手动拉取不受影响"
 
     def execute(self, context):
         scene = context.scene
@@ -218,7 +218,7 @@ class BlockBlendStopOperator(bpy.types.Operator):
 class BlockBlendPullOperator(bpy.types.Operator):
     bl_idname = "blockblend.pull"
     bl_label = "同步到 Blender"
-    bl_description = "从 Blockbench 拉取全量快照并合并进当前场景（Blockbench 为权威源）"
+    bl_description = "手动从 Blockbench 拉取全量快照合并进当前场景（BB→BL 唯一通道，Blockbench 为权威源）"
 
     def execute(self, context):
         scene = context.scene
