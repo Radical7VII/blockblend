@@ -13,6 +13,8 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **AddonPreferences 属性必须类内注解声明**（`port: bpy.props.IntProperty(...)`），运行时赋值读回 `_PropertyDeferred` 不生效。低频设置（端口/缩放/防抖）在 Preferences，面板只留高频控件。
 - **坐标映射翻 X**（用户 2026-08-04 决策，保定向预览一致）：位置/向量 `[-x, z, y]`；旋转 `(-rad(rx), rad(rz), rad(ry))`，`rotation_mode='XZY'`；size 不翻号。**写 `rotation_euler` 前必须先设 `rotation_mode='XZY'`**（复用路径漏设 → 分量数值对但视觉错乱）。推导见 reverse-sync spec §5、§10.12。
 - **pivot 恒为模型坐标（未旋转绝对，相对模型根）**。Blender 端用**标准 parent**（非 keep-transform）：location = 模型坐标差，子随父移动/旋转（与 BB 一致）。序列化发模型坐标（`_model_position` 递归），**不发世界位置**（父旋转下 BB 沿局部轴移）。见 `serializer._model_position` / reverse-sync spec §10.11。
+- **cube 的 origin/pivot/size 同样是模型坐标（2026-08-18 用户实测定论）**：snapshot.ts 发 `c.from/to/c.origin` 无烘焙（BB 内部值，实测含 bone 位置）。02fac80「cube 局部坐标序列化」方案用户实测 BB 错位已两次回退——**性能优化不得改坐标语义**（局部方案省 cube 重算，但 BB 端把局部当模型 → 双重偏移）。importer `pivots[c] = payload pivot` 直接映射（parenting 转父局部），**绝不加 bone 偏移**（加了双重 → BL cube 错位、empty 对）。测试 `test_child_cube_pivot_is_world_absolute`。
+- **镜像 cube 负号丢失（2026-08-18 修）**：Blender dimensions 恒正，负 size（BB 镜像）重建后符号丢失 → 推回 BB 盒子翻转（cat 24 cube 渲染错位 2.8-3.8px）。importer 记 `blockblend_mirror`（每轴 ±1）→ 序列化恢复 size 负号 + `cube_origin_from_bbox` 负轴取 max 角（from 角在最大端，非镜像取 min）+ `_obj_sig` 含 mirror（防 cube 输出缓存复用旧值）。用户自建对象无属性 → 默认全 +1 不翻转，安全。
 - **父 Empty scale 必须烘进子几何（BB bone 无 scale 字段）**：`_apply_rot_inv` 只反旋转**不除缩放**（`matrix.decompose()` 取旋转四元数逆）。BL 标准 parent 下子世界位置 = 父世界 + S_parent·R·p_local，缩放 empty 时子**位置**随缩放移动；旧实现用完整逆矩阵左上 3x3（S⁻¹·R⁻¹）把父缩放消掉 → pivot 停在原地、只剩尺寸缩放，BB 里 cube 各自沿自己中心缩放（用户实测 2026-08-16 修）。size 走 `obj.dimensions`（已含父缩放），位置必须同口径。改 `_apply_rot_inv` 回退路径等于把 bug 请回来。
 - **cube origin 从 bound_box 反推**（`coord.cube_origin_from_bbox`）。`pivot−size/2` 假设中心 pivot，非中心时双向乒乓永不收敛。`_obj_sig`/`_cube_geom_sig` 含角点签名防缓存 stale。见 reverse-sync spec §5.1。
 - **`mcimport._mc_translate` 的 size 半偏移 X 必须取负**（`mc_vec` 翻 X `[-x,z,y]` 后，`+size/2` 不翻号会把 box 整体偏移 `+size_x`，forward 序列化的 origin X 比真实值偏一个宽度——BB 里所有带 uv 的 cube 错位，2026-08-16 修）。改动必须保证 box 从 `to_bl(origin−pivot)` 落到 `to_bl(origin+size−pivot)`（回归测试 `test_mc_translate_box_position_x_flip` 走纯函数 `_mc_translate_delta`）。只影响 `_rebuild_mesh_mc` 路径（带 uv + 正尺寸 + 无面旋转的 cube）；legacy 路径按角点直接 `to_bl_vec` 天然正确。
@@ -65,7 +67,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - 只有 Blender 点「同步到 Blender」（`BlockBlendPullOperator`）→ `client.get_snapshot()` GET /snapshot → `apply_snapshot` 合并进场景。
 - BB 端**不自动推回**：`finished_edit`/`load_project`/`new_project` 监听器已移除（onload 里 `editListener/loadListener/newProjectListener = null`），`markDirty/detectAndPush/pushSnapshot/seq/retry/repushPending` 全部不可达（代码保留潜在复用）。这是 2026-08-18 为消除**双向回声死循环**（BB apply 后 markDirty 静默窗口 + BL 回声可周期性互推）做的决策。
 - `receiver.py` 不再启动（`__init__.py` register 已去 `receiver.start`）。`ack_fingerprint`/`_apply_epoch` 等 apply 路径代码保留但无触发源。
-- **手动拉取幂等**：apply 后不刷 ack 基线会导致回声推回（拉下来的内容原样推回 BB）——PullOperator apply 后调 `watcher.ack_fingerprint()` 防回声（沿用）。
+- **手动拉取幂等（force ack，2026-08-18）**：apply 改场景 → `_mark_dirty` 防抖挂起，普通 ack 走 `_dirty` 分支只 merge 不覆盖基线 → 防抖推全量把 BL 表示覆盖回 BB（用户实测「拉取后 BB 全部偏移」）。PullOperator 调 `watcher.ack_fingerprint(payload, force=True)`：清 dirty/timer + 用 BL serialize（apply 后 = BB 内容）覆盖基线 → 拉取后静默，编辑指纹变化才推。
 
 **server 必须挂 `on('error')`**：`EADDRINUSE` 是异步 error 事件，无监听器时 EventEmitter 抛未捕获异常且 `start()` 的 Promise 永不 settle → 「端口被占用」提示永不出现，用户开第二个 Blockbench 实例时插件静默失效。
 
@@ -86,7 +88,7 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。翻 X（用户 2026-08-04
 ## 常用命令
 
 ```bash
-# Python 测试（296 个：293 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
+# Python 测试（302 个：299 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
 # venv 路径按平台：macOS/Linux `.venv/bin/python`，Windows `.venv/Scripts/python.exe`
 .venv/bin/python -m pytest tests/
 

@@ -102,6 +102,8 @@ Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-b
 
 手动模式改造与模型适配（2026-08-18）：**同步架构改为 BL→BB 实时 + BB→BL 手动**——BB 端移除 finished_edit/load_project/new_project 自动推送监听（消除双向回声死循环），BL 端停用 receiver 自动接收，「同步到 Blender」成为 BB→BL 唯一通道。同时修复「史山」模型（937 cube）真机暴露的两处崩溃：父 Empty 矩阵奇异（scale 轴 0）→ `matrix.inverted()` 抛 ValueError 崩溃（`_safe_inverse` 三处回退）；0 尺寸轴 cube（瞳孔贴片 z=0）→ CubePolygons.build 抛 "is not a cube"（分派加 degenerate 条件走 legacy）。headless Blender 5.1 真机验证：937 cube + 240 bone 全部 apply 成功，round-trip 937 cube 中 79 个数值差异**全部视觉等效**（31 个 rotation 是欧拉表示歧义矩阵差<1e-3、24 个 origin/size 是镜像 size 符号翻转 8 角点匹配）；欧拉 rotation 多轮往返第 2 轮起完全收敛（无死循环）。自动化测试：Python 296（293 通过/3 跳过）+ TypeScript 83 全过。
 
+同步错位三根因修复（2026-08-18 同日，用户真机验证）：**cube 的 origin/pivot/size 都是模型坐标**（snapshot.ts 无烘焙发 BB 内部值，实测含 bone 位置）——02fac80「cube 局部坐标」方案用户实测 BB 错位已两次回退（性能优化不得改坐标语义）；importer pivots 直接映射 payload pivot、**不加 bone 偏移**（加了双重 → BL cube 错位、empty 对）；镜像 cube（cat 24 个）Blender dimensions 恒正丢负号 → 记 `blockblend_mirror` 恢复 + bbox 负轴取 max 角；Pull 后 apply 触发防抖回声推全量 → `ack_fingerprint(force=True)` 清 dirty + BL serialize 基线（拉取后静默）。验证（937 cube/240 bone headless）：BL cube location 全局部（0/937 超阈值）、BL serialize vs BB payload origin/size/pivot 数值 0 失配、BB 渲染 0/937 错位、移动 bone serialize 11ms（UV 缓存上限 256→8192，937 cube 全命中）。自动化测试：Python 299 通过/3 跳过 + TypeScript 83 全过。
+
 ## 已知限制
 
 - 同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）、UV 层与材质、纹理位图（BB→BL，2026-08-18 起：payload 带 PNG base64，Blender 自动创建 image 赋给材质节点并内嵌 .blend）、inflate、可见性、Empty 动画。**per-face 贴图（BB 六面各贴不同纹理）在 BL→BB 方向被保留**——Blender 只有一个材质名，`applyCubeFaces` 只在面原本无纹理时指派，不会抹掉 BB 手工维护的每面贴图；BB→BL 导入方向仍按 cube 主纹理归一化（per-face 差异是已知限制）。
