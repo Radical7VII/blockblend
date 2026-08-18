@@ -417,12 +417,24 @@ def _timer_callback():
         _dirty = True
         _timer = None
         return None
+    is_inc = "deleted" in inc_payload
     debuglog.log(f"[BL→BB] 推送 scene={payload.get('scene_id')} "
                  f"bones={len(inc_payload.get('bones') or [])} "
                  f"cubes={len(inc_payload.get('cubes') or [])} "
                  f"animations={len(inc_payload.get('animations') or [])} "
                  f"deleted={len(inc_payload.get('deleted') or [])} "
-                 f"{'增量' if 'deleted' in inc_payload else '全量'} fp={fp[:8]}")
+                 f"{'增量' if is_inc else '全量'} fp={fp[:8]}")
+    if is_inc:
+        for b in inc_payload.get("bones") or []:
+            debuglog.log(f"[BL→BB] bone {b.get('name')}({b.get('id')}) "
+                         f"pivot={debuglog.fmt(b.get('pivot') or ())} "
+                         f"rot={debuglog.fmt(b.get('rotation') or ())}")
+        for c in inc_payload.get("cubes") or []:
+            debuglog.log(f"[BL→BB] cube {c.get('name')}({c.get('id')}) "
+                         f"origin={debuglog.fmt(c.get('origin') or ())} "
+                         f"size={debuglog.fmt(c.get('size') or ())} "
+                         f"pivot={debuglog.fmt(c.get('pivot') or ())}")
+
     # 短周期再跑一次，把期间产生的新变更吃掉
     return max(0.001, _debounce_ms() / 1000.0)
 

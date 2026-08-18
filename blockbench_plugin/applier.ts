@@ -237,8 +237,13 @@ class Applier {
         const sceneSwitched = this.lastPayload !== null && this.lastPayload.scene_id !== payload.scene_id;
         this.clearAll(sceneSwitched);
       }
-      this.applyBones(payload, diff, uuidBones);
+      const skipCubes = new Set<string>([
+        ...diff.cubes.added.map((c) => c.id),
+        ...diff.cubes.updated.map((c) => c.id),
+      ]);
+      this.applyBones(payload, diff, uuidBones, skipCubes);
       this.applyCubes(diff, uuidCubes, uuidBones);
+
       this.applyAnimations(diff, uuidBones);
       this.lastPayload = payload;
       Undo.finishEdit('BlockBlend sync');
@@ -342,11 +347,10 @@ class Applier {
     return null;
   }
 
-  private applyBones(payload: SyncPayload, diff: Diff, uuidBones: Map<string, Group>) {
+  private applyBones(payload: SyncPayload, diff: Diff, uuidBones: Map<string, Group>,
+                     skipCubes: Set<string>) {
     const byId: Record<string, BonePayload> = {};
     for (const b of payload.bones) byId[b.id] = b;
-    // 调试限制模式（只同步前 N 个 cube）：对方全量 payload 不含全部对象，
-    // diff 会把未同步对象当 removed → 跳过一次删除（下轮全量恢复）。
     const limited = maxCubes() !== null;
     for (const id of diff.bones.removed) {
       if (limited) {
@@ -354,8 +358,6 @@ class Applier {
         continue;
       }
       if (id !== ROOT_ID) {
-        // remove(false)：不连带删除 children（cube 可能还在 payload 里重挂
-        // 到其他 bone/根；连带删掉后 updateCube 需重建，浪费且易丢失）
         this.boneNodes[id]?.remove(false);
       }
       const g = this.boneNodes[id];
@@ -363,6 +365,7 @@ class Applier {
       delete this.boneNodes[id];
     }
     const ordered = this.topoOrder([...diff.bones.added, ...diff.bones.updated], byId);
+    const incomingBones = new Set(ordered.map((b) => b.id));
     for (const b of ordered) {
       if (b.id === ROOT_ID) continue;
       let g = this.resolveBone(b.id, uuidBones);
@@ -373,27 +376,63 @@ class Applier {
           rotation: [...b.rotation] as [number, number, number],
         });
         const parent = b.parent ? this.resolveBone(b.parent, uuidBones) : this.rootGroup();
-        // parent 可能为 undefined（顶层 bone 无父 Group）：显式 'root' 走 BB 标准路径
         g.addTo(parent ?? 'root', 0);
         g.init();
         dbg(`[BL→BB] 新建 bone ${b.name}(${b.id}) pivot=${fmt(b.pivot)} rot=${fmt(b.rotation)} parent=${b.parent ?? 'root'}`);
       } else {
+        const old = [...(g.origin ?? [0, 0, 0])] as [number, number, number];
         g.name = b.name;
         g.origin = [...b.pivot] as [number, number, number];
         g.rotation = [...b.rotation] as [number, number, number];
-        // 无条件校正挂载（同 updateCube）：换父必须重挂，否则 BB 端
-        // Group 留在旧父下，位置+层级都错。bone 换父的 depsgraph 事件
-        // 里 bone 自身必变 → 指纹变 → 进 payload；父可能是未变化的既有
-        // bone（增量时不在 payload 里），topoOrder 前已由历史同步建好。
         const want = b.parent ? this.resolveBone(b.parent, uuidBones) : this.rootGroup();
         const target = want ?? 'root';
         if (g.parent !== target) g.addTo(target, 0);
+        const dx = b.pivot[0] - old[0];
+        const dy = b.pivot[1] - old[1];
+        const dz = b.pivot[2] - old[2];
+        if (dx !== 0 || dy !== 0 || dz !== 0) {
+          this.shiftDescendants(g, [dx, dy, dz], incomingBones, skipCubes);
+        }
         dbg(`[BL→BB] 复用 bone ${b.name}(${b.id}) pivot=${fmt(b.pivot)} rot=${fmt(b.rotation)} parent=${b.parent ?? 'root'}`);
       }
       this.boneNodes[b.id] = g;
       this.boneIds.set(g, b.id);
     }
   }
+
+  private isDescendantOf(node: unknown, root: Group): boolean {
+    let cur: unknown = node;
+    if (!cur || typeof cur !== 'object' || !('parent' in cur)) return false;
+    let p: unknown = cur.parent;
+    while (p && p !== 'root') {
+      if (p === root) return true;
+      if (typeof p !== 'object' || !('parent' in p)) break;
+      p = p.parent;
+    }
+    return false;
+  }
+
+  private shiftDescendants(root: Group, delta: [number, number, number],
+                           skipBones: Set<string>, skipCubes: Set<string>) {
+    const [dx, dy, dz] = delta;
+    for (const [id, g] of Object.entries(this.boneNodes)) {
+      if (!g || skipBones.has(id) || g === root) continue;
+      if (!this.isDescendantOf(g, root)) continue;
+      const o = g.origin ?? [0, 0, 0];
+      g.origin = [o[0] + dx, o[1] + dy, o[2] + dz];
+    }
+    for (const [id, c] of Object.entries(this.cubeNodes)) {
+      if (!c || skipCubes.has(id)) continue;
+      if (!this.isDescendantOf(c, root)) continue;
+      const from = c.from ?? [0, 0, 0];
+      const to = c.to ?? [0, 0, 0];
+      const origin = c.origin ?? [0, 0, 0];
+      c.from = [from[0] + dx, from[1] + dy, from[2] + dz];
+      c.to = [to[0] + dx, to[1] + dy, to[2] + dz];
+      c.origin = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
+    }
+  }
+
 
   private topoOrder(bones: BonePayload[], byId: Record<string, BonePayload>): BonePayload[] {
     const visited = new Set<string>();

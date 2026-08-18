@@ -7,18 +7,21 @@ import blender_addon.serializer as _ser
 
 @pytest.fixture(autouse=True)
 def _clear_anim_cache():
-    """每个测试前清空动画缓存(指纹表 + 懒算快照)与 UV 提取缓存,
+    """每个测试前清空动画缓存(指纹表 + 懒算快照)与 UV/对象输出缓存,
     避免测试间串扰。UV 缓存按 id(mesh)——Python 测试里短期对象 id 会复用,
     不清会导致跨测试命中 stale UV（真实 Blender 场景对象长期存活,无此风险）。"""
     _anim_cache.clear()
     _ser._anim_last_binding = None
     _ser._anim_last_result = None
     _ser.clear_uv_cache()
+    _ser.clear_part_cache()
     yield
     _anim_cache.clear()
     _ser._anim_last_binding = None
     _ser._anim_last_result = None
     _ser.clear_uv_cache()
+    _ser.clear_part_cache()
+
 
 
 def _matmul(a, b):
@@ -1440,6 +1443,22 @@ def test_to_incremental_sends_only_changed():
     assert fps["c:c1"] != prev["c:c1"]
 
 
+def test_to_incremental_parent_translate_skips_children():
+    """父 bone 平移 + 子 cube 绝对 origin 同步平移 → 子指纹不变，增量不发 cube。"""
+    from blender_addon.serializer import to_incremental
+    p = _full_payload()
+    _, prev = to_incremental(p, None)
+    p2 = _full_payload()
+    p2["bones"][1]["pivot"] = [0.0, 32.0, 0.0]
+    p2["cubes"][0]["origin"] = [0.0, 16.0, 0.0]
+    p2["cubes"][0]["pivot"] = [8.0, 24.0, 8.0]
+    inc, fps = to_incremental(p2, prev)
+    assert [b["id"] for b in inc["bones"]] == ["b1"]
+    assert inc["cubes"] == [], "局部相对父未变，不发 cube"
+    assert fps["c:c1"] == prev["c:c1"]
+
+
+
 def test_to_incremental_deleted_on_removal():
     """删除对象 → deleted 列出 id（去前缀），变化对象正常发。"""
     from blender_addon.serializer import to_incremental
@@ -1528,14 +1547,14 @@ def test_to_incremental_only_changed_objects():
         animations=[])
     _, prev_fps = to_incremental(base, None)
 
-    # b2 被删、b1 移动、c1 不变
+    # b2 被删、b1 平移；cube 绝对坐标跟随（局部相对父不变）
     moved = _inc_payload(
         bones=[{"id": "bb_root", "name": "bb_root", "parent": None,
                 "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
                {"id": "b1", "name": "B", "parent": "bb_root",
                 "pivot": [9, 9, 9], "rotation": [0, 0, 0]}],
-        cubes=[{"id": "c1", "name": "C", "bone": "b1", "origin": [0, 0, 0],
-                "size": [1, 1, 1], "pivot": [1, 2, 3], "rotation": [0, 0, 0],
+        cubes=[{"id": "c1", "name": "C", "bone": "b1", "origin": [8, 7, 6],
+                "size": [1, 1, 1], "pivot": [9, 9, 9], "rotation": [0, 0, 0],
                 "inflate": 0.0, "uv": None, "texture": None}],
         animations=[])
     inc, next_fps = to_incremental(moved, prev_fps)

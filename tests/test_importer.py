@@ -548,6 +548,32 @@ def test_cube_world_corners_match_bb_corners():
         assert all(abs(world[k] - expected[k]) < 1e-9 for k in range(3)), i
 
 
+def test_import_keeps_joint_pivot_not_box_center():
+    """回归：BB cube pivot 在盒底（关节），导入必须停在关节，不得挪到盒心。
+
+    实体模型常见：from=[0,0,0] size=16 pivot=[8,0,8]（底面中心）。
+    盒心相对关节 = BB +Y 8px = BL +Z 0.5m。自动归中会让所有这类 cube
+    朝 +Z 漂；序列化再把 from 算成相对新枢轴 → BB 看起来朝 -Y。
+    Blockbench cube.js：mesh.position = origin，几何 = from−origin；
+    Group.use_absolute_position=true，导入应对齐这个语义。
+    """
+    scene = FakeScene()
+    data = FakeData()
+    origin, size, pivot = (0.0, 0.0, 0.0), (16.0, 16.0, 16.0), (8.0, 0.0, 8.0)
+    apply_snapshot(
+        scene,
+        _payload(cubes=[_cube("c1", origin=origin, size=size, pivot=pivot)]),
+        16.0, data=data)
+    obj = next(o for o in scene.objects if o.blockblend_id == "c1")
+    # 对象原点 = 关节 pivot，不是盒心 [8,8,8]→(-0.5, 0.5, 0.5)
+    assert [abs(obj.location[i] - e) < 1e-9
+            for i, e in enumerate((-0.5, 0.5, 0.0))] == [True] * 3, obj.location
+    # 盒底角仍在 to_bl(origin)=0；若归中后只改 location 不改顶点，角会漂 +Z
+    world0 = [obj.location[k] + obj.data.vertices[0][k] for k in range(3)]
+    assert all(abs(world0[k]) < 1e-9 for k in range(3)), world0
+
+
+
 def test_cube_parented_to_bone_empty():
     scene = FakeScene()
     data = FakeData()

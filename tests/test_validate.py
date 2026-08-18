@@ -11,7 +11,8 @@ import pytest
 
 from blender_addon.validate import (
     KIND_GRID, KIND_LOOSE_PARTS, KIND_MESH_ACTION, KIND_NOT_BOX,
-    check_cube_object, check_cube_object_kinds, has_real_problem, snap_value,
+    box_center_pivot_offset_bb, check_cube_object, check_cube_object_kinds,
+    has_real_problem, snap_value,
 )
 
 
@@ -418,3 +419,52 @@ def test_inflate_operator_requires_mesh_selection(ui):
 
 def test_inflate_operator_is_registered(ui):
     assert ui.BlockBlendInflateOperator in ui._classes
+
+# ── box_center_pivot_offset_bb：盒体中心相对枢轴偏移 ───────────────
+
+
+def _aabb(mn, mx):
+    """BL 轴序 AABB 的 8 角（与 bpy bound_box 同构：原点在对象 origin）。"""
+    x0, y0, z0 = mn
+    x1, y1, z1 = mx
+    return [(x0, y0, z0), (x1, y0, z0), (x0, y1, z0), (x1, y1, z0),
+            (x0, y0, z1), (x1, y0, z1), (x0, y1, z1), (x1, y1, z1)]
+
+
+def test_pivot_at_box_center_is_zero_offset():
+    # 盒体以原点为中心：pivot 就在盒体中心
+    assert box_center_pivot_offset_bb(_aabb((-1, -1, -1), (1, 1, 1)), 16.0) == [0.0, 0.0, 0.0]
+
+
+def test_box_above_pivot_maps_to_bb_y():
+    # 盒体在 BL Z 正侧（BB Y 正侧），中心在 z=1 → BB y = +16px
+    assert box_center_pivot_offset_bb(_aabb((-2, -1, 0), (2, 1, 2)), 16.0) == [0.0, 16.0, 0.0]
+
+
+def test_box_below_pivot_negative_bb_y():
+    # 盒体在 BL z 负侧（BB y 负侧），中心 z=-1 → BB y = -16px
+    assert box_center_pivot_offset_bb(_aabb((-2, -1, -2), (2, 1, 0)), 16.0) == [0.0, -16.0, 0.0]
+
+
+def test_box_positive_bl_x_maps_to_negative_bb_x():
+    # BL x 正侧 → BB x 翻号（-x）
+    assert box_center_pivot_offset_bb(_aabb((2, -1, -1), (4, 1, 1)), 16.0) == [-48.0, 0.0, 0.0]
+
+
+def test_box_positive_bl_y_maps_to_bb_z():
+    # BL y 正侧 → BB z 正侧（中心 y=1 → BB z=16px）
+    assert box_center_pivot_offset_bb(_aabb((-1, 0, -1), (1, 2, 1)), 16.0) == [0.0, 0.0, 16.0]
+
+
+def test_offset_respects_scale():
+    assert box_center_pivot_offset_bb(_aabb((-1, -1, 0), (1, 1, 2)), 8.0) == [0.0, 8.0, 0.0]
+
+
+def test_offset_none_for_empty_bound_box():
+    assert box_center_pivot_offset_bb(None) is None
+    assert box_center_pivot_offset_bb([]) is None
+
+
+def test_degenerate_sheet_still_computes_center():
+    # z=0 薄片：该轴中心 0，其余轴正常
+    assert box_center_pivot_offset_bb(_aabb((-2, -1, 0), (2, 1, 0)), 16.0) == [0.0, 0.0, 0.0]

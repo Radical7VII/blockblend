@@ -239,14 +239,19 @@ def test_timer_callback_incremental_after_first(fake_bpy):
     watcher._sent_fps = prev_fps
     watcher._sent_fps_scene_id = "m"  # 与 FULL_PAYLOAD 同场景：不触发切换重置
     watcher._outgoing_fp = None
-    # b1 移动（pivot 变化），c1 不变
+    # b1 平移；cube 绝对坐标跟随（局部相对父不变）
     moved = dict(FULL_PAYLOAD)
     moved["bones"] = [
         {"id": "bb_root", "name": "bb_root", "parent": None,
          "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
         {"id": "b1", "name": "B", "parent": "bb_root",
          "pivot": [9, 9, 9], "rotation": [0, 0, 0]}]
+    moved["cubes"] = [{"id": "c1", "name": "C", "bone": "b1",
+                       "origin": [8, 7, 6], "size": [1, 1, 1],
+                       "pivot": [9, 9, 9], "rotation": [0, 0, 0],
+                       "inflate": 0.0, "uv": None, "texture": None}]
     sent = []
+
     with mock.patch.object(watcher, "_serialize", return_value=moved), \
             mock.patch.object(watcher, "_port", return_value=32456), \
             mock.patch.object(watcher, "_debounce_ms", return_value=80), \

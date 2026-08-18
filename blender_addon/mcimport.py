@@ -309,20 +309,35 @@ def cyclic_equiv(u: List[Any], v: List[Any]) -> bool:
 # ── 构建变换（mcblend importer.py 原版，惰性 bpy / mathutils） ──────────────
 
 
+def _mcblend_swap(v: Collection[float]) -> Tuple[float, float, float]:
+    """mcblend 原文 `np.array(v)[[0, 2, 1]]`：MC (x,y,z) → BL (x, z, y)，不翻号。"""
+    return (float(v[0]), float(v[2]), float(v[1]))
+
+
 def _mc_translate_delta(mctranslation: Vector3d, mcsize: Vector3d,
                         mcpivot: Vector3d) -> List[float]:
-    """纯函数：box 平移量（BL 坐标，list）——拆出以便离线单测。
+    """box 平移量 = mcblend `_mc_translate` 同式，再翻 X。
 
-    mc_vec 翻 X（`[-x,z,y]`）后，X 轴的 `size/2` 必须取负才能保持 box 从
-    `translation−pivot` 延伸到 `translation−pivot+size`（BB 语义）。否则
-    `+size_x/2` 会把 box 整体偏移 +size_x（forward 序列化出的 origin X 比
-    真实值偏一个宽度，2026-08-16 修）。
+    mcblend importer.py 原文（读 geo.json，JSON X 已被 BB parseCube 翻过）：
+        pivot_offset = mcpivot[[0,2,1]] / 16
+        size_offset  = (mcsize[[0,2,1]] / 2) / 16
+        translation  = mctranslation[[0,2,1]] / 16
+        delta = translation - pivot_offset + size_offset
+    即 MC 空间 `origin − pivot + size/2` 再 swap。
+
+    我们读的是 BB 内部坐标（parseCube 已把 JSON X 翻回），所以在 mcblend
+    delta 上再翻 X。Y/Z（swap 后的 BL Y=MC Z、BL Z=MC Y）与 mcblend 逐分量
+    相同，不会单独产生 +Z / −Y 偏移。
     """
-    pivot_offset = np.array(mc_vec(mcpivot)) / MINECRAFT_SCALE_FACTOR
-    size_offset = np.array(mcsize)[[0, 2, 1]] / 2 / MINECRAFT_SCALE_FACTOR
-    size_offset[0] = -size_offset[0]  # X 翻号：size 半偏移的 X 取负
-    translation = np.array(mc_vec(mctranslation)) / MINECRAFT_SCALE_FACTOR
-    return (translation - pivot_offset + size_offset).tolist()
+    s = MINECRAFT_SCALE_FACTOR
+    pivot_offset = np.array(_mcblend_swap(mcpivot)) / s
+    size_offset = np.array(_mcblend_swap(mcsize)) / 2.0 / s
+    translation = np.array(_mcblend_swap(mctranslation)) / s
+    delta = translation - pivot_offset + size_offset
+    delta[0] = -delta[0]
+    return [float(delta[0]), float(delta[1]), float(delta[2])]
+
+
 
 
 def _mc_translate(obj: Any, mctranslation: Vector3d, mcsize: Vector3d,
@@ -358,7 +373,11 @@ def _mc_pivot(obj: Any, mcpivot: Vector3d):
 
 
 def _mc_rotate(obj: Any, mcrotation: Vector3d):
-    """应用 MC 旋转（度）到对象的 rotation_euler：Euler((rx, rz, -ry) rad, 'XZY')。"""
+    """应用 MC 旋转到 rotation_euler：Euler((-rx, rz, ry) rad, 'XZY')。
+
+    mcblend 原文是 `(rx, rz, -ry)`（读已翻 X/Y 的 geo.json）。我们读 BB
+    内部角，对合为 `(-rx, rz, ry)`，见 mc_rotation_components。
+    """
     import mathutils
     rotation = mathutils.Euler(mc_rotation_components(mcrotation), 'XZY')
     obj.rotation_euler.rotate(rotation)

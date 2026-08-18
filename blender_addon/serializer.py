@@ -258,6 +258,25 @@ def _local_matrix_parts(obj: Any, ancestor: Any):
     return local_t, e_tuple, d
 
 
+def _world_offset(obj: Any, ancestor: Any) -> tuple:
+    """子世界平移 − 父世界平移（不反旋转）。
+
+    父**平移**时差值不变，可作缓存键/局部指纹；父**旋转**时 Blender 会改
+    子世界坐标，差值变 → 缓存失效，重新用绝对 _model_position 组装。
+    不能用 _local_matrix_parts 的 translation：那是 R⁻¹·diff，加上父绝对
+    pivot 在父有旋转时得不到模型绝对坐标。
+    """
+    mw = getattr(obj, "matrix_world", None)
+    if mw is None:
+        return (0.0, 0.0, 0.0)
+    t = mw.to_translation()
+    if ancestor is None:
+        return (float(t[0]), float(t[1]), float(t[2]))
+    at = ancestor.matrix_world.to_translation()
+    return (float(t[0] - at[0]), float(t[1] - at[1]), float(t[2] - at[2]))
+
+
+
 def _apply_rot_inv(vec: Any, matrix: Any):
     """用 matrix **旋转部分**的逆作用于向量 vec（忽略平移，**不除缩放**）。
 
@@ -475,6 +494,31 @@ def _anim_binding_from(by_action: Dict[str, List], scene: Any, scale: float,
 # (bones, cubes)。场景级指纹一般只有 1-2 个活跃,32 条上限足够。
 _geom_cache: Dict[tuple, tuple] = {}
 _GEOM_CACHE_LIMIT = 32
+# 对象级输出缓存：父 bone 平移时子孙局部签名不变，复用上次局部记录再
+# 加上本轮父绝对 pivot。避免 937 cube 每次重算 UV/bbox。
+_part_cache: Dict[str, tuple] = {}
+_PART_CACHE_LIMIT = 8192
+
+
+def clear_part_cache() -> None:
+    """清空对象级几何输出缓存（测试隔离 / mesh 重建后）。"""
+    global _part_cache
+    _part_cache = {}
+
+
+def _add3(a: Sequence[float], b: Sequence[float]) -> List[float]:
+    return [float(a[i]) + float(b[i]) for i in range(3)]
+
+
+def _sub3(a: Sequence[float], b: Sequence[float]) -> List[float]:
+    return [float(a[i]) - float(b[i]) for i in range(3)]
+
+
+def _vec3(v, default=(0.0, 0.0, 0.0)) -> List[float]:
+    if not v or len(v) < 3:
+        return [float(default[0]), float(default[1]), float(default[2])]
+    return [float(v[0]), float(v[1]), float(v[2])]
+
 
 
 def _matrix_sig(mw: Any) -> tuple:
@@ -505,34 +549,35 @@ def _bbox_sig(obj: Any) -> tuple:
 
 
 def _obj_sig(obj: Any) -> tuple:
-    """对象级几何指纹:覆盖 serialize_scene 中该对象的所有输出依赖。
+    """对象级几何指纹：用**相对父 Empty 的局部**变换，不用 matrix_world。
 
-    矩阵变化(location/rotation/scale)、dimensions(mesh 编辑)、name/id/
-    父链、对象集合、bound_box 角点(角点相对 pivot 偏移)都影响 bones/cubes
-    输出,全部进指纹。无副作用(除 _obj_id 首次写回,与输出路径一致且幂等)。
+    父 bone 平移会改所有子孙的 matrix_world。旧实现把世界矩阵进签名 →
+    场景级缓存整表失效 → 937 cube 全量重算 UV/origin（挪一个部件全量卡）。
+    局部签名下父移子不变，配合 _part_cache 只重算真正动过的对象。
     """
     otype = getattr(obj, "type", None)
-    mw = getattr(obj, "matrix_world", None)
     anc = _find_empty_ancestor(obj) if otype in ('EMPTY', 'MESH') else None
     dims = getattr(obj, "dimensions", None) if otype == 'MESH' else None
+    if otype in ('EMPTY', 'MESH'):
+        _, local_e, _ = _local_matrix_parts(obj, anc)
+        xform = (_world_offset(obj, anc),
+                 tuple(float(x) for x in local_e))
+    else:
+        xform = _matrix_sig(getattr(obj, "matrix_world", None))
+    scl = _world_scale(obj) if otype == 'MESH' else ()
     return (
         otype,
         _obj_id(obj),
         getattr(obj, "name", ""),
         _obj_id(anc) if anc is not None else None,
-        _matrix_sig(mw),
+        xform,
         tuple(float(v) for v in dims) if dims is not None else (),
+        tuple(float(v) for v in scl) if scl else (),
         _bbox_sig(obj) if otype == 'MESH' else (),
-        # UV/材质也是 cube payload 的输出依赖：不进指纹的话，在 Blender 里
-        # 展 UV、换材质检测不到「有变化」，增量同步直接漏推（矩阵和 dims
-        # 都没变）。
         _uv_sig(obj) if otype == 'MESH' else (),
-        # inflate/可见性是**对象级**属性，与 mesh 是否存在无关，故不并进
-        # _uv_sig（那边无 mesh 会提前返回 ()，会把这两项一起吞掉）。
-        # blockblend_mirror（镜像 size 符号，2026-08-18）：对象级属性，不并进
-        # _uv_sig 同理；不签名则 cube 输出缓存会复用镜像修复前的旧输出。
         (_cube_inflate(obj), _cube_visible(obj), _mirror_of(obj)) if otype == 'MESH' else (),
     )
+
 
 
 def _mirror_of(obj: Any) -> tuple:
@@ -875,34 +920,48 @@ def _regenerate_id(obj: Any) -> None:
 
 
 def _serialize_bones_cubes(objects: Any, scale: float):
-    """序列化几何部分(bones + cubes),与动画解耦。"""
+    """序列化几何。UV/尺寸按对象缓存；pivot/origin 每帧用世界坐标组装。
+
+    指纹与 _obj_sig 用相对父的世界轴偏移，父平移不重提 UV。发出的仍是
+    BB 需要的模型绝对坐标。
+    """
+
+    global _part_cache
     bones: List[Dict[str, Any]] = [{
         "id": BB_ROOT, "name": BB_ROOT, "parent": None,
         "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
     }]
     cubes: List[Dict[str, Any]] = []
+    abs_pivots: Dict[str, List[float]] = {BB_ROOT: [0.0, 0.0, 0.0]}
 
-    # 第一遍:收集 Empty → bone
+    bone_locals: List[Dict[str, Any]] = []
     for obj in objects:
         if not _is_empty(obj):
             continue
         parent_empty = _find_empty_ancestor(obj)
-        # pivot 模型坐标(相对模型根、未旋转,BB/Bedrock 语义);rotation 相对父(局部)
-        wt = _model_position(obj, parent_empty, scale)
-        pivot = coord.pivot_from_translation(wt, scale)
-        _, e, _ = _local_matrix_parts(obj, parent_empty)
-        rot = coord.rotation_from_xzy_euler(e)
         parent_id = _obj_id(parent_empty) if parent_empty is not None else BB_ROOT
         bid = _obj_id(obj)
-        bones.append({
-            "id": bid, "name": obj.name,
-            "parent": parent_id, "pivot": pivot, "rotation": rot,
-        })
-        debuglog.log(f"[BL→BB] bone {obj.name}({bid}) "
-                     f"pivot={debuglog.fmt(pivot)} rot={debuglog.fmt(rot)} "
-                     f"parent={parent_id}")
+        sig = _obj_sig(obj)
+        key = f"b:{bid}"
+        cached = _part_cache.get(key)
+        if cached is not None and cached[0] == sig:
+            rec = cached[1]
+        else:
+            _, e, _ = _local_matrix_parts(obj, parent_empty)
+            rec = {
+                "id": bid, "name": obj.name, "parent": parent_id,
+                "rotation": coord.rotation_from_xzy_euler(e),
+            }
+            if len(_part_cache) >= _PART_CACHE_LIMIT:
+                _part_cache.clear()
+            _part_cache[key] = (sig, rec)
+        wt = _model_position(obj, parent_empty, scale)
+        rec = dict(rec)
+        rec["pivot"] = coord.pivot_from_translation(wt, scale)
+        abs_pivots[bid] = rec["pivot"]
+        bones.append(rec)
 
-    # 第二遍:收集 mesh → cube
+
     max_cubes = debuglog.max_cubes()
     for obj in objects:
         if not _is_mesh(obj):
@@ -911,54 +970,57 @@ def _serialize_bones_cubes(objects: Any, scale: float):
             debuglog.log(f"[BL→BB] 调试限制：只同步前 {max_cubes} 个 cube，跳过 {obj.name}")
             break
         bone_empty = _find_empty_ancestor(obj)
-        # pivot/origin 模型坐标(相对模型根、未旋转);rotation 相对父(局部)
+        bone_id = _obj_id(bone_empty) if bone_empty is not None else BB_ROOT
+        cid = _obj_id(obj)
+        sig = _obj_sig(obj)
+        key = f"c:{cid}"
+        cached = _part_cache.get(key)
+        if cached is not None and cached[0] == sig:
+            rec = cached[1]
+        else:
+            d = tuple(obj.dimensions)
+            _, e, _ = _local_matrix_parts(obj, bone_empty)
+            rot = coord.rotation_from_xzy_euler(e)
+            size = coord.cube_size_from_dims(d, scale)
+            mirror = obj.get("blockblend_mirror")
+            if mirror:
+                size = [size[i] * float(mirror[i]) for i in range(3)]
+            mesh = getattr(obj, "data", None)
+            tex_name = _material_name(mesh)
+            tex_size = _texture_size(obj, mesh)
+            uv = _cube_uv(obj, mesh, tex_size)
+            rec = {
+                "id": cid, "name": obj.name, "bone": bone_id,
+                "size": size,
+                "rotation": rot, "inflate": _cube_inflate(obj),
+                "uv": uv,
+                "texture": tex_name,
+                "texture_size": tex_size if uv is not None else None,
+                "visibility": _cube_visible(obj),
+                "mirror": list(mirror) if mirror else None,
+            }
+            if len(_part_cache) >= _PART_CACHE_LIMIT:
+                _part_cache.clear()
+            _part_cache[key] = (sig, rec)
         wt = _model_position(obj, bone_empty, scale)
         pivot = coord.pivot_from_translation(wt, scale)
-        d = tuple(obj.dimensions)
-        _, e, _ = _local_matrix_parts(obj, bone_empty)
-        rot = coord.rotation_from_xzy_euler(e)
-        size = coord.cube_size_from_dims(d, scale)
-        # 镜像 cube：importer 记的每轴符号（blockblend_mirror，2026-08-18）。
-        # Blender dimensions 恒正，不恢复负号推回 BB → BB 端盒子翻转错位。
-        mirror = obj.get("blockblend_mirror")
-        if mirror:
-            size = [size[i] * float(mirror[i]) for i in range(3)]
-        # origin = 实际角点（bound_box 反推，pivot 非中心时无损）；
-        # 无 bound_box（离线 fake/异常对象）回退 pivot−size/2（旧公式）。
-        # bound_box 不含物体缩放而 dimensions 含 → 必须把世界缩放传进去，
-        # 否则 S 缩放后 size 对、origin 不动，BB 里盒子整体偏移。
-        # mirror：负 size 轴的 from 角在 max 端（cube_origin_from_bbox 选角）。
+        size = rec["size"]
         bb = getattr(obj, "bound_box", None)
         if bb is not None:
             try:
                 origin = coord.cube_origin_from_bbox(
-                    bb, pivot, scale, _world_scale(obj), mirror)
+                    bb, pivot, scale, _world_scale(obj), rec.get("mirror"))
             except Exception:
                 origin = coord.cube_origin_from_pivot_size(pivot, size)
         else:
             origin = coord.cube_origin_from_pivot_size(pivot, size)
-        bone_id = _obj_id(bone_empty) if bone_empty is not None else BB_ROOT
-        cid = _obj_id(obj)
-        mesh = getattr(obj, "data", None)
-        tex_name = _material_name(mesh)
-        tex_size = _texture_size(obj, mesh)
-        uv = _cube_uv(obj, mesh, tex_size)
-        cubes.append({
-            "id": cid, "name": obj.name, "bone": bone_id,
-            "origin": origin, "size": size, "pivot": pivot,
-            "rotation": rot, "inflate": _cube_inflate(obj),
-            # uv=None 时接收端完全不碰 BB 的面数据（保留用户在 BB 展好的 UV）；
-            # 有值才逐面覆盖。texture 只发名字，位图不随协议传输。
-            "uv": uv,
-            "texture": tex_name,
-            "texture_size": tex_size if uv is not None else None,
-            "visibility": _cube_visible(obj),
-        })
-        debuglog.log(f"[BL→BB] cube {obj.name}({cid}) "
-                     f"origin={debuglog.fmt(origin)} size={debuglog.fmt(size)} "
-                     f"pivot={debuglog.fmt(pivot)} rot={debuglog.fmt(rot)} "
-                     f"bone={bone_id}")
+        out = {k: rec[k] for k in rec if k != "mirror"}
+        out["pivot"] = pivot
+        out["origin"] = origin
+
+        cubes.append(out)
     return bones, cubes
+
 
 
 def serialize_animations(scene: Any, scale: float = 16.0,
@@ -1199,28 +1261,35 @@ def serialize_scene(scene: Any, scale: float = 16.0,
 
 
 def object_fingerprints(payload: Dict) -> Dict[str, str]:
-    """全量 payload → per-object 指纹表（BL→BB 增量同步 diff 基线）。
+    """全量 payload → per-object 指纹。pivot/origin 用相对父的局部值。
 
-    键 = 'b:<id>'（bone）/ 'c:<id>'（cube）/ 'a:<id>'（animation），
-    与 BB 端 snapshot.ts objectFingerprints 的键约定一致（b:/c:/a: 前缀）。
-    值 = 该对象 payload 内容的稳定 hash：任一输出字段变化（矩阵/dims/name/
-    pivot/rotation/parent/UV/纹理/动画 keyframe 等）指纹即变。
-
-    纯函数：不读 bpy、无副作用，离线可测。
+    父 bone 平移会改所有子孙的绝对 pivot/origin；若指纹用绝对值，增量会
+    把整棵子树当「变化」全量 POST。局部指纹下只发真正动过的对象；BB 端
+    对未进 payload 的子孙按 bone 平移 delta 跟随。
     """
+    abs_p: Dict[str, List[float]] = {BB_ROOT: [0.0, 0.0, 0.0]}
+    for b in payload.get("bones") or []:
+        abs_p[b["id"]] = _vec3(b.get("pivot"))
     fps: Dict[str, str] = {}
     for b in payload.get("bones") or []:
+        parent = b.get("parent") or BB_ROOT
+        local = _sub3(_vec3(b.get("pivot")), abs_p.get(parent, [0.0, 0.0, 0.0]))
         fps[f"b:{b['id']}"] = _stable_hash(
-            f"bone|{b.get('name')}|{b.get('parent')}|{b.get('pivot')}|{b.get('rotation')}")
+            f"bone|{b.get('name')}|{parent}|{local}|{b.get('rotation')}")
     for c in payload.get("cubes") or []:
+        parent = c.get("bone") or BB_ROOT
+        pp = abs_p.get(parent, [0.0, 0.0, 0.0])
+        local_o = _sub3(_vec3(c.get("origin")), pp)
+        local_pv = _sub3(_vec3(c.get("pivot")), pp)
         fps[f"c:{c['id']}"] = _stable_hash(
-            f"cube|{c.get('name')}|{c.get('bone')}|{c.get('origin')}|{c.get('size')}|"
-            f"{c.get('pivot')}|{c.get('rotation')}|{c.get('inflate')}|{c.get('uv')}|"
+            f"cube|{c.get('name')}|{parent}|{local_o}|{c.get('size')}|"
+            f"{local_pv}|{c.get('rotation')}|{c.get('inflate')}|{c.get('uv')}|"
             f"{c.get('texture')}|{c.get('texture_size')}|{c.get('visibility')}")
     for a in payload.get("animations") or []:
         fps[f"a:{a['id']}"] = _stable_hash(
             f"anim|{a.get('name')}|{a.get('length')}|{a.get('loop')}|{a.get('bones')}")
     return fps
+
 
 
 def _stable_hash(s: str) -> str:

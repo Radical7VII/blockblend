@@ -2,6 +2,8 @@
 
 布局：控制按钮（开启/停止，同行紧凑）→ 状态框 → 建模校验框。控件量小，不做折叠。端口/缩放/防抖在偏好设置（Preferences > Add-ons > BlockBlend）。
 """
+import math
+
 import bpy
 
 from . import validate  # 纯函数模块，不拉 bpy，可在 draw() 里安全调用
@@ -164,6 +166,7 @@ class BlockBlendPanel(bpy.types.Panel):
         row.operator("blockblend.validate", text="检查模型", icon='CHECKMARK')
         row.operator("blockblend.snap_grid", text="吸附像素网格", icon='SNAP_GRID')
         row.operator("blockblend.tex_closest", text="材质采样 Closest", icon='TEXTURE')
+        row.operator("blockblend.pivot_scan", text="扫描枢轴偏移", icon='ORIENTATION_GIMBAL')
         # draw() 高频重绘：只跑便宜检查，loose_parts 那种要遍历边的留给算子
         msgs = _scan_cheap(scene, _scale())
         for msg in msgs[:_PANEL_ISSUE_LINES]:
@@ -359,6 +362,54 @@ class BlockBlendSnapOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class BlockBlendPivotScanOperator(bpy.types.Operator):
+    bl_idname = "blockblend.pivot_scan"
+    bl_label = "扫描枢轴偏移"
+    bl_description = ("列出「盒体中心相对 cube 枢轴(pivot) 偏移」超过阈值的 mesh。"
+                      "Minecraft 模型的 pivot 应在关节处、盒体围绕它旋转；pivot 若远离盒体，"
+                      "Blender 里网格就看起来离空对象原点很远。数值供你在 Blockbench 里核对/归位 pivot")
+    bl_options = {'REGISTER'}
+
+    # 类内注解声明（运行时赋值读回 _PropertyDeferred 不生效，同 inflate 硬边界）
+    threshold: bpy.props.FloatProperty(
+        name="阈值", description="盒体中心相对枢轴偏移超过多少 BB 像素才列出",
+        default=4.0, soft_min=0.0, soft_max=32.0)
+
+    def execute(self, context):
+        scene = context.scene
+        scale = _scale()
+        if scale <= 0.0:
+            self.report({'ERROR'}, "缩放系数必须大于 0（偏好设置 > BlockBlend）")
+            return {'CANCELLED'}
+        rows = []
+        total = 0
+        for obj in _mesh_objects(scene):
+            total += 1
+            off = validate.box_center_pivot_offset_bb(
+                getattr(obj, "bound_box", None), scale)
+            if off is None:
+                continue
+            mag = math.sqrt(off[0] ** 2 + off[1] ** 2 + off[2] ** 2)
+            if mag < self.threshold:
+                continue
+            rows.append((mag, obj.name, off))
+        rows.sort(key=lambda r: r[0], reverse=True)
+
+        if not rows:
+            scene.blockblend_validation = (
+                f"扫描枢轴偏移: {total} 个 mesh 盒体中心与枢轴偏移均 < {self.threshold:g}px")
+            self.report({'INFO'}, scene.blockblend_validation)
+            return {'FINISHED'}
+        head = f"枢轴偏移: {len(rows)}/{total} 个 mesh 盒体中心距枢轴 ≥ {self.threshold:g}px"
+        lines = [head] + [
+            f"{name}: 枢轴偏移 [{off[0]:.1f}, {off[1]:.1f}, {off[2]:.1f}] px，总 {mag:.1f}px"
+            for mag, name, off in rows
+        ]
+        scene.blockblend_validation = "\n".join(lines)
+        self.report({'WARNING'}, f"{head}；{lines[1]}")
+        return {'FINISHED'}
+
+
 class BlockBlendInflateOperator(bpy.types.Operator):
     bl_idname = "blockblend.set_inflate"
     bl_label = "设置 inflate"
@@ -399,7 +450,8 @@ class BlockBlendInflateOperator(bpy.types.Operator):
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendValidateOperator,
             BlockBlendSnapOperator, BlockBlendTexClosestOperator,
-            BlockBlendInflateOperator, BlockBlendPanel)
+            BlockBlendInflateOperator, BlockBlendPivotScanOperator,
+            BlockBlendPanel)
 
 
 def register():

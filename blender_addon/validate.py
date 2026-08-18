@@ -46,6 +46,34 @@ def snap_value(v: float, scale: float) -> float:
     return round(v * scale) / scale
 
 
+def box_center_pivot_offset_bb(bound_box, scale: float = 16.0):
+    """盒体中心相对对象原点（= BB cube 枢轴）的偏移，BB 像素 + BB 轴序。
+
+    输入的 bound_box 是对象空间包围盒 8 角（原点在对象 origin，即导入时
+    放在 BB pivot 处）。盒体中心相对枢轴的偏移 = AABB 中心（BL 轴序），
+    再映射回 BB 轴序并乘 scale（米→像素）：BL (-x, z, y)。
+
+    返回值 [ox, oy, oz]（BB x/y/z，像素）——在 Blockbench 里把该 cube 的
+    pivot 沿对应轴向移动 -offset 即可让 pivot 落到盒体中心。bound_box 缺失
+    /为空返回 None。轴对齐包围盒对旋转/镜像 cube 仍是盒体几何中心的可口径，
+    不因 obj.rotation/scale 变化（bound_box 恒为对象空间、不含 obj.scale）。
+    """
+    if not bound_box:
+        return None
+    try:
+        mn = [min(float(c[i]) for c in bound_box) for i in range(3)]
+        mx = [max(float(c[i]) for c in bound_box) for i in range(3)]
+    except (TypeError, ValueError, IndexError):
+        return None
+    # BL 轴序盒体中心相对原点
+    cx = (mn[0] + mx[0]) / 2.0
+    cy = (mn[1] + mx[1]) / 2.0
+    cz = (mn[2] + mx[2]) / 2.0
+    s = float(scale)
+    # BL → BB：(-x, z, y) 再乘 scale
+    return [-cx * s, cz * s, cy * s]
+
+
 def check_cube_object_kinds(
     *,
     name: str,

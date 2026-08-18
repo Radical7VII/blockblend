@@ -8,9 +8,10 @@ import numpy as np
 
 from blender_addon.mcimport import (
     CoordinatesConverter, CubePolygonsSolver,
-    cyclic_equiv, mc_rotation_components, mc_vec,
+    cyclic_equiv, mc_rotation_components, mc_vec, _mcblend_swap,
     _mc_set_size, _mc_translate_delta,
 )
+
 
 
 def _to_bl(v):
@@ -44,6 +45,28 @@ def test_mc_translate_box_position_x_flip():
     for i in range(3):
         assert abs(mn[i] - min(lo[i], hi[i])) < 1e-6, (i, mn, lo, hi)
         assert abs(mx[i] - max(lo[i], hi[i])) < 1e-6, (i, mx, lo, hi)
+
+
+
+def test_mc_translate_yz_matches_mcblend_source():
+    """mcblend `_mc_translate` 原文：swap(origin−pivot+size/2)/16，不翻号。
+
+    我们只在 X 上再翻一次（BB 内部坐标 vs geo.json）。BL Y（= MC Z）和
+    BL Z（= MC Y）必须与 mcblend 逐分量相同——否则就是 +Z/−Y 偏移。
+    """
+    origin = [-1.5, 26.8, -1.525]
+    size = [3.0, 2.0, 3.0]
+    pivot = [-0.5, 7.7, 0.0]
+    # mcblend 原文三个 vector 相加减
+    mcblend = (
+        np.array(_mcblend_swap(origin))
+        - np.array(_mcblend_swap(pivot))
+        + np.array(_mcblend_swap(size)) / 2.0
+    ) / 16.0
+    ours = _mc_translate_delta(origin, size, pivot)
+    assert abs(ours[0] + mcblend[0]) < 1e-12, (ours[0], mcblend[0])  # X 对翻
+    assert abs(ours[1] - mcblend[1]) < 1e-12, (ours[1], mcblend[1])  # Y 相同
+    assert abs(ours[2] - mcblend[2]) < 1e-12, (ours[2], mcblend[2])  # Z 相同
 
 
 # ── 坐标纯函数（mcblend 映射） ────────────────────────────────────

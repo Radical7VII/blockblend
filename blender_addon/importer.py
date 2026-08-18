@@ -1255,6 +1255,9 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
             _parent_bone(obj, parent, pivots[c["id"]],
                          pivots.get(bone_id, (0.0, 0.0, 0.0)))
 
+    # 导入不得把 cube 枢轴挪到盒心：BB origin 是关节，盒体常沿 +Y 伸出，
+    # 归中 = 对象 origin 朝 BL +Z 漂；回写 BB 时 from 相对新枢轴变 -Y。
+
     # 5. 删除：全量 = blockblend_id 非空且不在新 payload 的对象（子先于父）；
     #    增量 = 只删 deleted 显式列出的 id（不碰 payload 外的对象）
     #    调试限制模式（max_cubes>0）：跳过全量差集删除——对方只发了前 N 个

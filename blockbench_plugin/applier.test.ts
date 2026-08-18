@@ -930,3 +930,46 @@ test('visibility 应用；字段缺失按可见处理（旧端兼容）', () => 
   cube = [...cubes.values()][0];
   assert.equal(cube.visibility, true, 'visibility 缺失必须按可见处理');
 });
+
+test('增量只发父 bone 平移时未发送的子 cube 跟随平移', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  lsStore.clear(); simulatePluginRestart();
+  const full = {
+    protocol: 'blockblend', version: 3, source: 'blender',
+    scene_id: 'shift1', scale: 1,
+    bones: [
+      { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] },
+      { id: 'b1', name: 'B1', parent: 'bb_root', pivot: [0, 0, 0], rotation: [0, 0, 0] },
+    ],
+    cubes: [{
+      id: 'c1', name: 'C', bone: 'b1', origin: [1, 2, 3], size: [2, 2, 2],
+      pivot: [2, 3, 4], rotation: [0, 0, 0], inflate: 0,
+    }],
+    animations: [],
+  };
+  applier.apply(full);
+  const cube = [...cubes.values()][0];
+  const bone = [...groups.values()].find((g) => g.name === 'B1');
+  assert.ok(cube && bone);
+  assert.deepEqual(cube.from, [1, 2, 3]);
+
+  const inc = {
+    protocol: 'blockblend', version: 3, source: 'blender',
+    scene_id: 'shift1', scale: 1,
+    bones: [
+      { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] },
+      { id: 'b1', name: 'B1', parent: 'bb_root', pivot: [10, 0, 0], rotation: [0, 0, 0] },
+    ],
+    cubes: [],
+    animations: [],
+    deleted: [],
+  };
+  const r = applier.apply(inc);
+  assert.equal(r.ok, true);
+  assert.equal(cubes.size, 1, '未发送的 cube 不得被删');
+  assert.deepEqual(bone.origin, [10, 0, 0]);
+  assert.deepEqual(cube.from, [11, 2, 3], '子 cube from 跟随 bone 平移');
+  assert.deepEqual(cube.to, [13, 4, 5]);
+  assert.deepEqual(cube.origin, [12, 3, 4], 'cube.origin 同步平移');
+});
+
