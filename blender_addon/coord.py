@@ -75,7 +75,8 @@ def cube_origin_from_pivot_size(pivot: Vec3, size: Vec3) -> List[float]:
 
 def cube_origin_from_bbox(bbox_bl: Sequence[Sequence[float]],
                           pivot: Vec3, scale: float = 1.0,
-                          obj_scale: Vec3 = (1.0, 1.0, 1.0)) -> List[float]:
+                          obj_scale: Vec3 = (1.0, 1.0, 1.0),
+                          mirror: Sequence[float] | None = None) -> List[float]:
     """BB cube 最小角点（模型坐标）从 Blender bound_box 反推。
 
     Blender 端 mesh 顶点 = 角点 − pivot（对象空间，obj 原点在 pivot 处），
@@ -93,10 +94,18 @@ def cube_origin_from_bbox(bbox_bl: Sequence[Sequence[float]],
     不缩角点 → 用 S 缩放物体后盒子尺寸对、最小角不动，BB 里整体偏移
     （缩放 2 倍偏 +half，0.5 倍偏 −half；2026-08-13 修）。
     带符号相乘后再取 min：负缩放（镜像）下仍能取到真实最小角。
+
+    mirror（2026-08-18）：镜像 cube（size 负轴）的 from 角在**最大**端——
+    负 size 盒子的起始角是 8 角中该轴 max 的那一角。逐轴按符号选
+    （mirror<0 → max，否则 min）。非镜像（mirror 缺省/全 +1）退化为全 min。
     """
     sx, sy, sz = (float(obj_scale[0]), float(obj_scale[1]), float(obj_scale[2]))
+    mir = (1.0, 1.0, 1.0) if mirror is None else tuple(float(x) for x in mirror)
     rel = [to_bb_vec((v[0] * sx, v[1] * sy, v[2] * sz)) for v in bbox_bl]
-    mn = [min(float(p[i]) for p in rel) for i in range(3)]
+    mn = []
+    for i in range(3):
+        vals = [float(p[i]) for p in rel]
+        mn.append(max(vals) if mir[i] < 0 else min(vals))
     s = float(scale)
     return [float(pivot[i]) + mn[i] * s for i in range(3)]
 

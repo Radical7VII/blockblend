@@ -522,6 +522,8 @@ def test_pull_operator_acks_fingerprint_after_apply():
             assert op.execute(ctx) == {'FINISHED'}
             ack.assert_called_once()
             assert ack.call_args.args, "ack_fingerprint 应传 payload（精确确认 apply 对象）"
+            assert ack.call_args.kwargs.get('force') is True, \
+                "Pull 必须 force：apply 触发防抖 dirty，非 force 走 _dirty 分支不覆盖基线 → 防抖推全量覆盖 BB"
 
 
 def test_pull_operator_auto_enables_realtime():

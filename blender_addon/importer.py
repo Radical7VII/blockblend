@@ -901,6 +901,15 @@ def _store_roundtrip_props(obj: Any, cube: Dict[str, Any]) -> None:
         obj["blockblend_inflate"] = float(cube.get("inflate") or 0.0)
     except (TypeError, ValueError):
         pass
+    # 镜像 cube（size 负轴）：Blender dimensions 恒正，重建后 size 负号丢失 →
+    # BL→BB 推回 size 正 → BB 端盒子翻转（cat 等 24 cube 渲染错位 2.8-3.8px，
+    # 2026-08-18 render_cmp 实测）。记每轴符号，序列化时恢复（用户自建对象无
+    # 此属性 → 默认全 +1 不翻转，安全）。
+    try:
+        obj["blockblend_mirror"] = tuple(
+            -1.0 if float(s) < 0 else 1.0 for s in cube.get("size") or (1, 1, 1))
+    except (TypeError, ValueError):
+        pass
     # visibility → Blender 原生隐藏开关（缺失 = 可见，兼容旧端）。
     # 写 hide_viewport 而非 hide_set()：前者随 .blend 保存且不依赖 view
     # layer；正向 _cube_visible 两个开关都看，round-trip 一致。
@@ -1200,7 +1209,14 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
     for b in bones:
         pivots[b["id"]] = coord.to_bl_vec(b["pivot"], scale)
     for c in cubes:
-        pivots[c["id"]] = coord.to_bl_vec(c["pivot"], scale)
+        # cube 的**模型坐标** pivot = bone 模型坐标 + cube 局部 pivot（BB
+        # bedrock 格式：cube.pivot 是相对 bone 的局部；bone.pivot 是模型坐标）。
+        # 此前只存局部 → _parent_bone 当模型坐标用（location = abs − parent_abs）
+        # 多减了 bone 位置，cube 相对 bone 偏移一个 bone 位置（2026-08-18 修）。
+        # 同一坐标系（to_bl_vec 已映射+除 scale），加法成立。
+        parent_p = pivots.get(c.get("bone"), (0.0, 0.0, 0.0))
+        local_p = coord.to_bl_vec(c["pivot"], scale)
+        pivots[c["id"]] = tuple(parent_p[i] + local_p[i] for i in range(3))
 
     def _bone_ctx(bone_id: str):
         """增量模式下父 bone 可能不在本轮 payload（bones 只带变化）：

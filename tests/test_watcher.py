@@ -339,7 +339,34 @@ def test_timer_callback_scene_switch_resets_baseline(fake_bpy):
     assert "deleted" in sent[0][0], "同场景恢复增量语义"
 
 
-def test_ack_fingerprint_with_pending_edit_merges_not_swallows(fake_bpy):
+def test_ack_fingerprint_force_clears_dirty_and_advances(fake_bpy):
+    """Pull 场景 force=True：apply 触发的防抖 dirty 必须被清、基线必须覆盖。
+
+    回归（2026-08-18）：Pull 后 apply_snapshot 改场景 → _mark_dirty 防抖挂起，
+    普通 ack 走 _dirty 分支只 merge 不覆盖基线 → execute 返回后防抖序列化
+    （指纹 ≠ 旧基线）推全量，把 BL 表示覆盖回 BB → 用户实测「拉取后 BB 全部
+    偏移」。force 清 dirty/timer，并用 BL serialize（apply 后 = BB 内容）覆盖
+    基线 → 拉取后静默，用户编辑才推。
+    """
+    from blender_addon import watcher
+    watcher._dirty = True
+    watcher._timer = object()
+    watcher._last_acked_fp = "old-fp"
+    watcher._sent_fps = {"b:old": "old"}
+    watcher._sent_fps_scene_id = "old-scene"
+    serialized = {"protocol": "blockblend", "version": 3, "source": "blender",
+                  "scene_id": "s-new", "scale": 1.0,
+                  "bones": [], "cubes": [{"id": "c1"}], "animations": []}
+    with mock.patch.object(watcher, "_serialize", return_value=serialized):
+        watcher.ack_fingerprint({"source": "blockbench", "cubes": []}, force=True)
+    assert watcher._dirty is False, "apply 触发的防抖必须清掉，否则 execute 后推全量"
+    assert watcher._timer is None
+    assert watcher._last_acked_fp != "old-fp", "force 必须覆盖整场景基线"
+    assert watcher._sent_fps is not None
+    assert watcher._sent_fps_scene_id == "s-new"
+
+
+
     """防抖窗口内有挂起编辑时，ack_fingerprint 不得用整场景覆盖基线。
 
     回归（2026-08-13）：用户在 Blender 编辑（_dirty=True 防抖挂起）后 500ms

@@ -244,7 +244,11 @@ class BlockBlendPullOperator(bpy.types.Operator):
         # 会把刚拉下来的快照原样推回 BB（一次冗余回声往返）。
         # 延迟 import：watcher 顶层拉 bpy，且与 ui 互为调用方，避免循环依赖。
         from . import watcher
-        watcher.ack_fingerprint(payload)
+        # force=True：apply 的 depsgraph 变更已触发防抖 dirty，若只按普通 ack
+        #（_dirty 分支 merge 不动基线），execute 返回后防抖会推全量把 BL 表示
+        # 覆盖回 BB → 用户实测拉取后 BB 全部偏移（2026-08-18）。force 清
+        # dirty/timer + 用 BB 权威内容覆盖基线 → 拉取后静默，编辑才推。
+        watcher.ack_fingerprint(payload, force=True)
         scene.blockblend_status = "已连接"
         scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
         scene.blockblend_last_error = "; ".join(warnings) if warnings else ""

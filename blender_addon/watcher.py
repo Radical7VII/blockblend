@@ -101,7 +101,7 @@ def _merge_acked(payload: Dict) -> None:
     _sent_fps_scene_id = payload.get("scene_id")
 
 
-def ack_fingerprint(payload: Dict | None = None) -> None:
+def ack_fingerprint(payload: Dict | None = None, force: bool = False) -> None:
     """receiver apply 成功后调用：把 BB 推来并应用的内容记为已确认。
 
     之后 watcher 检测到与 BB 推来内容相同的状态（回声）时不推；
@@ -119,17 +119,35 @@ def ack_fingerprint(payload: Dict | None = None) -> None:
       吞掉（LWW 只该丢同对象冲突，不该吞无关对象）。此时只把 apply 涉及的
       对象并入 _sent_fps，整场景 ack 基线保持不动（允许一次回声，比吞编辑
       安全——回声在 BB 端幂等，一次往返即止）。
+
+    force=True（2026-08-18 Pull 场景）：用户主动拉取，apply 覆盖一切——
+    此时 _dirty 是 apply 的场景变更触发（BB 权威内容），不是本地编辑。
+    若走 _dirty 分支不覆盖基线，防抖 timer 会在 execute 返回后推全量
+    （指纹 ≠ 旧基线）→ BL 的表示覆盖回 BB → 用户实测「拉取后 BB 全部
+    偏移」（模型坐标 vs BB 局部语义）。force 清 dirty/timer + 覆盖基线，
+    拉取后静默；用户后续编辑指纹变化才推。
     """
-    global _last_acked_fp, _sent_fps, _sent_fps_scene_id, _apply_epoch
+    global _last_acked_fp, _sent_fps, _sent_fps_scene_id, _apply_epoch, _dirty, _timer
     _apply_epoch += 1
     scene = bpy.context.scene
     if scene is None:
         return
     if _dirty or _timer is not None:
-        if payload is not None:
+        if payload is not None and not force:
             _merge_acked(payload)
-        return
-    p = payload if payload is not None else _serialize(scene)
+            return
+        if force:
+            # Pull 场景：apply 触发的防抖取消，基线用 BB 权威内容覆盖
+            _dirty = False
+            _timer = None
+    if force:
+        # 基线 = BL 当前 serialize（apply 后 = BB 内容）：BL 的表示才是后续
+        # 增量对比的基准——用 BB payload 的话，BL serialize 与 payload 的
+        # 53 个视觉等效差异（欧拉歧义/镜像）会每次编辑都当「变化」重推。
+        # 序列化失败回退 payload（至少基线存在，防抖已清不推）。
+        p = _serialize(scene) or payload
+    else:
+        p = payload if payload is not None else _serialize(scene)
     if p is not None:
         _last_acked_fp = payload_fingerprint(p)
         _, _sent_fps = to_incremental(p, None)
