@@ -600,8 +600,88 @@ def _dims_close(a: Tuple, b: Tuple, tol: float = 1e-4) -> bool:
     return all(abs(x - y) <= tol for x, y in zip(a, b))
 
 
+def _set_material_closest(scene: Any) -> int:
+    """把场景所有材质里 Image Texture 节点的图像采样设为 Closest。
+
+    返回实际改动的材质数。用户手动指定图像后（interpolation 默认 Linear），
+    用面板「材质采样 Closest」补设。幂等：已 Closest 的不计数。
+    """
+    changed = 0
+    for obj in getattr(scene, "objects", []) or []:
+        if getattr(obj, "type", None) != 'MESH':
+            continue
+        mesh = getattr(obj, "data", None)
+        for mat in getattr(mesh, "materials", None) or []:
+            if mat is None:
+                continue
+            try:
+                nt = getattr(mat, "node_tree", None)
+                if nt is None:
+                    continue
+                for node in getattr(nt, "nodes", None) or []:
+                    if getattr(node, "type", "") != "TEX_IMAGE":
+                        continue
+                    # 采样是节点属性（Blender 5.x Image 无 interpolation）
+                    if getattr(node, "interpolation", None) != "Closest":
+                        node.interpolation = "Closest"
+                        changed += 1
+            except (AttributeError, TypeError, ValueError):
+                continue
+    return changed
+
+
+def _ensure_material_nodes(mat: Any, texture_name: str) -> None:
+    """确保材质有节点树 + Image Texture 节点，已有图像的采样设为 Closest。
+
+    BB 同步来的材质只有名字（位图不过协议，用户后续手动指定图像）。这里
+    建标准节点树（Principled BSDF + Image Texture 空节点连 Base Color），
+    用户拖入贴图即生效；已有图像时强制 `interpolation = 'Closest'`——
+    Minecraft 像素风需要最近邻采样保持像素锐利，Blender 默认 Linear 会把
+    像素模糊（2026-08-18）。
+
+    只增强不破坏：材质已有自定义节点树时，不重建，仅确保存在 Image
+    Texture 节点（没有则加）并设已有图像采样。离线/异常环境（fake bpy）
+    静默跳过，不崩。
+    """
+    try:
+        if not getattr(mat, "use_nodes", False):
+            mat.use_nodes = True
+        nt = getattr(mat, "node_tree", None)
+        if nt is None:
+            return
+        nodes = list(getattr(nt, "nodes", None) or [])
+        tex_node = next(
+            (n for n in nodes if getattr(n, "type", "") == "TEX_IMAGE"), None)
+        if tex_node is None:
+            tex_node = nt.nodes.new("ShaderNodeTexImage")
+            tex_node.name = f"{texture_name}_texture"
+            # 连到 Principled BSDF 的 Base Color（有 Principled 才连）
+            principled = next(
+                (n for n in nodes if getattr(n, "type", "") == "BSDF_PRINCIPLED"),
+                None)
+            if principled is not None:
+                nt.links.new(
+                    tex_node.outputs["Color"], principled.inputs["Base Color"])
+        img = getattr(tex_node, "image", None)
+        # 采样是节点属性（ShaderNodeTexImage.interpolation），不是 Image——
+        # Blender 5.x 实测 Image 无 interpolation。有图像时设 Closest（像素风）；
+        # 图像为空时也设（用户拖入图像后保持 Closest）。
+        try:
+            tex_node.interpolation = "Closest"
+        except (AttributeError, TypeError, ValueError):
+            pass
+    except Exception:
+        # 离线 fake / 异常材质（只读等）：不崩，材质名已在槽里
+        pass
+
+
 def _apply_material(data: Any, mesh: Any, cube: Dict[str, Any]) -> None:
-    """主纹理名 → mesh 材质槽（名字保留，用户后续自行指定图像）。"""
+    """主纹理名 → mesh 材质槽 + 节点树（Image Texture 采样 Closest）。
+
+    材质名保留，位图不随协议传输——用户后续在节点里指定图像；指定后采样
+    已是 Closest（节点树建立时若无图则留空，用户拖图后 interpolation 由
+    新建材质时统一设，或点面板「材质采样 Closest」补设）。
+    """
     texture_name = cube.get("texture")
     if not texture_name:
         return
@@ -615,6 +695,7 @@ def _apply_material(data: Any, mesh: Any, cube: Dict[str, Any]) -> None:
             mat = data_mats.new(texture_name)
         if mat is None:
             return
+        _ensure_material_nodes(mat, texture_name)
         # 槽非空时**替换**而非跳过：BB 改 cube 纹理（skin → steel）会经
         # _cube_geom_sig 触发重建，但 clear_geometry() 不清材质槽——只在
         # 空槽 append 会让 UV 按新纹理重建、材质槽却留着旧纹理名，出现

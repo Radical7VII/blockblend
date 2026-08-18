@@ -229,9 +229,70 @@ class FakeMesh:
                 layer.data.pop()
 
 
+class FakeNode:
+    def __init__(self, ntype, bl_idname=None):
+        self.type = ntype
+        self.name = bl_idname or ntype
+        self.outputs = {}
+        self.inputs = {}
+        self.image = None
+        self.interpolation = "Linear"
+        # 常见 socket（真实 bpy 的 TEX_IMAGE 一定有 Color 输出、Principled
+        # 一定有 Base Color 输入）——_ensure_material_nodes 用 ["Color"] 索引
+        if ntype == 'TEX_IMAGE':
+            self.outputs['Color'] = object()
+        elif ntype == 'BSDF_PRINCIPLED':
+            self.inputs['Base Color'] = object()
+
+
+class FakeNodeTree:
+    """极简节点树桩：nodes.new(type) / links.new(a, b)，模拟 bpy 节点树。
+
+    nodes.new(注册名) 后 node.type 是 Blender 简写（'ShaderNodeTexImage' →
+    'TEX_IMAGE'，'ShaderNodeBsdfPrincipled' → 'BSDF_PRINCIPLED'）——真实
+    bpy 如此，检查代码用简写（_ensure_material_nodes 找 TEX_IMAGE）。
+    """
+
+    _TYPE_MAP = {
+        'ShaderNodeTexImage': 'TEX_IMAGE',
+        'ShaderNodeBsdfPrincipled': 'BSDF_PRINCIPLED',
+    }
+
+    class _NodeList(list):
+        def __init__(self, tree):
+            super().__init__()
+            self._tree = tree
+
+        def new(self, ntype):
+            n = FakeNode(FakeNodeTree._TYPE_MAP.get(ntype, ntype), ntype)
+            self.append(n)
+            return n
+
+    class _LinkList(list):
+        def new(self, a, b):
+            self.append((a, b))
+
+    def __init__(self):
+        self.nodes = FakeNodeTree._NodeList(self)
+        self.links = FakeNodeTree._LinkList()
+
+
 class FakeMaterial:
     def __init__(self, name):
         self.name = name
+        self._use_nodes = False
+        self.node_tree = None
+
+    @property
+    def use_nodes(self):
+        return self._use_nodes
+
+    @use_nodes.setter
+    def use_nodes(self, v):
+        self._use_nodes = bool(v)
+        # 模拟 Blender：use_nodes=True 自动建默认节点树
+        if v and self.node_tree is None:
+            self.node_tree = FakeNodeTree()
 
 
 class FakeObjects:
@@ -592,6 +653,86 @@ def test_apply_material_replaces_existing_slot_on_texture_rename():
     # 幂等：同名重复应用不新增槽
     _apply_material(data, mesh, {"texture": "steel"})
     assert len(mesh.materials) == 1
+
+
+def test_apply_material_creates_node_tree_with_tex_image():
+    """BB 同步的材质必须建标准节点树：Image Texture 节点连 Principled。
+
+    回归（2026-08-18）：`_apply_material` 只建材质名，没有节点树——用户
+    手动指定图像后还得自己建节点、接线。现在确保有 Image Texture 节点
+    （图像留空由用户指定），有 Principled 时连 Base Color。
+    """
+    from blender_addon.importer import _apply_material
+    data = FakeData()
+    mesh = FakeMesh("c1")
+    _apply_material(data, mesh, {"texture": "skin"})
+    mat = mesh.materials[0]
+    assert mat.use_nodes is True, "材质必须启用节点"
+    assert mat.node_tree is not None, "材质必须有节点树"
+    tex_nodes = [n for n in mat.node_tree.nodes if n.type == "TEX_IMAGE"]
+    assert len(tex_nodes) == 1, "必须有 Image Texture 节点"
+    assert tex_nodes[0].name == "skin_texture"
+
+
+def test_ensure_material_nodes_sets_closest_on_existing_image():
+    """已有图像的材质：采样必须设 Closest（Minecraft 像素风）。"""
+    from blender_addon.importer import _ensure_material_nodes
+    mat = FakeMaterial("skin")
+    mat.use_nodes = True
+    mat.node_tree = FakeNodeTree()
+    tex = mat.node_tree.nodes.new("ShaderNodeTexImage")
+    tex.interpolation = "Linear"
+    tex.image = object()  # 有图像
+    _ensure_material_nodes(mat, "skin")
+    assert tex.interpolation == "Closest", "已有图像采样设 Closest"
+    # 幂等：已 Closest 不再动
+    _ensure_material_nodes(mat, "skin")
+    assert tex.interpolation == "Closest"
+
+
+def test_ensure_material_nodes_creates_tex_node_when_missing():
+    """材质无 Image Texture 节点时补建，不重建用户已有节点树。"""
+    from blender_addon.importer import _ensure_material_nodes
+    mat = FakeMaterial("skin")
+    mat.use_nodes = True
+    mat.node_tree = FakeNodeTree()
+    principled = mat.node_tree.nodes.new("BSDF_PRINCIPLED")
+    _ensure_material_nodes(mat, "skin")
+    tex_nodes = [n for n in mat.node_tree.nodes if n.type == "TEX_IMAGE"]
+    assert len(tex_nodes) == 1, "补建 Image Texture 节点"
+    # 新节点连到 Principled Base Color：fake 的 links.new 存 (socket, socket)，
+    # 归属由 Blender 内部保证，这里验证「确实发生了链接」
+    assert len(mat.node_tree.links) >= 1, "新节点必须连 Principled"
+
+
+def test_set_material_closest_scene_wide():
+    """场景级采样修复：遍历所有 mesh 材质的图像，设 Closest。"""
+    from blender_addon.importer import _set_material_closest
+    scene = FakeScene()
+    # 两个 mesh，一个材质有 Linear 图像，一个无图像
+    m1 = FakeMaterial("a")
+    m1.use_nodes = True
+    m1.node_tree = FakeNodeTree()
+    t1 = m1.node_tree.nodes.new("ShaderNodeTexImage")
+    t1.interpolation = "Linear"
+    t1.image = object()
+    o1 = FakeObj("A", otype='MESH')
+    o1.data = FakeMesh("A")
+    o1.data.materials = [m1]
+
+    m2 = FakeMaterial("b")
+    m2.use_nodes = True
+    m2.node_tree = FakeNodeTree()
+    m2.node_tree.nodes.new("ShaderNodeTexImage").interpolation = "Linear"  # 无图像
+    o2 = FakeObj("B", otype='MESH')
+    o2.data = FakeMesh("B")
+    o2.data.materials = [m2]
+
+    scene.objects = [o1, o2]
+    changed = _set_material_closest(scene)
+    # 两个材质都有 TEX_IMAGE 节点（一个 Linear 一个已设），全部设为 Closest
+    assert changed == 2, "所有 TEX_IMAGE 节点都设为 Closest"
+    assert t1.interpolation == "Closest"
 
 
 # ── 嵌套层级：标准 parent（location 存父局部，world = 绝对 pivot）──────

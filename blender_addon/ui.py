@@ -163,6 +163,7 @@ class BlockBlendPanel(bpy.types.Panel):
         row = box.row(align=True)
         row.operator("blockblend.validate", text="检查模型", icon='CHECKMARK')
         row.operator("blockblend.snap_grid", text="吸附像素网格", icon='SNAP_GRID')
+        row.operator("blockblend.tex_closest", text="材质采样 Closest", icon='TEXTURE')
         # draw() 高频重绘：只跑便宜检查，loose_parts 那种要遍历边的留给算子
         msgs = _scan_cheap(scene, _scale())
         for msg in msgs[:_PANEL_ISSUE_LINES]:
@@ -289,6 +290,21 @@ class BlockBlendValidateOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class BlockBlendTexClosestOperator(bpy.types.Operator):
+    bl_idname = "blockblend.tex_closest"
+    bl_label = "材质采样 Closest"
+    bl_description = ("把场景所有材质的图像纹理采样设为 Closest（最近邻），"
+                      "Minecraft 像素风保持锐利。BB 同步的材质在拉取时已设，"
+                      "手动指定图像后可用此按钮补设")
+
+    def execute(self, context):
+        scene = context.scene
+        from .importer import _set_material_closest
+        changed = _set_material_closest(scene)
+        self.report({'INFO'}, f"已将 {changed} 个材质图像采样设为 Closest")
+        return {'FINISHED'}
+
+
 class BlockBlendSnapOperator(bpy.types.Operator):
     bl_idname = "blockblend.snap_grid"
     bl_label = "吸附像素网格"
@@ -367,8 +383,8 @@ class BlockBlendInflateOperator(bpy.types.Operator):
 
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendValidateOperator,
-            BlockBlendSnapOperator, BlockBlendInflateOperator,
-            BlockBlendPanel)
+            BlockBlendSnapOperator, BlockBlendTexClosestOperator,
+            BlockBlendInflateOperator, BlockBlendPanel)
 
 
 def register():
