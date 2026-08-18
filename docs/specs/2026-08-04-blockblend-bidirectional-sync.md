@@ -105,6 +105,7 @@ BL (add-on)                        BB (plugin)
 - **fetch 在途去重**：`pushing` 标志 + `repushPending`——在途期间的编辑完成后立即重推（receiver 后写者赢 + seq 拒绝兜底）。
 - **BB 端基线 = 序列化快照时刻指纹**（`fnv1a([...nextFps].join('|'))`，非完成时 `projectFingerprint()`）：fetch 在途期间用户继续编辑时，完成时指纹把新编辑并入基线 → 静默检测误判「已推送」→ 该编辑永久丢失。与 GL 端 `_outgoing_fp`（payload 快照指纹）语义一致。
 - **GL 端 ack 基线**：`watcher._last_acked_fp` = 最后确认的序列化指纹（`coord.payload_fingerprint`）；`_timer_callback` 序列化后对比——相同（内容与 BB 推来一致，回声/幂等）→ 不推，不同（GL 真实编辑）→ 推；推送成功才前移基线。`receiver.apply` 成功后调 `watcher.ack_fingerprint()`。
+  - **apply 并发语义（2026-08-13 修）**：防抖窗口内有挂起本地编辑（`_dirty`/`_timer`）时，`ack_fingerprint` 只用 apply payload 涉及的对象合并 `_sent_fps`（`_merge_acked`），**不**用「apply 后整场景」覆盖 `_last_acked_fp`——否则未推送的本地编辑被记为已确认而吞掉。同时 `_apply_epoch` 递增作废在途 BL→BB 发送的基线前移（其 `_update_ui` 发现 epoch 变则丢弃但清 `_sending`）。BB 侧 `onSync` 对称：apply 前捕获 `hadPending`，有挂起编辑只 `mergeAckedObjects` + `applyEpoch` 递增。
 - **client 超时 3s**（从 1s 调大）：BB 端 apply 大 payload（几何+动画重建、UV 求解）可能 >1s，1s 把「服务器仍在处理」误判失败 → 面板误报未连接 + 重试风暴。
 
 ## 9. 已知限制

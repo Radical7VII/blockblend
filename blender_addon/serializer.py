@@ -193,6 +193,20 @@ def _matrix_parts(obj: Any):
     return t, e_tuple, d
 
 
+def _safe_inverse(matrix: Any):
+    """矩阵求逆，不可逆（奇异）时返回 None 而非抛 ValueError。
+
+    父 Empty 的 scale 某轴为 0（或极小，如 1e-8）时 matrix_world 行列式
+    为 0 → `.inverted()` 抛 `ValueError: matrix does not have an inverse` →
+    整次序列化崩溃（用户「史山」模型实测，2026-08-18）。调用方回退到
+    「父只当平移」的近似（局部 ≈ 世界），保证同步不崩、其余对象照常推。
+    """
+    try:
+        return matrix.inverted()
+    except ValueError:
+        return None
+
+
 def _local_matrix_parts(obj: Any, ancestor: Any):
     """返回 obj 相对 ancestor 的 (translation_tuple, euler_xyz_tuple, dimensions_tuple)。
 
@@ -222,7 +236,14 @@ def _local_matrix_parts(obj: Any, ancestor: Any):
     # 绕父局部轴转（用户实测「旋转不按世界，沿局部轴」）。
     # 正确：rel = anc⁻¹ @ obj = R_a⁻¹·R_c（父旋转后应用子自身旋转）→
     # BB 显示 = R_a·(R_a⁻¹·R_c) = R_c（世界旋转）✓
-    rel = anc_mw.inverted() @ obj_mw
+    rel = _safe_inverse(anc_mw)
+    if rel is None:
+        # 父矩阵奇异（scale 轴为 0）：局部变换无法严格定义，回退世界变换
+        #（父只当平移）。位置/尺寸照常，旋转用世界欧拉。不崩即可，奇异父
+        # 下子几何本就没有确定语义。
+        rel = obj_mw
+    else:
+        rel = rel @ obj_mw
     e = rel.to_euler('XZY')
     try:
         e_tuple = (e[0], e[1], e[2])
@@ -256,8 +277,11 @@ def _apply_rot_inv(vec: Any, matrix: Any):
         return (float(v[0]), float(v[1]), float(v[2]))
     except Exception:
         # 回退：旧路径（含缩放除法）。仅离线 fake/异常矩阵；
-        # 真实 bpy 恒走 decompose。
-        inv = matrix.inverted()
+        # 真实 bpy 恒走 decompose。奇异矩阵 decompose 通常能成功（scale 0
+        # 也返回四元数），真走到这里时 inverted() 也可能抛 → 再回退原向量。
+        inv = _safe_inverse(matrix)
+        if inv is None:
+            return (float(vec[0]), float(vec[1]), float(vec[2]))
         x = float(vec[0]); y = float(vec[1]); z = float(vec[2])
         nx = inv[0][0] * x + inv[0][1] * y + inv[0][2] * z
         ny = inv[1][0] * x + inv[1][1] * y + inv[1][2] * z
@@ -279,7 +303,8 @@ def _local_matrix_scale(obj: Any, ancestor: Any):
     if ancestor is None:
         rel = obj.matrix_world
     else:
-        rel = ancestor.matrix_world.inverted() @ obj.matrix_world
+        inv = _safe_inverse(ancestor.matrix_world)
+        rel = inv @ obj.matrix_world if inv is not None else obj.matrix_world
     s = rel.to_scale()
     try:
         return (s[0], s[1], s[2])

@@ -35,8 +35,14 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **可见性同步靠轮询不靠 depsgraph**：按 H / Outliner 眼睛 / 显示器图标都是 view layer / UI 状态，**不产生 depsgraph 更新**（`_on_depsgraph_update` 只收 MESH/EMPTY/Action 数据块事件）→ 隐藏/显示永不触发推送（2026-08-16 修）。watcher 常驻 `_on_vis_poll`（250ms，register 启动/unregister 停止）对比 `_visibility_sig`（与序列化共用 `_cube_visible` 判据，key 用 blockblend_id，EMPTY 不进——协议不输出 bone visibility），变化 → `_mark_dirty()` 走常规防抖；enabled=False 空转且**不更新基线**（开启后首轮对比旧基线若触发，内容与 sync_now 全量一致，被回声判定吞）。改 `_cube_visible` 判据或指纹键时必须同步 `_visibility_sig`，否则「轮询检测」与「序列化输出」漂移。**不要给可见性做面板开关**：直接用 Blender 原生隐藏（用户 2026-08-16 决策，ui.py 的 hide_viewport 复选框已移除）。
 - **UV rotation 有表示二义性**：rotation 180° 与「矩形 u0↔u1、v0↔v1 对调」产生完全相同的 UV（270° 与 90° 同理），4 个候选里通常有 2 个成立。规范化取**未翻转矩形**（BB 自己的 UV 编辑器就产出这种形式），否则每次 round-trip 都把 rot=180 改写成翻转矩形，指纹变化触发多余推送。真正镜像的面没有未翻转解，回退首个候选。
 - **`uv=None` 是「别碰」信号，不是「清空」**：Blender 对象没有 UV 层/拿不到纹理尺寸时正向发 `uv: null`，applier 必须**完全跳过面数据**——否则一次纯几何同步就把用户在 Blockbench 里展好的 UV 抹掉。`texture` 查不到同名纹理时同样保持原纹理不动（位图不过协议）。
+- **`_cube_uv` 只对严格盒子提取（2026-08-13 修）**：非 6 面网格（三角化 12 tris / 倒角 / 多岛）按法线归类会互相覆盖（`out[side]` 被最后一个面顶掉）、三角面 3 角解不出矩形——**发 uv=None（接收端不碰面数据）比发错 UV 污染 BB 已展好的面安全**。守卫：`len(polys) != 6` 或任一面法线非轴对齐 → None。「检查模型」会提示非盒子。未展的面（4 角 UV 全同值 → rect 面积 0）跳过（不放进 out → BB 端保持 disabled），而不是发 0 面积矩形当 autouv。
+- **Shift+D 复制对象必须重生成重复 `blockblend_id`（2026-08-13 修）**：复制会连带复制自定义属性，两个对象共享同一持久 id → `object_fingerprints` 以 id 为键互相遮蔽 → 编辑被遮蔽对象不推送。`serialize_scene` 在**指纹缓存之前** `_dedupe_ids`（先出现的保留、后出现的重生成写回，指纹键自然变化缓存失效）。
 - **纹理尺寸要记回对象属性**（`blockblend_texture_size`）：BB 只发纹理名不发位图，Blender 侧材质没有图像可读尺寸，不记的话 BB 建的模型经 Blender 转一圈推回去 UV 整个丢失。用户真指定了贴图时优先用图像实际尺寸。`blockblend_inflate` 同理（Bedrock 概念，Blender 无原生载体）。这两项**不进 `_cube_geom_sig`**，所以 `_store_roundtrip_props` 必须在 `geom_same` 判断**之外**无条件调用，否则「只切了可见性」会被整个跳过。
 - **改 cube payload 字段必须同步四处签名**，漏一处就是「改了不同步」：BL `serializer._obj_sig`（含 `_uv_sig`；inflate/可见性是**对象级**属性，不能并进 `_uv_sig`——那边无 mesh 会提前返回 `()` 把它们一起吞掉）、BL `object_fingerprints`（增量）、BB `snapshot.objectFingerprints`（增量）、BB `diff.cubeSig`（**全量** diff——只比几何会让「只改 UV / 只切可见性」既不进 added 也不进 updated，applier 从不更新）。
+- **apply 基线重置不得吞并发编辑（双向对称，2026-08-13 修）**：`ack_fingerprint`（BL）/`onSync`（BB）在「有挂起的本地编辑」时**不能用完成时整场景/整工程指纹覆盖基线**——防抖窗口内的对端侧未推送编辑会被记为已确认而永久吞掉（LWW 只该丢同对象冲突，不该吞无关对象）。有挂起编辑时只把 apply payload 涉及的对象并入增量基线（BL `_merge_acked` / BB `mergeAckedObjects`，按 payload id upsert + deleted 移除），整场景 ack 基线保持不动（允许一次回声，比吞编辑安全）。**BB 侧 `hadPending` 必须在 apply 前捕获**（apply 内部 `Undo.finishEdit` 会 markDirty，之后读 dirtySince 恒真）。
+- **apply 作废在途发送/推送（双向 epoch，2026-08-13 修）**：BL `_apply_epoch`（`ack_fingerprint` 递增）、BB `applyEpoch`（`onSync` 递增）；在途 `_update_ui`/`pushSnapshot` 成功回调发现 epoch 变了就**丢弃基线前移**（否则用发送前快照覆盖 apply 刚推进的基线 → 把对端内容当变化重发，回声往返）。BL 侧与 stop→start 的 `_send_id` 作废区别：apply 作废时**没有新发送在途，必须仍清 `_sending`**（漏清 → 后续发送被永久跳过）。
+- **`updateCube` 必须显式重置 `stretch:[1,1,1]`（2026-08-13 修）**：协议 CubePayload 无 stretch 字段，BL 端 origin/size 已是 BB 烘焙 stretch 后的显示盒。不重置的话 BB 原有 stretch≠1 的 cube 每轮 BL→BB 往返 `adjustFromAndToForInflateAndStretch` 再套一遍 → 该轴尺寸持续翻倍发散。addCube 新建路径构造默认 [1,1,1]，只有复用/更新路径踩中。
+- **cube 级材质名不得覆盖 BB per-face 贴图（2026-08-13 修）**：`applyCubeFaces` 指派 texture 时**只在面原本无纹理时写**（`!(tex && !face.texture)`）。Blender 一个对象只有一个材质名，无法表达 BB 六面各贴不同纹理；无条件覆盖会在一次纯几何同步（BL 顺带发 texture 名）时把 BB 手工维护的每面贴图全抹成同一张——数据丢失且不可逆。
 - **BB 端 snapshot id 优先 applier 反查**，回退节点 uuid；applier apply 同样 uuid 回退（`indexUuidBones/Cubes` 全树索引），否则每次同步复制一份。
 - **applier 里所有 bone 引用都走 `resolveBone`**（会话表 → uuid → 持久化 idMap 三级回退），不只对象自身：父挂载（bone/cube）与动画通道同样要回退。BB 插件重载后会话表清空而 BL 不感知（`_sent_fps` 仍在）继续发增量，未变化的父 bone 不在 payload 里 → 只查 `boneNodes` 必 miss → `addTo('root')` 把整个层级摘挂到根，且错误层级被下一次 BB→BL 推送回灌 Blender（双向污染），直到 BL 重推全量才自愈。
 - **发送链路**：同刻至多 1 个发送线程（`_sending` 去重，在途保留 `_dirty` 不丢变更）；**`_outgoing_fp`/`_sent_fps` 统一在 `_start_send` 设置**（入口漏设 → ack 基线错位回声）；**`_send` 线程捕获发送上下文不读模块级**（用 `_send_id` 代际丢弃 stop 后旧线程的 `_update_ui`）——**捕获值必须经 `Thread(args=...)` 显式传入**，漏传则线程体 TypeError、`_sending` 永久卡 True，之后所有推送被静默跳过，同步彻底死掉（2026-08-13 回归；测试 mock 掉 `Thread.start` 时看不见，必须有真线程+真 socket 的端到端用例）；序列化失败保留 `_dirty` + 退避重试（不清则编辑静默丢失）；client 超时 3s（BB apply 大 payload >1s）。
@@ -71,8 +77,9 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。翻 X（用户 2026-08-04
 ## 常用命令
 
 ```bash
-# Python 测试（294 个：291 通过 / 3 跳过——importer 用例需 bpy，离线跳过）
-.venv/Scripts/python.exe -m pytest tests/
+# Python 测试（294 个：291 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
+# venv 路径按平台：macOS/Linux `.venv/bin/python`，Windows `.venv/Scripts/python.exe`
+.venv/bin/python -m pytest tests/
 
 # TS 测试（94 个，无需 Blockbench）
 cd blockbench_plugin && node --test --experimental-strip-types *.test.ts

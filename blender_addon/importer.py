@@ -420,9 +420,14 @@ def _rebuild_mesh(mesh: Any, obj: Any, cube: Dict[str, Any], scale: float) -> No
     tex_size = cube.get("texture_size")
     has_uv = bool(uv_data) and tex_size is not None
     neg = any(s < 0 for s in cube["size"])
+    # 0 尺寸轴（含极小值）也必须走 legacy：CubePolygons.build 要求 12 边/6
+    # 四边形/8 独立角点，0 厚度薄片（如瞳孔贴片 z=0）顶点重合 → 边 <12 →
+    # 抛 "is not a cube" → 整个 apply 500 → BB 无限退避。legacy 按角点直接
+    # to_bl_vec 建退化面，Blender 接受（2026-08-18 真实模型验证）。
+    degenerate = any(abs(s) < 1e-6 for s in cube["size"])
     rotated = has_uv and any(
         int(f.get("rotation", 0) or 0) != 0 for f in uv_data.values())
-    if neg or rotated or not has_uv:
+    if neg or degenerate or rotated or not has_uv:
         _rebuild_mesh_legacy(mesh, cube, scale)
         return
     _rebuild_mesh_mc(mesh, obj, cube, scale, tex_size)

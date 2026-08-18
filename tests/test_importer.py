@@ -1005,6 +1005,23 @@ def test_upsert_cube_skips_rebuild_when_unchanged():
     assert obj.data.vertices[0] != ("SENTINEL",), "几何变化应重建"
 
 
+def test_upsert_cube_zero_size_uses_legacy_path():
+    """0 尺寸轴 cube（如瞳孔贴片 z=0）必须走 legacy 重建，不抛 "is not a cube"。
+
+    回归（2026-08-18）：0 厚度薄片顶点重合 → CubePolygons.build 的边数检查
+    (<12) 抛 ImporterException → 整个 apply 500 → BB 无限退避重试。分派条件
+    加 degenerate（任意轴 |size| < 1e-6）→ 走 legacy 按角点建退化面。
+    """
+    scene = FakeScene()
+    data = FakeData()
+    zero = _uv_cube("pupil", size=(4.0, 2.0, 0.0), origin=(0.0, 0.0, -2.0),
+                    pivot=(2.0, 1.0, -2.0))
+    apply_snapshot(scene, _payload(cubes=[zero]), 16.0, data=data)
+    obj = next(o for o in scene.objects if o.blockblend_id == "pupil")
+    assert obj is not None, "0 尺寸 cube 也要建出来"
+    assert len(obj.data.vertices) == 8, "legacy 按 8 角点建顶点"
+
+
 def test_upsert_cube_rebuilds_on_origin_move():
     """BB 移动 cube 盒子（from/to += Δ，pivot 不动）→ payload origin 变化、
     size/pivot/rotation 全不变 → mesh 必须重建（顶点 = 角点 − pivot）。

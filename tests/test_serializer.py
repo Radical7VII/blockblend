@@ -1852,3 +1852,38 @@ def test_incremental_fingerprint_covers_new_cube_fields():
             ("uv", {"north": {"uv": [0, 0, 8, 8]}})):
         assert object_fingerprints(payload(**{field: val}))["c:c1"] != base, \
             f"{field} 变化必须改增量指纹"
+
+
+class _SingularMatrix(FakeMatrix):
+    """模拟真实 mathutils：scale 轴为 0 时 inverted() 抛 ValueError。
+
+    真实 Blender 里父 Empty scale=(1,1,0)（或极小值）时 matrix_world 奇异，
+    `.inverted()` 抛 `Matrix.invert(ed): matrix does not have an inverse` →
+    整次序列化崩溃（「史山」模型实测，2026-08-18）。serializer._safe_inverse
+    必须捕获并回退到「父只当平移」近似。
+    """
+    def inverted(self):
+        raise ValueError("matrix does not have an inverse")
+
+
+def test_serialize_survives_singular_parent_matrix():
+    """父 Empty 矩阵奇异（scale 轴 0）时序列化不崩，其余对象照常输出。
+
+    回归（2026-08-18）：_local_matrix_parts / _local_matrix_scale /
+    _apply_rot_inv 三处 `matrix.inverted()` 对奇异矩阵抛 ValueError → watcher
+    序列化失败、同步静默。现在 _safe_inverse 返回 None → 回退世界变换近似。
+    """
+    # 父 Empty：矩阵奇异（scale 0）。FakeMatrix 构造正常矩阵，再包一层抛异常。
+    parent = FakeObj("P", "uP", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
+    parent.matrix_world = _SingularMatrix((0.0, 0.0, 0.0))
+    # 子 cube 挂在奇异父下
+    cube = FakeObj("C", "uC", 'MESH', FakeMatrix((1.0, 2.0, 3.0)),
+                   dims=(2.0, 2.0, 2.0), parent=parent)
+    cube.matrix_world = _SingularMatrix((1.0, 2.0, 3.0))
+    scene = {"objects": [parent, cube], "name": "x"}
+
+    payload = serialize_scene(scene, scale=1.0)  # 不应抛 ValueError
+    cube_ids = [c["id"] for c in payload["cubes"]]
+    assert "uC" in cube_ids, "奇异父下的 cube 也要输出"
+    c = payload["cubes"][0]
+    assert c["size"] == [2.0, 2.0, 2.0], "尺寸照常（dimensions 与父矩阵无关）"
