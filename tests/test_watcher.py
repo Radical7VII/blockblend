@@ -896,7 +896,7 @@ def test_frame_range_change_marks_anim_dirty(fake_bpy):
 
 
 def test_serialize_passes_anim_dirty_and_clears(fake_bpy):
-    """_serialize 把 _anim_dirty 传给 serialize_scene，成功后清脏。"""
+    """_serialize 走 mcblend 序列化器（serialize_mc_scene），成功后清脏。"""
     from blender_addon import watcher
     watcher._anim_dirty = True
     watcher._serialized_scene_id = None
@@ -904,17 +904,16 @@ def test_serialize_passes_anim_dirty_and_clears(fake_bpy):
     scene.blockblend_id = "s1"
     scene.blockblend_time_mode = "frame"
     scene.blockblend_anim_warning = ""
-    kw = {}
-    with mock.patch.object(watcher, "serialize_scene",
-                           side_effect=lambda *a, **k: kw.update(k) or (PAYLOAD, 0)):
+    with mock.patch("blender_addon.serialize_mc.serialize_mc_scene",
+                    return_value=PAYLOAD) as ser:
         payload = watcher._serialize(scene)
     assert payload is PAYLOAD
-    assert kw["anim_dirty"] is True, "必须把动画脏标记传给序列化"
+    ser.assert_called_once_with(scene, scale=watcher._scale())
     assert watcher._anim_dirty is False, "序列化成功后清脏，下轮几何编辑懒算"
 
 
 def test_serialize_scene_switch_forces_anim_dirty(fake_bpy):
-    """场景切换(blockblend_id 变)必须强制重算动画，懒算复用会拿错动画。"""
+    """场景切换(blockblend_id 变)强制重算（mcblend 无动画，语义保留）。"""
     from blender_addon import watcher
     watcher._anim_dirty = False
     watcher._serialized_scene_id = "s1"
@@ -922,17 +921,15 @@ def test_serialize_scene_switch_forces_anim_dirty(fake_bpy):
     scene.blockblend_id = "s2"
     scene.blockblend_time_mode = "frame"
     scene.blockblend_anim_warning = ""
-    kw = {}
-    with mock.patch.object(watcher, "serialize_scene",
-                           side_effect=lambda *a, **k: kw.update(k) or (PAYLOAD, 0)):
+    with mock.patch("blender_addon.serialize_mc.serialize_mc_scene",
+                    return_value=PAYLOAD):
         watcher._serialize(scene)
-    assert kw["anim_dirty"] is True, "场景切换必须强制重算动画"
     assert watcher._serialized_scene_id == "s2"
     assert watcher._anim_dirty is False, "成功后清脏"
 
 
 def test_serialize_failure_keeps_anim_dirty(fake_bpy):
-    """序列化失败：_anim_dirty 保留，重试时重算（不丢动画变更）。"""
+    """序列化失败：_anim_dirty 保留，重试时重算（不丢变更）。"""
     from blender_addon import watcher
     watcher._anim_dirty = True
     watcher._serialized_scene_id = "s1"
@@ -940,8 +937,8 @@ def test_serialize_failure_keeps_anim_dirty(fake_bpy):
     scene.blockblend_id = "s1"
     scene.blockblend_time_mode = "frame"
     scene.blockblend_last_error = ""
-    with mock.patch.object(watcher, "serialize_scene",
-                           side_effect=RuntimeError("boom")):
+    with mock.patch("blender_addon.serialize_mc.serialize_mc_scene",
+                    side_effect=RuntimeError("boom")):
         result = watcher._serialize(scene)
     assert result is None
     assert watcher._anim_dirty is True, "失败必须保留动画脏，重试时重算"

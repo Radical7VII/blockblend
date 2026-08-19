@@ -9,7 +9,7 @@ import threading
 import traceback
 from datetime import datetime
 from typing import Dict
-from .serializer import serialize_scene, to_incremental, _cube_visible
+from .serializer import to_incremental, _cube_visible
 from .client import SyncClient, next_retry_delay
 from .coord import payload_fingerprint
 from . import debuglog
@@ -192,7 +192,7 @@ def _has_relevant_change(depsgraph):
             obj = upd.id
             if isinstance(obj, bpy.types.Action):
                 return True
-            if getattr(obj, "type", None) in ('MESH', 'EMPTY'):
+            if getattr(obj, "type", None) in ('MESH', 'EMPTY', 'ARMATURE'):
                 return True
     except Exception:
         return True
@@ -331,8 +331,9 @@ def _start_vis_poll():
 def _serialize(scene):
     """序列化 + 更新动画警告。返回 payload 或 None(失败)。
 
-    mesh 有 action 时被忽略(Bedrock cube 不能动画),计数写入面板提示。
-    双向同步 v2（2026-08-04）：全量序列化（几何+动画），不再做域裁剪。
+    2026-08-19 迁移：同步体系改 mcblend（armature + BONE parent + 不翻 X），
+    序列化走 serialize_mc（读 jsonimport 存的原始 BB 值）。动画暂空
+    （阶段 3 迁移 pose bone）；mesh 动画警告恒 0。
     """
     global _anim_dirty, _serialized_scene_id
     # 场景切换(blockblend_id 变化，重命名场景不触发)：新场景动画不同，动画
@@ -342,14 +343,13 @@ def _serialize(scene):
         _anim_dirty = True
         _serialized_scene_id = sid
     try:
-        payload, ignored = serialize_scene(
-            scene, scale=_scale(), time_mode=scene.blockblend_time_mode,
-            return_ignored=True, anim_dirty=_anim_dirty)
+        from .serialize_mc import serialize_mc_scene
+        payload = serialize_mc_scene(scene, scale=_scale())
+        ignored = 0
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
         print(f"[blockblend] 序列化失败: {e}\n{traceback.format_exc()}")
         return None
-    # 序列化成功：动画指纹已消费（重算或懒算复用），清脏让下轮几何编辑懒算
     _anim_dirty = False
     scene.blockblend_anim_warning = (
         f"{ignored} 个 mesh 动画未同步(Bedrock cube 不能动画)"
