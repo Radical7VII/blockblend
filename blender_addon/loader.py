@@ -38,6 +38,27 @@ def _flip_rotation(rot: Any) -> List[float]:
     return [-r[0], -r[1], r[2]]
 
 
+def _flip_origin(origin: Any, size: Any) -> List[float]:
+    """内部盒角 → bedrock 约定（compileCube：origin[0] = −(from_x + size_x)）。
+
+    Blockbench 导出 bedrock 时把 cube.origin（盒角）的 X 翻转且取 max 角：
+    `-(from_x + size_x)`（= −max_x）。jsonimport/mcblend 消费 bedrock 约定。
+    两次调用恒等（互逆）：bedrock → 内部也用本函数。
+    """
+    o = [float(x) for x in (origin or [0.0, 0.0, 0.0])]
+    s = [float(x) for x in (size or [0.0, 0.0, 0.0])]
+    return [-o[0] - s[0], o[1], o[2]]
+
+
+def _flip_pivot(pivot: Any) -> List[float]:
+    """内部 pivot → bedrock 约定（compileCube/compileGroup：pivot[0] *= −1）。
+
+    只翻 X。两次调用恒等（互逆）：bedrock → 内部也用本函数。
+    """
+    p = [float(x) for x in (pivot or [0.0, 0.0, 0.0])]
+    return [-p[0], p[1], p[2]]
+
+
 # ── .bbmodel → Bedrock geometry dict ─────────────────────────────
 
 
@@ -60,9 +81,10 @@ def _element_to_cube(el: Dict[str, Any]) -> Dict[str, Any]:
                 }
     return {
         "name": str(el.get("name") or ""),
-        "origin": origin,
+        # origin/pivot 转 bedrock 约定（X 翻号，模拟 compileCube 导出）
+        "origin": _flip_origin(origin, size),
         "size": size,
-        "pivot": [float(x) for x in (el.get("origin") or [0.0, 0.0, 0.0])],
+        "pivot": _flip_pivot(el.get("origin") or [0.0, 0.0, 0.0]),
         "rotation": _flip_rotation(el.get("rotation")),
         "inflate": float(el.get("inflate") or 0.0),
         "mirror": bool(el.get("mirror_uv") or False),
@@ -116,8 +138,7 @@ def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
                 bones.append({
                     "name": name,
                     "parent": parent,
-                    "pivot": [float(x) for x in
-                              (node.get("origin") or [0.0, 0.0, 0.0])],
+                    "pivot": _flip_pivot(node.get("origin") or [0.0, 0.0, 0.0]),
                     "rotation": _flip_rotation(node.get("rotation")),
                     "cubes": [],
                 })
@@ -178,7 +199,7 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
         out_bones.append({
             "name": name,
             "parent": parent,
-            "pivot": [float(x) for x in (b.get("pivot") or [0.0, 0.0, 0.0])],
+            "pivot": _flip_pivot(b.get("pivot") or [0.0, 0.0, 0.0]),
             "rotation": _flip_rotation(b.get("rotation")),
         })
         bone_cubes[name] = []
@@ -213,11 +234,13 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
                 if u1 - u0 == 0.0 and v1 - v0 == 0.0:
                     continue  # autouv 元素：jsonimport 用默认 box UV 兜底
                 uv[side] = {"uv": [u0, v0], "uv_size": [u1 - u0, v1 - v0]}
+        origin = [float(x) for x in (c.get("origin") or [0.0, 0.0, 0.0])]
+        size = [float(x) for x in (c.get("size") or [0.0, 0.0, 0.0])]
         cube_dict = {
             "name": str(c.get("name") or c.get("id") or "cube"),
-            "origin": [float(x) for x in (c.get("origin") or [0.0, 0.0, 0.0])],
-            "size": [float(x) for x in (c.get("size") or [0.0, 0.0, 0.0])],
-            "pivot": [float(x) for x in (c.get("pivot") or [0.0, 0.0, 0.0])],
+            "origin": _flip_origin(origin, size),
+            "size": size,
+            "pivot": _flip_pivot(c.get("pivot") or [0.0, 0.0, 0.0]),
             "rotation": _flip_rotation(c.get("rotation")),
             "inflate": float(c.get("inflate") or 0.0),
             "mirror": False,

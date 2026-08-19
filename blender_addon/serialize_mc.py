@@ -24,6 +24,23 @@ def _scene_id(scene: Any) -> str:
     return bid or name
 
 
+def _as_dict(v: Any) -> Any:
+    """Blender dict 自定义属性（IDPropertyGroup）→ 嵌套 Python dict。
+
+    jsonimport 用 `obj["blockblend_bb"] = {...}` 存 dict，Blender 包装成
+    IDPropertyGroup：`isinstance(x, dict)` 为假，序列化要显式转回。
+    fake（纯 dict）原样返回。
+    """
+    if hasattr(v, "to_dict"):
+        return v.to_dict()
+    if isinstance(v, dict):
+        return v
+    try:
+        return dict(v)
+    except Exception:
+        return v
+
+
 def _empty_payload(scene: Any, scale: float) -> Dict[str, Any]:
     return {
         "protocol": "blockblend", "version": 3, "source": "blender",
@@ -47,15 +64,15 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
     if not armatures:
         return _empty_payload(scene, scale)
     arm = armatures[0]
-    stored_bones = dict(arm.get("blockblend_bb_bones") or {})
+    stored_bones = _as_dict(arm.get("blockblend_bb_bones")) or {}
 
     bones: List[Dict[str, Any]] = [{
         "id": BB_ROOT, "name": BB_ROOT, "parent": None,
         "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
     }]
     for b in arm.data.bones:
-        sv = stored_bones.get(b.name)
-        if sv is None:
+        sv = _as_dict(stored_bones.get(b.name))
+        if not sv:
             continue  # 用户自建骨骼（无存值）不参与同步
         bones.append({
             "id": _stable_id(b.name, "b"),
@@ -71,8 +88,8 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
             continue
         if getattr(o, "parent_type", None) != 'BONE':
             continue  # 只处理 mcblend 导入的 cube
-        sv = o.get("blockblend_bb")
-        if sv is None:
+        sv = _as_dict(o.get("blockblend_bb"))
+        if not sv:
             continue
         uv: Optional[Dict[str, Any]] = None
         raw_uv = sv.get("uv")

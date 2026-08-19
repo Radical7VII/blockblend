@@ -99,7 +99,7 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
     import mathutils
     from .mcimport import (CoordinatesConverter, CubePolygons, _set_uv,
                            default_uv_for)
-    from .loader import _flip_rotation
+    from .loader import _flip_rotation, _flip_origin, _flip_pivot
 
     geo = _geometry(geometry)
     desc = geo.get("description") or {}
@@ -181,7 +181,8 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
             for v in mesh.vertices:
                 v.co = tuple(float(x) + delta[j] for j, x in enumerate(v.co))
             # 存原始 BB 值（BL→BB 序列化读值；armature correction 使矩阵反推
-            # 不精确，mcblend 同：存 mcpivot）。rotation 转回内部约定。
+            # 不精确，mcblend 同：存 mcpivot）。geometry 是 bedrock 约定
+            #（origin/pivot/rotation 全翻），存回**内部**约定（反翻转）。
             bb_uv: Optional[Dict[str, Any]] = None
             if isinstance(uv, dict) and uv:
                 bb_uv = {}
@@ -191,7 +192,9 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
                               (f.get("uv_size") or [0.0, 0.0]))
                     bb_uv[side] = [u0, v0, u0 + du, v0 + dv]
             obj["blockblend_bb"] = {
-                "origin": list(origin), "size": list(size), "pivot": list(pivot),
+                "origin": _flip_origin(origin, size),
+                "size": list(size),
+                "pivot": _flip_pivot(pivot),
                 "rotation": _flip_rotation(rotation),
                 "inflate": inflate,
                 "uv": bb_uv,

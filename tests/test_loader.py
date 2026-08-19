@@ -37,10 +37,13 @@ def test_payload_to_geometry_bones_and_cubes():
     assert by_name["Arm"]["parent"] is None  # bb_root 不输出，顶层 bone parent=None
     # rotation 内部 (0,15,0) → bedrock (0,-15,0)（jsonimport 期望）
     assert by_name["Arm"]["rotation"] == [0, -15, 0]
+    assert by_name["Arm"]["pivot"] == [0, 8, 0], "bone pivot X=0 不变"
     hand = by_name["Arm"]["cubes"][0]
     assert hand["name"] == "Hand"
-    assert hand["origin"] == [8, 0, 4] and hand["size"] == [4, 4, 4]
-    assert hand["pivot"] == [10, 2, 6]
+    # origin/pivot 转 bedrock（X 翻号）
+    assert hand["origin"] == [-12, 0, 4], "origin = -(from_x+size_x)"
+    assert hand["size"] == [4, 4, 4]
+    assert hand["pivot"] == [-10, 2, 6], "pivot 翻 X"
     assert hand["rotation"] == [-10, -20, 30], "cube rotation 转 bedrock（X/Y 反号）"
     # UV 矩形 → {uv, uv_size}
     assert hand["uv"]["north"] == {"uv": [0, 0], "uv_size": [8, 8]}
@@ -127,9 +130,10 @@ def test_bbmodel_cube_conversion_and_uv():
     all_cubes = [c for b in geo["bones"] for c in b["cubes"]]
     assert len(all_cubes) == 2
     head, body = all_cubes
-    assert head["origin"] == [0, 16, 0]
+    # origin/pivot 转 bedrock 约定（X 翻号，compileCube 模拟）
+    assert head["origin"] == [-8, 16, 0], "origin = -(from_x+size_x)"
     assert head["size"] == [8, 8, 8]
-    assert head["pivot"] == [4, 20, 4], "pivot = element.origin"
+    assert head["pivot"] == [-4, 20, 4], "pivot = element.origin 翻 X"
     assert head["uv"]["north"] == {"uv": [0, 0], "uv_size": [8, 8]}
     assert "down" not in head["uv"], "enabled=false 的面不进 uv"
     # 无 faces 的 cube：uv 为 None → jsonimport 用默认 box UV
