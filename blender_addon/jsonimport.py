@@ -99,6 +99,7 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
     import mathutils
     from .mcimport import (CoordinatesConverter, CubePolygons, _set_uv,
                            default_uv_for)
+    from .loader import _flip_rotation
 
     geo = _geometry(geometry)
     desc = geo.get("description") or {}
@@ -113,6 +114,9 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
     bone_objs: Dict[str, Any] = {}
     # (obj, bone_name, rotation)
     cube_objs: List[Tuple[Any, str, List[float]]] = []
+    # bone name → 原始 BB 值（BL→BB 序列化读值，避免矩阵反推——armature
+    # correction + Blender 重解算使反推不精确，mcblend 同：存 mcpivot）
+    bb_bones: Dict[str, Dict[str, Any]] = {}
 
     # 1. bone → SPHERE Empty（location = 绝对 pivot，mcblend _mc_pivot）
     for b in bones:
@@ -123,6 +127,11 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
         scene.collection.objects.link(empty)
         empty.location = _mc_vec(b.get("pivot") or [0.0, 0.0, 0.0])
         bone_objs[name] = empty
+        # 存内部 rotation（geometry 是 bedrock 约定，翻回内部给序列化）
+        bb_bones[name] = {
+            "pivot": [float(x) for x in (b.get("pivot") or [0.0, 0.0, 0.0])],
+            "rotation": _flip_rotation(b.get("rotation")),
+        }
 
     # 2. cube → Mesh（mcblend 构建序列：UV 变换前 → set_size → pivot → translate）
     for b in bones:
@@ -171,6 +180,23 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
             delta = _mc_translate_delta(origin, size, pivot)
             for v in mesh.vertices:
                 v.co = tuple(float(x) + delta[j] for j, x in enumerate(v.co))
+            # 存原始 BB 值（BL→BB 序列化读值；armature correction 使矩阵反推
+            # 不精确，mcblend 同：存 mcpivot）。rotation 转回内部约定。
+            bb_uv: Optional[Dict[str, Any]] = None
+            if isinstance(uv, dict) and uv:
+                bb_uv = {}
+                for side, f in uv.items():
+                    u0, v0 = (float(x) for x in (f.get("uv") or [0.0, 0.0]))
+                    du, dv = (float(x) for x in
+                              (f.get("uv_size") or [0.0, 0.0]))
+                    bb_uv[side] = [u0, v0, u0 + du, v0 + dv]
+            obj["blockblend_bb"] = {
+                "origin": list(origin), "size": list(size), "pivot": list(pivot),
+                "rotation": _flip_rotation(rotation),
+                "inflate": inflate,
+                "uv": bb_uv,
+                "texture_size": [tex_w, tex_h] if bb_uv else None,
+            }
             cube_objs.append((obj, bname, rotation))
 
     # 3. parenting keep-transform（mcblend：matrix_parent_inverse 抵消父世界）
@@ -209,12 +235,14 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
     stats = {"bones": len(bone_objs), "cubes": len(cube_objs)}
     if not with_armature:
         return None, stats
-    return _empties_to_armature(scene, bones, bone_objs, cube_objs), stats
+    return _empties_to_armature(scene, bones, bone_objs, cube_objs,
+                                bb_bones), stats
 
 
 def _empties_to_armature(scene: Any, bones: List[Dict[str, Any]],
                          bone_objs: Dict[str, Any],
-                         cube_objs: List[Tuple[Any, str, List[float]]]) -> Any:
+                         cube_objs: List[Tuple[Any, str, List[float]]],
+                         bb_bones: Optional[Dict[str, Dict[str, Any]]] = None) -> Any:
     """build_with_armature：Empty 层级 → armature + edit_bones（mcblend 原版）。"""
     import bpy
     import mathutils
@@ -223,6 +251,9 @@ def _empties_to_armature(scene: Any, bones: List[Dict[str, Any]],
     arm_data = bpy.data.armatures.new("BlockBlendArmature")
     arm_obj = bpy.data.objects.new("Armature", arm_data)
     scene.collection.objects.link(arm_obj)
+    # 存 bone 原始 BB 值（BL→BB 序列化读值；Empty 随后删除，值挂 armature）
+    if bb_bones:
+        arm_obj["blockblend_bb_bones"] = dict(bb_bones)
     bpy.context.view_layer.objects.active = arm_obj
     bpy.ops.object.mode_set(mode='EDIT')
     edit_bones = arm_data.edit_bones
