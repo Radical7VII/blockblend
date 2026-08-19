@@ -41,10 +41,34 @@ _rot_uv_corner = coord.rot_uv_corner
 
 
 def _refresh_matrices():
-    """真实 bpy 需要 depsgraph 更新后 matrix_world 才反映新变换；离线无 bpy 跳过。"""
+    """真实 bpy 需要 depsgraph 更新后 matrix_world 才反映新变换；离线无 bpy 跳过。
+
+    隐藏对象（hide_viewport=True，BB visibility=False 导入）**不在 depsgraph**：
+    view_layer.update() 不刷新其 matrix_world（2026-08-19 真实 Blender 5.2 实测：
+    先 hide 再 update 的 cube matrix_world 恒为 (0,0,0)）。后果：序列化读
+    matrix_world 把隐藏 cube 的 pivot/origin 推成 0 → BL→BB 回推后 BB 端该 cube
+    位置错乱（用户实测「双向同步回去了一些位置导致模型错误」）。
+    修复：临时显示全部隐藏对象 → update（此时矩阵正确求值）→ 恢复隐藏。
+    Blender 缓存可见期求值结果，恢复隐藏后 matrix_world 仍保留正确值（实测）。
+    """
     try:
         import bpy
+        hidden = []
+        scene = bpy.context.scene
+        if scene is not None:
+            for o in scene.objects:
+                try:
+                    if o.hide_viewport:
+                        hidden.append(o)
+                        o.hide_viewport = False
+                except Exception:
+                    pass
         bpy.context.view_layer.update()
+        for o in hidden:
+            try:
+                o.hide_viewport = True
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -1200,26 +1224,9 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
     stats = {"bones": 0, "cubes": 0, "animations": 0, "deleted": 0}
     warnings: List[str] = []
     bone_objs: Dict[str, Any] = {}
-
-    # 1. bones → Empty（父先于子拓扑序；bb_root 不建对象；位置 = 绝对 pivot）
-    for b in _topo_order(bones):
-        empty = _upsert_bone(scene, data, b, scale)
-        bone_objs[b["id"]] = empty
-        stats["bones"] += 1
-
-    # 2. cubes → Mesh
     cube_objs: Dict[str, Any] = {}
-    for c in cubes:
-        cube_objs[c["id"]] = _upsert_cube(scene, data, c, scale)
-        stats["cubes"] += 1
 
-    # 3. 刷新矩阵（真实 bpy 需要 depsgraph 更新后 matrix_world 才反映新位置）
-    _refresh_matrices()
-
-    # 4. parenting（标准 Blender parent：子跟随父移动/旋转，与 BB 一致；
-    #    location = 模型坐标差（payload pivot 直算，不依赖当前世界矩阵）；
-    #    matrix_parent_inverse 重置 identity 清 keep-transform 残留。
-    #    location rest 变化时平移 fcurve 保持动画 delta）
+    # 枢轴表先备好：树遍历里创建完立刻挂父，用 payload 绝对坐标算局部。
     pivots = {BB_ROOT: (0.0, 0.0, 0.0)}
     for b in bones:
         pivots[b["id"]] = coord.to_bl_vec(b["pivot"], scale)
@@ -1227,54 +1234,92 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
         pivots[c["id"]] = coord.to_bl_vec(c["pivot"], scale)
 
     def _bone_ctx(bone_id: str):
-        """增量模式下父 bone 可能不在本轮 payload（bones 只带变化）：
-        从场景已有 Empty 找回（bone_objs + pivots 补全），否则子对象会被
-        摘挂到根、location 变绝对 pivot → BL 场景错位 → 回声污染 BB。
-        动画引用的 bone 同样兜底（_apply_animations 阶段复用 bone_objs）。
-        """
+        """增量：父 bone 不在本轮 payload 时从场景找回。"""
         if bone_id in bone_objs:
             return bone_objs[bone_id]
         existing = _find_by_id(scene, bone_id)
         if existing is not None and existing.type == 'EMPTY':
             anc = _ser_find_empty_ancestor(existing)
-            # _model_position 返回 Blender 分量的模型坐标（与 pivots 其他
-            # 条目同单位）；pivot_from_translation 会再乘 scale → 混用错位
             wt = _model_position(existing, anc, scale)
             bone_objs[bone_id] = existing
             pivots[bone_id] = tuple(wt)
             return existing
         return None
 
-    # 动画引用的 bone 也纳入 _bone_ctx 补全（增量时 animations 可能引用
-    # 未变化的 bone；动画阶段直接读 bone_objs，需先补齐）
     for anim in animations:
         for bone_id in (anim.get("bones") or {}):
             _bone_ctx(bone_id)
 
+    # Godot 式场景树：先父 bone，再挂它的 cube，再递归子 bone。
+    # 大纲里立刻是 root → body → leftArm → XiaoBi，而不是先一堆 Empty 再挂。
+    by_id = {b["id"]: b for b in bones if b.get("id") != BB_ROOT}
+    kids: Dict[str, List[Dict[str, Any]]] = {}
     for b in bones:
         if b.get("id") == BB_ROOT:
             continue
-        empty = bone_objs.get(b["id"])
-        parent_id = b.get("parent")
-        parent = (_bone_ctx(parent_id)
-                  if parent_id and parent_id != BB_ROOT else None)
-        if empty is not None:
-            _parent_bone(empty, parent, pivots[b["id"]],
-                         pivots.get(parent_id, (0.0, 0.0, 0.0)))
+        kids.setdefault(b.get("parent") or BB_ROOT, []).append(b)
+    cubes_of: Dict[str, List[Dict[str, Any]]] = {}
     for c in cubes:
-        obj = cube_objs.get(c["id"])
-        bone_id = c.get("bone")
-        parent = (_bone_ctx(bone_id)
-                  if bone_id and bone_id != BB_ROOT else None)
-        if obj is not None:
-            _parent_bone(obj, parent, pivots[c["id"]],
-                         pivots.get(bone_id, (0.0, 0.0, 0.0)))
+        cubes_of.setdefault(c.get("bone") or BB_ROOT, []).append(c)
 
-    # 5.2：parent 赋值后 depsgraph 可能重写 inverse。刷新后再清一次。
+    visited: set = set()
+
+    def _place_cubes(bone_id: str, parent_obj: Any, parent_abs: Tuple) -> None:
+        for c in cubes_of.get(bone_id, []):
+            if c["id"] in cube_objs:
+                continue
+            obj = _upsert_cube(scene, data, c, scale)
+            cube_objs[c["id"]] = obj
+            stats["cubes"] += 1
+            _parent_bone(obj, parent_obj, pivots[c["id"]], parent_abs)
+
+    def _visit_bone(b: Dict[str, Any], parent_obj: Any) -> None:
+        bid = b["id"]
+        if bid in visited:
+            return
+        visited.add(bid)
+        empty = _upsert_bone(scene, data, b, scale)
+        bone_objs[bid] = empty
+        stats["bones"] += 1
+        pid = b.get("parent") or BB_ROOT
+        _parent_bone(empty, parent_obj, pivots[bid],
+                     pivots.get(pid, (0.0, 0.0, 0.0)))
+        _place_cubes(bid, empty, pivots[bid])
+        for ch in kids.get(bid, []):
+            _visit_bone(ch, empty)
+
+    for b in bones:
+        if b.get("id") == BB_ROOT:
+            continue
+        pid = b.get("parent") or BB_ROOT
+        if pid == BB_ROOT or pid not in by_id:
+            parent = (_bone_ctx(pid)
+                      if pid and pid != BB_ROOT else None)
+            _visit_bone(b, parent)
+    for b in _topo_order(bones):
+        if b["id"] not in visited:
+            pid = b.get("parent") or BB_ROOT
+            parent = (_bone_ctx(pid)
+                      if pid and pid != BB_ROOT else None)
+            _visit_bone(b, parent)
+
+    _place_cubes(BB_ROOT, None, (0.0, 0.0, 0.0))
+    for c in cubes:
+        if c["id"] in cube_objs:
+            continue
+        bid = c.get("bone") or BB_ROOT
+        parent = (_bone_ctx(bid) if bid != BB_ROOT else None)
+        obj = _upsert_cube(scene, data, c, scale)
+        cube_objs[c["id"]] = obj
+        stats["cubes"] += 1
+        _parent_bone(obj, parent, pivots[c["id"]],
+                     pivots.get(bid, (0.0, 0.0, 0.0)))
+
     _refresh_matrices()
     for o in list(bone_objs.values()) + list(cube_objs.values()):
         if o is not None:
             _reset_parent_inverse(o)
+
 
     # 导入不得把 cube 枢轴挪到盒心：BB origin 是关节，盒体常沿 +Y 伸出，
     # 归中 = 对象 origin 朝 BL +Z 漂；回写 BB 时 from 相对新枢轴变 -Y。
