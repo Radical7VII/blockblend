@@ -90,7 +90,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
             "rotation": [float(x) for x in sv.get("rotation") or [0.0, 0.0, 0.0]],
             "inflate": float(sv.get("inflate") or 0.0),
             "uv": uv,
-            "texture": None,
+            "texture": sv.get("texture"),
             "texture_size": sv.get("texture_size"),
             "visibility": True,
         })

@@ -222,6 +222,7 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
             "inflate": float(c.get("inflate") or 0.0),
             "mirror": False,
             "uv": uv,
+            "texture": c.get("texture"),
         }
         bone_cubes.setdefault(bname, []).append(cube_dict)
 

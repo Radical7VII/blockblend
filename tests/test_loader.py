@@ -24,7 +24,7 @@ def _payload():
              "origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
              "rotation": [10, 20, 30], "inflate": 0.0,
              "uv": {"north": {"uv": [0, 0, 8, 8], "rotation": 0}},
-             "texture": None, "texture_size": [64, 32], "visibility": True},
+             "texture": "skin", "texture_size": [64, 32], "visibility": True},
         ],
         "animations": [],
     }
@@ -44,6 +44,8 @@ def test_payload_to_geometry_bones_and_cubes():
     assert hand["rotation"] == [-10, -20, 30], "cube rotation 转 bedrock（X/Y 反号）"
     # UV 矩形 → {uv, uv_size}
     assert hand["uv"]["north"] == {"uv": [0, 0], "uv_size": [8, 8]}
+    # 纹理名保留（round-trip 推送时不丢）
+    assert hand["texture"] == "skin"
     # 纹理尺寸 → description
     assert geo["description"]["texture_width"] == 64
     assert geo["description"]["texture_height"] == 32

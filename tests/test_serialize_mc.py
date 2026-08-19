@@ -59,7 +59,8 @@ def test_serialize_mc_reads_stored_values():
     hand = _FakeCube("Hand", "Arm", {
         "origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
         "rotation": [10, 20, 30], "inflate": 0.0,
-        "uv": {"north": [0, 0, 8, 8]}, "texture_size": [16, 16]})
+        "uv": {"north": [0, 0, 8, 8]}, "texture_size": [16, 16],
+        "texture": "skin"})
     foot = _FakeCube("Foot", "Leg", {
         "origin": [0, 0, 0], "size": [-4, 2, 2], "pivot": [2, 1, 1],
         "rotation": [0, 0, 0], "inflate": 0.0, "uv": None,
@@ -80,6 +81,7 @@ def test_serialize_mc_reads_stored_values():
     assert cubes["Hand"]["rotation"] == [10, 20, 30]
     assert cubes["Hand"]["uv"]["north"] == {"uv": [0, 0, 8, 8], "rotation": 0}
     assert cubes["Hand"]["texture_size"] == [16, 16]
+    assert cubes["Hand"]["texture"] == "skin"
     # 负尺寸（镜像）保留
     assert cubes["Foot"]["size"] == [-4, 2, 2]
 

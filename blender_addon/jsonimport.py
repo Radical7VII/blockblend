@@ -196,6 +196,7 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
                 "inflate": inflate,
                 "uv": bb_uv,
                 "texture_size": [tex_w, tex_h] if bb_uv else None,
+                "texture": c.get("texture"),
             }
             cube_objs.append((obj, bname, rotation))
 
