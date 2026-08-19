@@ -60,6 +60,7 @@ def _mk_handler(body: bytes, responses: list):
 
 class _FakeScene:
     blockblend_enabled = True
+    blockblend_pull_import_only = False
     blockblend_status = ""
     blockblend_last_sync = ""
     blockblend_last_error = ""
@@ -552,6 +553,34 @@ def test_pull_operator_auto_enables_realtime():
             watcher_mod = sys.modules['blender_addon.watcher']
             assert watcher_mod._suppress_next_sync is False, \
                 "抑制标志必须被消费/复位，不得残留（否则后续开启同步不推送全量）"
+
+
+def test_pull_operator_import_only_keeps_realtime_disabled():
+    """「纯导入」开关：拉取导入模型但不自动开启 BL→BB 实时同步。
+
+    用户排查同步问题时（2026-08-19）：怀疑模型导入/同步链路出错，想先用
+    「同步到 Blender」按钮纯导入模型，不建立 BL→BB 实时推送——避免导入后
+    编辑立刻推回 BB 干扰定位。勾选 blockblend_pull_import_only 时
+    enabled 必须保持 False（且不触发自动开启）。
+    """
+    with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
+        ui = mods["ui"]
+        client = mock.MagicMock()
+        client.get_snapshot.return_value = (_payload(), None)
+        with mock.patch('blender_addon.client.SyncClient.shared',
+                        return_value=client), \
+                mock.patch('blender_addon.importer.apply_snapshot',
+                           return_value=_APPLY_OK), \
+                mock.patch('blender_addon.watcher.ack_fingerprint'):
+            op = ui.BlockBlendPullOperator()
+            op.report = lambda *a, **k: None
+            scene = _FakeScene()
+            scene.blockblend_enabled = False
+            scene.blockblend_pull_import_only = True
+            ctx = types.SimpleNamespace(scene=scene)
+            assert op.execute(ctx) == {'FINISHED'}
+            assert scene.blockblend_enabled is False, \
+                "纯导入模式不得自动开启 BL→BB 实时同步"
 
 
 def test_pull_operator_does_not_ack_on_fetch_failure():

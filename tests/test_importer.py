@@ -830,6 +830,7 @@ def test_nested_bones_absolute_pivot_standard_parent():
         assert all(abs(v) < 1e-9 for v in pi), bid
 
 
+
 def test_nested_bone_under_rotated_parent_standard_parent():
     """父 bone 有旋转：子 location = 父局部（绝对差经父旋转逆映射），
     world = 绝对 pivot（round-trip 保持）。Fake 无旋转矩阵 → 局部 = 绝对差；
@@ -855,6 +856,7 @@ def test_nested_bone_under_rotated_parent_standard_parent():
     # parent_inverse 重置 identity
     pi = b2.matrix_parent_inverse.to_translation()
     assert all(abs(v) < 1e-9 for v in pi)
+
 
 
 def test_negative_size_flips_faces():

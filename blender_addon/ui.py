@@ -131,8 +131,14 @@ class BlockBlendPanel(bpy.types.Panel):
         sub.operator("blockblend.stop", text="停止", icon='CANCEL')
 
         # 反向同步：从 Blockbench 拉取全量快照合并进当前场景（BB 为权威）
+        # 勾选「纯导入」= 只导入模型，不自动开启 BL→BB 实时同步（排查同步问题用）
         row = layout.row(align=True)
         row.operator("blockblend.pull", text="同步到 Blender", icon='IMPORT')
+        row.prop(scene, "blockblend_pull_import_only", text="纯导入", toggle=True)
+
+        # 离线导入：选择 .bbmodel / Bedrock geometry json 文件导入（不连 BB）
+        row = layout.row(align=True)
+        row.operator("blockblend.import_json", text="导入 JSON 模型", icon='FILE_FOLDER')
 
         # 连接：端口在偏好设置
         # 动画时间映射：帧号直映（默认）/ 时间归一化
@@ -252,19 +258,81 @@ class BlockBlendPullOperator(bpy.types.Operator):
         scene.blockblend_status = "已连接"
         scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
         scene.blockblend_last_error = "; ".join(warnings) if warnings else ""
-        # 手动拉取后自动开启 BL→BB 实时同步：不开启的话用户后续编辑不推送
+        # 手动拉取后默认自动开启 BL→BB 实时同步：不开启的话用户后续编辑不推送
         #（watcher 的 depsgraph 推送依赖 blockblend_enabled）。**不立即推全量**
         #（设 _suppress_next_sync）：拉取刚把 BB 内容应用到 BL，立即 sync_now
         # 会把 BL 的表示覆盖回 BB 导致错位（用户实测，2026-08-18）。用户后续
         # 编辑走 depsgraph 增量推（拉取后 BL 值 = BB 内容，增量一致不错位）。
+        # 「纯导入」开关（blockblend_pull_import_only）跳过自动开启：只把模型
+        # 导进 Blender，不建立 BL→BB 实时链路（排查同步问题时用，避免导入后
+        # 编辑立刻推回 BB 干扰定位）。
+        import_only = scene.blockblend_pull_import_only
         was_enabled = scene.blockblend_enabled
-        if not was_enabled:
+        if not was_enabled and not import_only:
             watcher._suppress_next_sync = True
             scene.blockblend_enabled = True  # props 回调同步消费标志并跳过 sync_now
             watcher._suppress_next_sync = False  # 兜底：无回调环境（测试桩）也复位
         summary = (f"已同步: bones {stats['bones']}, cubes {stats['cubes']}, "
                    f"动画 {stats['animations']}, 删除 {stats['deleted']}"
-                   + ("；已开启实时同步（编辑时推送）" if not was_enabled else ""))
+                   + ("" if was_enabled else
+                      ("；已开启实时同步（编辑时推送）" if not import_only
+                       else "；纯导入（未开启实时同步）")))
+        self.report({'INFO'}, summary)
+        return {'FINISHED'}
+
+
+class BlockBlendImportJsonOperator(bpy.types.Operator):
+    bl_idname = "blockblend.import_json"
+    bl_label = "导入 JSON 模型"
+    bl_description = ("从 .bbmodel / Bedrock geometry json 导入模型到 Blender"
+                      "（离线纯导入，不开启实时同步；跟 mcblend 一致：keep-transform"
+                      " + armature 骨骼）")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        scene = context.scene
+        from datetime import datetime
+        if not self.filepath:
+            scene.blockblend_last_error = "导入失败: 未选择文件"
+            self.report({'ERROR'}, "导入失败: 未选择文件")
+            return {'CANCELLED'}
+        from .loader import load_geometry_dict
+        from .jsonimport import import_geometry
+        geometry, error = load_geometry_dict(self.filepath)
+        if geometry is None:
+            scene.blockblend_status = "导入失败"
+            scene.blockblend_last_error = f"导入失败: {error}"
+            self.report({'ERROR'}, f"导入失败: {error}")
+            return {'CANCELLED'}
+        # JSON 导入是离线操作（mcblend 语义，对象不参与同步）：与实时同步
+        # 互斥，若已开启先停止。
+        stopped = False
+        if scene.blockblend_enabled:
+            from . import watcher
+            watcher.stop()
+            scene.blockblend_enabled = False
+            stopped = True
+        try:
+            import bpy as _bpy
+            arm, stats = import_geometry(_bpy.context.scene, geometry,
+                                         with_armature=True)
+        except Exception as e:
+            scene.blockblend_status = "导入失败"
+            scene.blockblend_last_error = f"导入失败: {e}"
+            self.report({'ERROR'}, f"导入失败: {e}")
+            return {'CANCELLED'}
+        scene.blockblend_status = "已导入"
+        scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
+        scene.blockblend_last_error = ""
+        summary = (f"已导入: bones {stats['bones']}, cubes {stats['cubes']}"
+                   + ("；已创建骨骼(armature)" if arm is not None else "")
+                   + ("；已停止同步" if stopped else ""))
         self.report({'INFO'}, summary)
         return {'FINISHED'}
 
@@ -397,7 +465,8 @@ class BlockBlendInflateOperator(bpy.types.Operator):
 
 
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
-            BlockBlendPullOperator, BlockBlendValidateOperator,
+            BlockBlendPullOperator, BlockBlendImportJsonOperator,
+            BlockBlendValidateOperator,
             BlockBlendSnapOperator, BlockBlendTexClosestOperator,
             BlockBlendInflateOperator, BlockBlendPanel)
 
