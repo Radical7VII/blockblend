@@ -6,7 +6,66 @@ test_jsonimport.py。
 """
 import json
 
-from blender_addon.loader import load_geometry_dict
+from blender_addon.loader import load_geometry_dict, payload_to_geometry
+
+
+def _payload():
+    return {
+        "protocol": "blockblend", "version": 3, "source": "blockbench",
+        "scene_id": "x",
+        "bones": [
+            {"id": "bb_root", "name": "bb_root", "parent": None,
+             "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
+            {"id": "b1", "name": "Arm", "parent": "bb_root",
+             "pivot": [0, 8, 0], "rotation": [0, 15, 0]},
+        ],
+        "cubes": [
+            {"id": "c1", "name": "Hand", "bone": "b1",
+             "origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
+             "rotation": [10, 20, 30], "inflate": 0.0,
+             "uv": {"north": {"uv": [0, 0, 8, 8], "rotation": 0}},
+             "texture": None, "texture_size": [64, 32], "visibility": True},
+        ],
+        "animations": [],
+    }
+
+
+def test_payload_to_geometry_bones_and_cubes():
+    """SyncPayload → geometry：bone 层级（id→name）、rotation 转 bedrock、cube 挂 bone。"""
+    geo = payload_to_geometry(_payload())["minecraft:geometry"][0]
+    by_name = {b["name"]: b for b in geo["bones"]}
+    assert by_name["Arm"]["parent"] is None  # bb_root 不输出，顶层 bone parent=None
+    # rotation 内部 (0,15,0) → bedrock (0,-15,0)（jsonimport 期望）
+    assert by_name["Arm"]["rotation"] == [0, -15, 0]
+    hand = by_name["Arm"]["cubes"][0]
+    assert hand["name"] == "Hand"
+    assert hand["origin"] == [8, 0, 4] and hand["size"] == [4, 4, 4]
+    assert hand["pivot"] == [10, 2, 6]
+    assert hand["rotation"] == [-10, -20, 30], "cube rotation 转 bedrock（X/Y 反号）"
+    # UV 矩形 → {uv, uv_size}
+    assert hand["uv"]["north"] == {"uv": [0, 0], "uv_size": [8, 8]}
+    # 纹理尺寸 → description
+    assert geo["description"]["texture_width"] == 64
+    assert geo["description"]["texture_height"] == 32
+
+
+def test_payload_to_geometry_root_cubes():
+    """顶层 cube（bone=bb_root）兜底挂合成根 bone（mcblend cube 总在某 bone 下）。"""
+    p = _payload()
+    p["cubes"][0]["bone"] = "bb_root"
+    geo = payload_to_geometry(p)["minecraft:geometry"][0]
+    roots = [b for b in geo["bones"] if b["name"] == "root"]
+    assert roots, "顶层 cube 需要合成根 bone"
+    assert roots[0]["cubes"][0]["name"] == "Hand"
+
+
+def test_payload_to_geometry_negative_size_preserved():
+    """负 size（镜像 cube）直接透传（jsonimport _mc_set_size 保留负号）。"""
+    p = _payload()
+    p["cubes"][0]["size"] = [-4, 4, 4]
+    geo = payload_to_geometry(p)["minecraft:geometry"][0]
+    hand = geo["bones"][0]["cubes"][0]
+    assert hand["size"] == [-4, 4, 4], "负尺寸保留（镜像 cube）"
 
 
 def _bbmodel():

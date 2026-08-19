@@ -60,7 +60,6 @@ def _mk_handler(body: bytes, responses: list):
 
 class _FakeScene:
     blockblend_enabled = True
-    blockblend_pull_import_only = False
     blockblend_status = ""
     blockblend_last_sync = ""
     blockblend_last_error = ""
@@ -501,12 +500,13 @@ def _fake_bpy_module():
 from conftest import isolated_addon_import as _isolated_addon_import
 
 
-def test_pull_operator_acks_fingerprint_after_apply():
-    """手动「同步到 Blender」apply 成功后必须刷 ack 基线（与 receiver._tick 对齐）。
+def test_pull_operator_mcblend_import_and_offline():
+    """「同步到 Blender」拉取成功 → mcblend 式导入（payload_to_geometry +
+    import_geometry），拉取后保持离线（enabled=False + watcher.stop）。
 
-    回归（2026-08-13）：pull 路径漏调 watcher.ack_fingerprint() → apply 改场景
-    触发 depsgraph → 防抖 → 序列化指纹 ≠ _last_acked_fp → 把刚拉下来的快照又
-    推回 BB（冗余回声往返）。
+    2026-08-19 迁移：同步体系改 mcblend（armature 骨骼 + keep-transform +
+    不翻 X），拉取统一走 jsonimport 构建路径；对象不参与旧（Empty + 标准
+    parent）序列化 → 拉取后不开启实时同步。
     """
     with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
         ui = mods["ui"]
@@ -514,73 +514,20 @@ def test_pull_operator_acks_fingerprint_after_apply():
         client.get_snapshot.return_value = (_payload(), None)
         with mock.patch('blender_addon.client.SyncClient.shared',
                         return_value=client), \
-                mock.patch('blender_addon.importer.apply_snapshot',
-                           return_value=_APPLY_OK), \
-                mock.patch('blender_addon.watcher.ack_fingerprint') as ack:
-            op = ui.BlockBlendPullOperator()
-            op.report = lambda *a, **k: None
-            ctx = types.SimpleNamespace(scene=_FakeScene())
-            assert op.execute(ctx) == {'FINISHED'}
-            ack.assert_called_once()
-            assert ack.call_args.args, "ack_fingerprint 应传 payload（精确确认 apply 对象）"
-            assert ack.call_args.kwargs.get('force') is True, \
-                "Pull 必须 force：apply 触发防抖 dirty，非 force 走 _dirty 分支不覆盖基线 → 防抖推全量覆盖 BB"
-
-
-def test_pull_operator_auto_enables_realtime():
-    """拉取成功后自动开启 BL→BB 实时同步（否则用户后续编辑不推送）。
-
-    回归（2026-08-18）：手动「同步到 Blender」只拉取不开启 enabled，watcher
-    的 depsgraph 推送依赖它 → 用户拉取后编辑模型 BB 不动。置 True 触发
-    props 回调 sync_now 全量对齐。已开启时值不变不重复推送。
-    """
-    with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
-        ui = mods["ui"]
-        client = mock.MagicMock()
-        client.get_snapshot.return_value = (_payload(), None)
-        with mock.patch('blender_addon.client.SyncClient.shared',
-                        return_value=client), \
-                mock.patch('blender_addon.importer.apply_snapshot',
-                           return_value=_APPLY_OK), \
-                mock.patch('blender_addon.watcher.ack_fingerprint'):
+                mock.patch('blender_addon.loader.payload_to_geometry',
+                           return_value={"minecraft:geometry": [
+                               {"description": {}, "bones": []}]}), \
+                mock.patch('blender_addon.jsonimport.import_geometry',
+                           return_value=(None, {"bones": 0, "cubes": 0})), \
+                mock.patch('blender_addon.watcher.stop') as stop:
             op = ui.BlockBlendPullOperator()
             op.report = lambda *a, **k: None
             scene = _FakeScene()
-            scene.blockblend_enabled = False
+            scene.blockblend_enabled = True
             ctx = types.SimpleNamespace(scene=scene)
             assert op.execute(ctx) == {'FINISHED'}
-            assert scene.blockblend_enabled is True, "拉取后自动开启实时同步"
-            watcher_mod = sys.modules['blender_addon.watcher']
-            assert watcher_mod._suppress_next_sync is False, \
-                "抑制标志必须被消费/复位，不得残留（否则后续开启同步不推送全量）"
-
-
-def test_pull_operator_import_only_keeps_realtime_disabled():
-    """「纯导入」开关：拉取导入模型但不自动开启 BL→BB 实时同步。
-
-    用户排查同步问题时（2026-08-19）：怀疑模型导入/同步链路出错，想先用
-    「同步到 Blender」按钮纯导入模型，不建立 BL→BB 实时推送——避免导入后
-    编辑立刻推回 BB 干扰定位。勾选 blockblend_pull_import_only 时
-    enabled 必须保持 False（且不触发自动开启）。
-    """
-    with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
-        ui = mods["ui"]
-        client = mock.MagicMock()
-        client.get_snapshot.return_value = (_payload(), None)
-        with mock.patch('blender_addon.client.SyncClient.shared',
-                        return_value=client), \
-                mock.patch('blender_addon.importer.apply_snapshot',
-                           return_value=_APPLY_OK), \
-                mock.patch('blender_addon.watcher.ack_fingerprint'):
-            op = ui.BlockBlendPullOperator()
-            op.report = lambda *a, **k: None
-            scene = _FakeScene()
-            scene.blockblend_enabled = False
-            scene.blockblend_pull_import_only = True
-            ctx = types.SimpleNamespace(scene=scene)
-            assert op.execute(ctx) == {'FINISHED'}
-            assert scene.blockblend_enabled is False, \
-                "纯导入模式不得自动开启 BL→BB 实时同步"
+            assert scene.blockblend_enabled is False, "拉取后保持离线（mcblend 对象不参与旧同步）"
+            stop.assert_called_once()
 
 
 def test_pull_operator_does_not_ack_on_fetch_failure():

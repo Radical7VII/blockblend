@@ -151,7 +151,12 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
             layer = mesh.uv_layers.new()
             cp = CubePolygons.build(obj, mirror)
             if isinstance(uv, dict) and uv:
-                _set_uv(uv_converter, cp, uv, layer)
+                # mcblend _set_uv 需要完整六面（KeyError 若缺面）；缺失面
+                #（Blockbench enabled=false / 未展开）用默认 box UV 补全
+                full = dict(default_uv_for(
+                    (int(size[0]), int(size[1]), int(size[2])), mirror))
+                full.update(uv)
+                _set_uv(uv_converter, cp, full, layer)
             else:
                 _set_uv(uv_converter, cp,
                         default_uv_for((int(size[0]), int(size[1]), int(size[2])),

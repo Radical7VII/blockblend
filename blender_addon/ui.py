@@ -130,11 +130,9 @@ class BlockBlendPanel(bpy.types.Panel):
         sub.enabled = scene.blockblend_enabled
         sub.operator("blockblend.stop", text="停止", icon='CANCEL')
 
-        # 反向同步：从 Blockbench 拉取全量快照合并进当前场景（BB 为权威）
-        # 勾选「纯导入」= 只导入模型，不自动开启 BL→BB 实时同步（排查同步问题用）
+        # 反向同步：从 Blockbench 拉取，mcblend 式导入（armature 骨骼，离线）
         row = layout.row(align=True)
         row.operator("blockblend.pull", text="同步到 Blender", icon='IMPORT')
-        row.prop(scene, "blockblend_pull_import_only", text="纯导入", toggle=True)
 
         # 离线导入：选择 .bbmodel / Bedrock geometry json 文件导入（不连 BB）
         row = layout.row(align=True)
@@ -225,16 +223,16 @@ class BlockBlendStopOperator(bpy.types.Operator):
 class BlockBlendPullOperator(bpy.types.Operator):
     bl_idname = "blockblend.pull"
     bl_label = "同步到 Blender"
-    bl_description = "手动从 Blockbench 拉取全量快照合并进当前场景（BB→BL 唯一通道，Blockbench 为权威源）"
+    bl_description = ("从 Blockbench 拉取快照，用 mcblend 式导入（armature 骨骼、"
+                      "不翻 X 坐标）合并进场景；拉取后保持离线（对象不参与旧同步）")
 
     def execute(self, context):
         scene = context.scene
         from datetime import datetime
         from .client import SyncClient
-        from .importer import apply_snapshot
+        from .loader import payload_to_geometry
         prefs = _prefs()
         port = prefs.blockblend_port if prefs is not None else 32456
-        scale = prefs.blockblend_scale if prefs is not None else 16.0
 
         client = SyncClient.shared(port)
         payload, error = client.get_snapshot()
@@ -244,39 +242,28 @@ class BlockBlendPullOperator(bpy.types.Operator):
             self.report({'ERROR'}, f"拉取失败: {error}")
             return {'CANCELLED'}
 
-        stats, warnings = apply_snapshot(scene, payload, scale)
-        # 方向感知：与 receiver._tick 对齐——刚 apply 的内容就是 BB 的权威内容，
-        # 不刷 ack 基线的话 depsgraph → 防抖 → 序列化指纹 ≠ _last_acked_fp，
-        # 会把刚拉下来的快照原样推回 BB（一次冗余回声往返）。
-        # 延迟 import：watcher 顶层拉 bpy，且与 ui 互为调用方，避免循环依赖。
+        # mcblend 式导入（与离线 JSON 导入同一路径：armature 骨骼 + keep-transform
+        # + 不翻 X）。对象不参与现有（翻 X + Empty）同步序列化 → 拉取后保持离线，
+        # 停止实时同步，避免旧 watcher 把 armature 场景错推回 BB。
         from . import watcher
-        # force=True：apply 的 depsgraph 变更已触发防抖 dirty，若只按普通 ack
-        #（_dirty 分支 merge 不动基线），execute 返回后防抖会推全量把 BL 表示
-        # 覆盖回 BB → 用户实测拉取后 BB 全部偏移（2026-08-18）。force 清
-        # dirty/timer + 用 BB 权威内容覆盖基线 → 拉取后静默，编辑才推。
-        watcher.ack_fingerprint(payload, force=True)
-        scene.blockblend_status = "已连接"
+        watcher.stop()
+        scene.blockblend_enabled = False
+        try:
+            import bpy as _bpy
+            from .jsonimport import import_geometry
+            geometry = payload_to_geometry(payload)
+            arm, stats = import_geometry(_bpy.context.scene, geometry,
+                                         with_armature=True)
+        except Exception as e:
+            scene.blockblend_status = "导入失败"
+            scene.blockblend_last_error = f"拉取导入失败: {e}"
+            self.report({'ERROR'}, f"拉取导入失败: {e}")
+            return {'CANCELLED'}
+        scene.blockblend_status = "已导入"
         scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
-        scene.blockblend_last_error = "; ".join(warnings) if warnings else ""
-        # 手动拉取后默认自动开启 BL→BB 实时同步：不开启的话用户后续编辑不推送
-        #（watcher 的 depsgraph 推送依赖 blockblend_enabled）。**不立即推全量**
-        #（设 _suppress_next_sync）：拉取刚把 BB 内容应用到 BL，立即 sync_now
-        # 会把 BL 的表示覆盖回 BB 导致错位（用户实测，2026-08-18）。用户后续
-        # 编辑走 depsgraph 增量推（拉取后 BL 值 = BB 内容，增量一致不错位）。
-        # 「纯导入」开关（blockblend_pull_import_only）跳过自动开启：只把模型
-        # 导进 Blender，不建立 BL→BB 实时链路（排查同步问题时用，避免导入后
-        # 编辑立刻推回 BB 干扰定位）。
-        import_only = scene.blockblend_pull_import_only
-        was_enabled = scene.blockblend_enabled
-        if not was_enabled and not import_only:
-            watcher._suppress_next_sync = True
-            scene.blockblend_enabled = True  # props 回调同步消费标志并跳过 sync_now
-            watcher._suppress_next_sync = False  # 兜底：无回调环境（测试桩）也复位
-        summary = (f"已同步: bones {stats['bones']}, cubes {stats['cubes']}, "
-                   f"动画 {stats['animations']}, 删除 {stats['deleted']}"
-                   + ("" if was_enabled else
-                      ("；已开启实时同步（编辑时推送）" if not import_only
-                       else "；纯导入（未开启实时同步）")))
+        scene.blockblend_last_error = ""
+        summary = (f"已导入: bones {stats['bones']}, cubes {stats['cubes']}"
+                   + ("；已创建骨骼(armature)" if arm is not None else ""))
         self.report({'INFO'}, summary)
         return {'FINISHED'}
 

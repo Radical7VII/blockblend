@@ -138,6 +138,106 @@ def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
 # ── 入口 ─────────────────────────────────────────────────────────
 
 
+# ── SyncPayload → Bedrock geometry dict（网络拉取统一到 mcblend 式导入）──
+
+
+def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """SyncPayload（BB 快照）→ minecraft:geometry dict（jsonimport 消费）。
+
+    「同步到 Blender」拉取统一走 mcblend 式导入（armature 骨骼 + keep-transform
+    + 不翻 X）——与离线 JSON 导入同一构建路径。坐标语义与 _bbmodel_to_geometry
+    一致：payload 是 BB 内部模型坐标，origin/pivot 直接透传（不翻，BL = BB
+    显示不镜像）；rotation 转 bedrock 约定（_flip_rotation，jsonimport 期望）。
+    动画/材质不转换（几何导入；UV 保留，纹理尺寸取首个 texture_size）。
+    顶层 cube（bone=bb_root）兜底挂到合成根 bone。
+    """
+    bones = payload.get("bones") or []
+    cubes = payload.get("cubes") or []
+    id_to_name: Dict[str, str] = {}
+    for b in bones:
+        if b.get("id") != "bb_root":
+            id_to_name[b["id"]] = str(b.get("name") or b["id"])
+    # 顶层 cube 兜底根 bone（mcblend 模型 cube 总在某 bone 下）
+    needs_root = any((c.get("bone") or "bb_root") == "bb_root" for c in cubes)
+    root_name = "root"
+    if needs_root:
+        id_to_name["bb_root"] = root_name
+
+    out_bones: List[Dict[str, Any]] = []
+    bone_cubes: Dict[str, List[Dict[str, Any]]] = {}
+    if needs_root:
+        out_bones.append({"name": root_name, "parent": None,
+                          "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0]})
+        bone_cubes[root_name] = []
+    for b in bones:
+        if b.get("id") == "bb_root":
+            continue
+        pid = b.get("parent")
+        parent = id_to_name.get(pid) if pid and pid != "bb_root" else None
+        name = id_to_name[b["id"]]
+        out_bones.append({
+            "name": name,
+            "parent": parent,
+            "pivot": [float(x) for x in (b.get("pivot") or [0.0, 0.0, 0.0])],
+            "rotation": _flip_rotation(b.get("rotation")),
+        })
+        bone_cubes[name] = []
+
+    tex_w = tex_h = 16
+    for c in cubes:
+        ts = c.get("texture_size")
+        if ts:
+            try:
+                tex_w, tex_h = int(ts[0]), int(ts[1])
+                break
+            except (TypeError, ValueError):
+                pass
+
+    for c in cubes:
+        bone_id = c.get("bone") or "bb_root"
+        bname = id_to_name.get(bone_id)
+        if bname is None:
+            bname = root_name if needs_root else None
+        if bname is None:
+            continue
+        uv: Optional[Dict[str, Any]] = None
+        raw_uv = c.get("uv")
+        if isinstance(raw_uv, dict) and raw_uv:
+            uv = {}
+            for side, f in raw_uv.items():
+                u = f.get("uv") or [0.0, 0.0, 0.0, 0.0]
+                try:
+                    u0, v0, u1, v1 = (float(x) for x in u)
+                except (TypeError, ValueError):
+                    continue
+                if u1 - u0 == 0.0 and v1 - v0 == 0.0:
+                    continue  # autouv 元素：jsonimport 用默认 box UV 兜底
+                uv[side] = {"uv": [u0, v0], "uv_size": [u1 - u0, v1 - v0]}
+        cube_dict = {
+            "name": str(c.get("name") or c.get("id") or "cube"),
+            "origin": [float(x) for x in (c.get("origin") or [0.0, 0.0, 0.0])],
+            "size": [float(x) for x in (c.get("size") or [0.0, 0.0, 0.0])],
+            "pivot": [float(x) for x in (c.get("pivot") or [0.0, 0.0, 0.0])],
+            "rotation": _flip_rotation(c.get("rotation")),
+            "inflate": float(c.get("inflate") or 0.0),
+            "mirror": False,
+            "uv": uv,
+        }
+        bone_cubes.setdefault(bname, []).append(cube_dict)
+
+    for b in out_bones:
+        b["cubes"] = bone_cubes.get(b["name"], [])
+
+    return {"minecraft:geometry": [{
+        "description": {
+            "identifier": "geometry.blockblend",
+            "texture_width": tex_w,
+            "texture_height": tex_h,
+        },
+        "bones": out_bones,
+    }]}
+
+
 def load_geometry_dict(path: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """读模型文件 → Bedrock geometry dict。
 

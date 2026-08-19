@@ -65,10 +65,6 @@ def register():
         description="同步已开启；开启即立即推送一次全量快照，之后编辑完成后自动双向同步",
         update=_on_enabled_changed,
     )
-    bpy.types.Scene.blockblend_pull_import_only = bpy.props.BoolProperty(
-        name="纯导入", default=False,
-        description="「同步到 Blender」只导入模型，不自动开启 BL→BB 实时同步（排查同步问题时用）",
-    )
     # 偏好设置（Preferences > Add-ons > BlockBlend）
     bpy.utils.register_class(BlockBlendPreferences)
     bpy.types.Scene.blockblend_time_mode = bpy.props.EnumProperty(
@@ -108,8 +104,7 @@ def register():
 
 def unregister():
     for prop in (
-        "blockblend_enabled", "blockblend_pull_import_only",
-        "blockblend_time_mode",
+        "blockblend_enabled", "blockblend_time_mode",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
         "blockblend_anim_warning", "blockblend_validation",
     ):
