@@ -113,7 +113,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 ## 协议
 
 - `POST /sync` — 快照（bones + cubes + animations），Blender 推送，Blockbench 按 id diff。**增量/全量语义 = `deleted` 字段**：存在 = 增量（只 upsert + 删 deleted，不做差集）；缺失 = 全量。BL→BB 自动同步走增量（`to_incremental`，首推/场景切换全量）；payload 可带 `domains` 声明数据域（旧客户端兼容，新客户端恒全量）
-- `POST /sync-reverse` — 增量/全量快照，Blockbench 推送，Blender 本地接收端（receiver.py :32457）按 id 合并；payload 可带 `seq`（单调序号，防乱序/重复）——带 seq 的推送回 200 表示**已应用**（确认语义），500 = 失败/禁用/超时（发送端退避重试）
+- `POST /sync-reverse` — 增量/全量快照，Blockbench 推送，Blender 本地接收端（receiver.py :32457）按 id 合并；payload 可带 `seq`（单调序号，防乱序/重复）——带 seq 的推送回 200 表示**已应用**（确认语义），500 = 失败/禁用/超时（发送端退避重试）。**2026-08-18 起 BB 不再自动推回，receiver.py 不再启动（代码保留潜在复用）**——该路由/接收端当前不可达
 - `GET /snapshot` — BB 全量快照（手动「同步到 Blender」）；`GET /snapshot?domains=model` 兼容旧客户端
 - `GET /health` — 健康检查
 - 端口：BB server 32456（可配）；BL receiver 32457（固定）
@@ -132,6 +132,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 | 安装与使用 | `README.md` |
 | 任务拆分历史 | `docs/plans/2026-07-30-blockblend.md`（已执行，顶部有差异说明） |
 | 一期缺口优化（2026-08：稳定 id / 自动重试 / 错误诊断） | `docs/plans/2026-08-01-blockblend-phase1-gaps.md` |
+| **Blockbench 源码原理与算法文档（改同步前必看）** | `docs/blockbench/README.md`（索引）→ 01 数据模型 / 02 坐标变换 / 03 动画 / 04 UV / 05 纹理 / 06 文件格式 / 07 预览 / 08 网格 / 09 编辑基础设施 |
 
 ## 已完成范围
 

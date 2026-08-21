@@ -1,6 +1,6 @@
 # Blockbench 源码原理与算法文档
 
-> 用途：nautilus（Blender ↔ Blockbench 同步）开发参考。本文档从**同步视角**拆解 Blockbench 源码（仓库 `blockbench-src/`，version 5.0 / bbmodel format 5.0），记录每个功能模块的原理、数据结构与核心算法，供实现双向同步时对照。
+> 用途：nautilus（Blender ↔ Blockbench 同步）开发参考。本文档从**同步视角**拆解 Blockbench 源码（仓库 `../blockbench-src/`，即 `/Users/othnielsu/orca/workspaces/blockblend/blockbench-src/`，独立 clone 自 [github.com/JannisX11/blockbench](https://github.com/JannisX11/blockbench)，当前 version 5.0 / bbmodel format 5.0），记录每个功能模块的原理、数据结构与核心算法，供实现双向同步时对照。
 >
 > 所有结论均基于源码逐行核对，标注了关键文件与行号。代码基座：Three.js Y-up 右手系、1 方块 = 16 像素（`block_size`）、面方向 `north/south/east/west/up/down`。
 
