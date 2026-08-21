@@ -10,6 +10,11 @@ from unittest import mock
 
 import pytest
 
+# 确保 blender_addon.serialize_mc 包属性存在（mock.patch 目标）。
+# 全量跑时 test_serialize_mc 先 import 会顺带设置，单独跑本文件则缺失
+# → AttributeError（测试顺序依赖，2026-08-21 顺手修复）。
+from blender_addon import serialize_mc  # noqa: F401  (ensure pkg attr)
+
 PAYLOAD = {"protocol": "blockblend", "version": 3, "source": "blender",
            "scene_id": "m", "scale": 1.0,
            "bones": [], "cubes": [], "animations": []}

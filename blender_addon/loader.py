@@ -167,10 +167,11 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     「同步到 Blender」拉取统一走 mcblend 式导入（armature 骨骼 + keep-transform
     + 不翻 X）——与离线 JSON 导入同一构建路径。坐标语义与 _bbmodel_to_geometry
-    一致：payload 是 BB 内部模型坐标，origin/pivot 直接透传（不翻，BL = BB
-    显示不镜像）；rotation 转 bedrock 约定（_flip_rotation，jsonimport 期望）。
-    动画/材质不转换（几何导入；UV 保留，纹理尺寸取首个 texture_size）。
-    顶层 cube（bone=bb_root）兜底挂到合成根 bone。
+    一致：payload 是 BB 内部模型坐标，origin/pivot/rotation 全转 bedrock 约定
+    （_flip_origin/_flip_pivot 翻 X、_flip_rotation 翻 X/Y，模拟 compileCube 导出）；
+    cube.mirror（BB mirror_uv）保留给 jsonimport 的 UV 镜像。动画/材质不转换
+    （几何导入；UV 保留，纹理尺寸取首个 texture_size）。顶层 cube
+    （bone=bb_root）兜底挂到合成根 bone。
     """
     bones = payload.get("bones") or []
     cubes = payload.get("cubes") or []
@@ -198,6 +199,7 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
         name = id_to_name[b["id"]]
         out_bones.append({
             "name": name,
+            "id": b.get("id"),
             "parent": parent,
             "pivot": _flip_pivot(b.get("pivot") or [0.0, 0.0, 0.0]),
             "rotation": _flip_rotation(b.get("rotation")),
@@ -238,12 +240,13 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
         size = [float(x) for x in (c.get("size") or [0.0, 0.0, 0.0])]
         cube_dict = {
             "name": str(c.get("name") or c.get("id") or "cube"),
+            "id": c.get("id"),
             "origin": _flip_origin(origin, size),
             "size": size,
             "pivot": _flip_pivot(c.get("pivot") or [0.0, 0.0, 0.0]),
             "rotation": _flip_rotation(c.get("rotation")),
             "inflate": float(c.get("inflate") or 0.0),
-            "mirror": False,
+            "mirror": bool(c.get("mirror") or False),
             "uv": uv,
             "texture": c.get("texture"),
         }

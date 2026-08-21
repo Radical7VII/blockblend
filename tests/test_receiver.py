@@ -500,18 +500,19 @@ def _fake_bpy_module():
 from conftest import isolated_addon_import as _isolated_addon_import
 
 
-def test_pull_operator_mcblend_import_and_offline():
-    """「同步到 Blender」拉取成功 → mcblend 式导入（payload_to_geometry +
-    import_geometry），拉取后保持离线（enabled=False + watcher.stop）。
+def test_pull_operator_mcblend_import_keeps_online():
+    """「同步到 Blender」拉取成功 → mcblend 式导入 + **保持在线**（拉取后
+    Blender 编辑实时同步回 BB）+ force ack（拉取内容记为已确认，防回声推回）。
 
-    2026-08-19 迁移：同步体系改 mcblend（armature 骨骼 + keep-transform +
-    不翻 X），拉取统一走 jsonimport 构建路径；对象不参与旧（Empty + 标准
-    parent）序列化 → 拉取后不开启实时同步。
+    2026-08-21 阶段 2：serialize_mc 编辑检测支持 mcblend 场景 BL→BB 实时，
+    拉取后不再 stop + 强制离线（阶段 1 临时行为，当时 watcher 还是旧 Empty
+    序列化）。
     """
     with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
         ui = mods["ui"]
         client = mock.MagicMock()
-        client.get_snapshot.return_value = (_payload(), None)
+        payload = _payload()
+        client.get_snapshot.return_value = (payload, None)
         with mock.patch('blender_addon.client.SyncClient.shared',
                         return_value=client), \
                 mock.patch('blender_addon.loader.payload_to_geometry',
@@ -519,15 +520,16 @@ def test_pull_operator_mcblend_import_and_offline():
                                {"description": {}, "bones": []}]}), \
                 mock.patch('blender_addon.jsonimport.import_geometry',
                            return_value=(None, {"bones": 0, "cubes": 0})), \
-                mock.patch('blender_addon.watcher.stop') as stop:
+                mock.patch('blender_addon.watcher.ack_fingerprint') as ack:
             op = ui.BlockBlendPullOperator()
             op.report = lambda *a, **k: None
             scene = _FakeScene()
-            scene.blockblend_enabled = True
+            scene.blockblend_enabled = False
             ctx = types.SimpleNamespace(scene=scene)
             assert op.execute(ctx) == {'FINISHED'}
-            assert scene.blockblend_enabled is False, "拉取后保持离线（mcblend 对象不参与旧同步）"
-            stop.assert_called_once()
+            assert scene.blockblend_enabled is True, \
+                "拉取后保持在线（编辑实时同步回 BB）"
+            ack.assert_called_once_with(payload, force=True)
 
 
 def test_pull_operator_does_not_ack_on_fetch_failure():

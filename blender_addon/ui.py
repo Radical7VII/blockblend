@@ -224,7 +224,8 @@ class BlockBlendPullOperator(bpy.types.Operator):
     bl_idname = "blockblend.pull"
     bl_label = "同步到 Blender"
     bl_description = ("从 Blockbench 拉取快照，用 mcblend 式导入（armature 骨骼、"
-                      "不翻 X 坐标）合并进场景；拉取后保持离线（对象不参与旧同步）")
+                      "不翻 X 坐标）合并进场景；拉取后保持在线，Blender 编辑"
+                      "实时同步回 Blockbench")
 
     def execute(self, context):
         scene = context.scene
@@ -242,12 +243,11 @@ class BlockBlendPullOperator(bpy.types.Operator):
             self.report({'ERROR'}, f"拉取失败: {error}")
             return {'CANCELLED'}
 
-        # mcblend 式导入（与离线 JSON 导入同一路径：armature 骨骼 + keep-transform
-        # + 不翻 X）。对象不参与现有（翻 X + Empty）同步序列化 → 拉取后保持离线，
-        # 停止实时同步，避免旧 watcher 把 armature 场景错推回 BB。
-        from . import watcher
-        watcher.stop()
-        scene.blockblend_enabled = False
+        # 阶段 2（2026-08-21）：mcblend 场景支持 BL→BB 实时同步（serialize_mc
+        # 编辑检测）→ 拉取后**保持在线**，Blender 编辑立即可见。不再 stop +
+        # 强制离线（那是阶段 1 的临时行为——当时 watcher 还是旧 Empty 序列化，
+        # 会错推 armature 场景）。
+        was_enabled = scene.blockblend_enabled
         try:
             import bpy as _bpy
             from .jsonimport import import_geometry
@@ -259,6 +259,14 @@ class BlockBlendPullOperator(bpy.types.Operator):
             scene.blockblend_last_error = f"拉取导入失败: {e}"
             self.report({'ERROR'}, f"拉取导入失败: {e}")
             return {'CANCELLED'}
+        # 拉取成功：确保同步开启（拉取后编辑立即可见；已开启则维持原状态）。
+        # 首次从关闭开启时抑制 enabled 回调的 sync_now（拉取内容 = BB 内容，
+        # 无需立即推回）；force ack 把基线推进到拉取结果，防抖不回声。
+        from . import watcher
+        if not was_enabled:
+            watcher._suppress_next_sync = True
+            scene.blockblend_enabled = True
+        watcher.ack_fingerprint(payload, force=True)
         scene.blockblend_status = "已导入"
         scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
         scene.blockblend_last_error = ""

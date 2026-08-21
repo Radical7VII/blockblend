@@ -59,6 +59,10 @@
           "pivot": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
           "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
           "inflate": { "type": "number" },
+          "mirror": {
+            "type": "boolean",
+            "description": "水平镜像 UV（BB cube.mirror_uv → jsonimport CubePolygons/build + default_uv_for）；可选，缺失 = false（旧端兼容）"
+          },
           "uv": {
             "type": ["object", "null"],
             "properties": {

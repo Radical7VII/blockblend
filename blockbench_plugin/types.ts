@@ -22,7 +22,10 @@ export interface CubePayload {
   pivot: [number, number, number];
   rotation: [number, number, number];
   inflate: number;
-  /** 六面 UV（像素矩形）；仅含 enabled 的面。无纹理时为 null */
+  /** 水平镜像 UV（BB cube.mirror_uv，jsonimport CubePolygons/build + default_uv_for 用）。
+   *  可选：旧端不发，缺失按 false 处理。 */
+  mirror?: boolean;
+  /** 六面 UV（像素矩形）；仅含 enabled 且非退化的面。无显式 UV 时为 null */
   uv: Partial<Record<'north' | 'east' | 'south' | 'west' | 'up' | 'down', CubeFaceUV>> | null;
   /** 主纹理（材质）名；无纹理为 null */
   texture: string | null;

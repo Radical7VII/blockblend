@@ -110,13 +110,14 @@ Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-b
 - **一个 Blender mesh 对象 = 一个 Bedrock cube**：`size` 取 `dimensions`、`origin` 从 `bound_box` 反推，**不看网格拓扑**。所以编辑模式里挤出/环切/细分、或一个 mesh 里放多个分离盒子，都只会得到一个轴对齐包围盒。要多个 cube 就用多个对象（编辑模式按 P 拆分）。「检查模型」按钮会把这些情况列出来，不再静默变形。
 - **正向 UV 需要纹理尺寸**：Blender 的 UV 是 0..1 归一化的，换算成 Bedrock 像素坐标需要知道纹理尺寸。优先读材质里图像纹理节点的实际尺寸；没有图像时回退对象属性 `blockblend_texture_size`（BB→BL 导入时自动记下）。两者都没有时正向发 `uv: null`，Blockbench 端**保持原有 UV 不动**（不会被清空）。
 - **inflate 会在 BB→BL 方向被烘焙**：Blockbench 序列化时把 inflate 烘进 origin/size 并发 `inflate: 0`。所以在 Blender 设了 inflate 推给 BB 后，若再从 BB 推回来，该值会变成几何尺寸、`blockblend_inflate` 归零。视觉结果始终一致，只是失去参数化手柄。
+- **cube 镜像 UV（BB `mirror_uv`）随 BB→BL 保留**：拉取/导入时按 mirror 展开 UV（与 .bbmodel 的 `mirror_uv` 同源）；无纹理 cube 的显式 UV 也保留，与 JSON 导入一致。
 - **动画仅 Empty（bone）可同步**：Bedrock 格式只有 bone 能动画，mesh 的动画被忽略并在面板提示（Blockbench 官方约束）。
 - 动画只读活动 action（NLA 多轨道不展开）；共享 action 的多个 Empty 合并为一个 Blockbench Animation。**动画 id = `action.blockblend_id`**（首次序列化生成 uuid 写回，随 .blend 保存）——改名不删旧建新；反向按同一 id 复用 action。无引用的插件管理 action 在动画推送时自动清理（`prune_orphan_actions`）；用户自建 action（无 blockblend_id）不碰。
 - **动画 length 跟随 Blender 播放范围**（`(frame_end−frame_start)/fps`），不是 keyframe 覆盖范围；改 Blender 时间轴起止帧会触发重新同步。keyframe 时间相对播放范围起点偏移（帧 0 < frame_start 时 clamp 到 0）。
 - Blender BEZIER 插值降级为 Blockbench catmullrom（视觉近似，非精确贝塞尔）。
 - 动画级 diff 整条重建：在 Blockbench 手动编辑的动画会被下次同步覆盖（后改者赢语义，与几何一致）。
 - **同步触发粒度（2026-08-18 起）**：**BL→BB 实时**——操作完成后同步（BL 防抖默认 500ms；不是拖拽过程实时）；**BB→BL 手动**——只在 Blender 点「同步到 Blender」时拉取。BB 端不再自动推送（finished_edit 等事件监听已移除）。**冲突仲裁 = 后改者赢**：快速交替编辑同一对象可能覆盖对方未推送的改动（无冲突提示）。不走 Undo 的修改（控制台/脚本直接改属性、纹理绘制位图）不触发 BL→BB（已知限制）。
-- **全新 BB 工程（从未经 Blender 推送）拉取后再开启正向同步**：BB 端会产生同名重复节点（id 反查无记录）；经 Blender 推送过的工程无此问题。
+- ~~全新 BB 工程（从未经 Blender 推送）拉取后再开启正向同步：BB 端会产生同名重复节点~~（2026-08-21 修：bone/cube id 沿拉取 payload 透传，serialize_mc 输出与拉取一致的 id，BB 端 id 反查命中、不再复制；拉取后自动保持在线，Blender 编辑实时同步回 BB）。
 - 拉取只动带 BlockBlend ID 的对象：BB 中删除的内容在 Blender 侧对应对象被删除；用户自建无 id 对象不受影响。
 - Blockbench 端整次 diff 合并为单条 Undo（设计决策，避免拖动产生几百条 undo）。
 - cube 的 `size` 保留小数，不强制取整。

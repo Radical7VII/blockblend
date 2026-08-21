@@ -22,7 +22,7 @@ def _payload():
         "cubes": [
             {"id": "c1", "name": "Hand", "bone": "b1",
              "origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
-             "rotation": [10, 20, 30], "inflate": 0.0,
+             "rotation": [10, 20, 30], "inflate": 0.0, "mirror": True,
              "uv": {"north": {"uv": [0, 0, 8, 8], "rotation": 0}},
              "texture": "skin", "texture_size": [64, 32], "visibility": True},
         ],
@@ -45,6 +45,7 @@ def test_payload_to_geometry_bones_and_cubes():
     assert hand["size"] == [4, 4, 4]
     assert hand["pivot"] == [-10, 2, 6], "pivot 翻 X"
     assert hand["rotation"] == [-10, -20, 30], "cube rotation 转 bedrock（X/Y 反号）"
+    assert hand["mirror"] is True, "cube mirror（BB mirror_uv）透传给 jsonimport"
     # UV 矩形 → {uv, uv_size}
     assert hand["uv"]["north"] == {"uv": [0, 0], "uv_size": [8, 8]}
     # 纹理名保留（round-trip 推送时不丢）
@@ -182,3 +183,139 @@ def test_load_geometry_dict_errors(tmp_path):
     data, err = load_geometry_dict(str(empty))
     assert data is not None and err == ""
     assert data["bones"] == [], "空模型 → 合法（允许空 bones）"
+
+
+def _world_box(cube: Dict[str, Any]) -> Tuple[Tuple[float, float, float],
+                                              Tuple[float, float, float]]:
+    """jsonimport 数学：cube 无父/无旋转时的世界盒（BL 分量）。
+
+    复刻 jsonimport._mc_set_size_positions + _mc_translate_delta + _mc_vec
+    （mcblend 原版，不翻 X）。用于「拉取 vs bbmodel」在 inflate 烘焙差异下
+    验证最终几何一致。
+    """
+    from blender_addon.jsonimport import (_mc_set_size_positions,
+                                          _mc_translate_delta, _mc_vec)
+    origin = [float(x) for x in cube["origin"]]
+    size = [float(x) for x in cube["size"]]
+    pivot = [float(x) for x in cube["pivot"]]
+    inflate = float(cube.get("inflate") or 0.0)
+    loc = _mc_vec(pivot)
+    delta = _mc_translate_delta(origin, size, pivot)
+    verts = [tuple(loc[j] + p[j] + delta[j] for j in range(3))
+             for p in _mc_set_size_positions(size, inflate)]
+    mn = tuple(min(v[i] for v in verts) for i in range(3))
+    mx = tuple(max(v[i] for v in verts) for i in range(3))
+    return (tuple(round(x, 9) for x in mn),
+            tuple(round(x, 9) for x in mx))
+
+
+def test_pull_matches_bbmodel_geometry():
+    """「同步到 Blender」与「导入 JSON（bbmodel）」对同一模型产出等价 geometry。
+
+    拉取路径（payload_to_geometry）必须与 .bbmodel 路径（_bbmodel_to_geometry）
+    逐字段一致：bone 层级/pivot/rotation、cube pivot/rotation/mirror/uv；inflate
+    在 payload 里被烘焙进 origin/size（BB 端 adjustFromAndToForInflateAndStretch），
+    bbmodel 路径单独带 inflate——最终世界盒用 jsonimport 数学验证全等。
+    回归：payload 路径曾把 mirror 硬编码 False、无纹理 cube 丢显式 UV → 与
+    JSON 导入的镜像 cube/无纹理 cube 效果不一致。
+    """
+    from blender_addon.loader import _bbmodel_to_geometry
+
+    bb = {
+        "name": "m",
+        "elements": [
+            {"uuid": "c1", "name": "Mir", "type": "cube",
+             "from": [0, 16, 0], "to": [8, 24, 8], "origin": [4, 20, 4],
+             "rotation": [0, 0, 0], "mirror_uv": True,
+             "faces": {"north": {"uv": [0, 0, 8, 8], "enabled": True},
+                       "east": {"uv": [8, 0, 16, 8], "enabled": True}}},
+            {"uuid": "c2", "name": "Infl", "type": "cube",
+             "from": [-4, 8, -4], "to": [4, 16, 4], "origin": [0, 12, 0],
+             "rotation": [0, 0, 0], "inflate": 0.5},
+            {"uuid": "c3", "name": "NoTex", "type": "cube",
+             "from": [0, 0, 0], "to": [8, 8, 8], "origin": [4, 4, 4],
+             "rotation": [0, 0, 0],
+             "faces": {"south": {"uv": [8, 0, 16, 8], "enabled": True}}},
+        ],
+        "textures": [{"uuid": "tex1", "name": "skin", "width": 64, "height": 32}],
+        "outliner": [
+            {"name": "Root", "origin": [0, 0, 0], "children": [
+                {"name": "Arm", "uuid": "g1", "origin": [0, 16, 0],
+                 "rotation": [0, 15, 0], "children": [
+                     "c1", "c2", "c3"]},
+            ]},
+        ],
+    }
+    geo_bb = _bbmodel_to_geometry(bb)
+
+    # 等价 SyncPayload：模拟 snapshot.ts serializeAll——cube origin/size 为
+    # 烘焙显示盒（from−inflate .. to+inflate），inflate 恒 0，mirror 来自
+    # mirror_uv，uv 六面显式（无纹理也发）。无 faces 数据的面（默认启用）
+    # 发 [0,0,0,0] → loader 零尺寸跳过 → jsonimport 默认 box UV。
+    payload = {
+        "protocol": "blockblend", "version": 3, "source": "blockbench",
+        "scene_id": "x",
+        "bones": [
+            {"id": "bb_root", "name": "bb_root", "parent": None,
+             "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
+            {"id": "b_root", "name": "Root", "parent": "bb_root",
+             "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
+            {"id": "b1", "name": "Arm", "parent": "b_root",
+             "pivot": [0, 16, 0], "rotation": [0, 15, 0]},
+        ],
+        "cubes": [
+            {"id": "c1", "name": "Mir", "bone": "b1",
+             "origin": [0, 16, 0], "size": [8, 8, 8], "pivot": [4, 20, 4],
+             "rotation": [0, 0, 0], "inflate": 0.0, "mirror": True,
+             "uv": {"north": {"uv": [0, 0, 8, 8], "rotation": 0},
+                    "east": {"uv": [8, 0, 16, 8], "rotation": 0}},
+             "texture": "skin", "texture_size": [64, 32], "visibility": True},
+            {"id": "c2", "name": "Infl", "bone": "b1",
+             "origin": [-4.5, 7.5, -4.5], "size": [9.0, 9.0, 9.0],
+             "pivot": [0, 12, 0], "rotation": [0, 0, 0], "inflate": 0.0,
+             "mirror": False, "uv": None, "texture": None,
+             "texture_size": None, "visibility": True},
+            {"id": "c3", "name": "NoTex", "bone": "b1",
+             "origin": [0, 0, 0], "size": [8, 8, 8], "pivot": [4, 4, 4],
+             "rotation": [0, 0, 0], "inflate": 0.0, "mirror": False,
+             "uv": {"south": {"uv": [8, 0, 16, 8], "rotation": 0}},
+             "texture": None, "texture_size": None, "visibility": True},
+        ],
+        "animations": [],
+    }
+    geo_pull = payload_to_geometry(payload)
+    # payload_to_geometry 返回 {minecraft:geometry:[...]}，_bbmodel_to_geometry
+    # 返回无包装结构 → 统一解包
+    if "minecraft:geometry" in geo_pull:
+        geo_pull = geo_pull["minecraft:geometry"][0]
+
+    def by_name(geo):
+        return {b["name"]: b for b in geo["bones"]}
+
+    bb_bones, pull_bones = by_name(geo_bb), by_name(geo_pull)
+    assert set(pull_bones) == set(bb_bones), "bone 集合一致"
+    for name in bb_bones:
+        a, b = bb_bones[name], pull_bones[name]
+        assert a["parent"] == b["parent"], f"bone {name} parent"
+        assert a["pivot"] == b["pivot"], f"bone {name} pivot"
+        assert a["rotation"] == b["rotation"], f"bone {name} rotation"
+
+    def cubes_of(geo):
+        return {c["name"]: c for b in geo["bones"] for c in b["cubes"]}
+
+    bb_cubes, pull_cubes = cubes_of(geo_bb), cubes_of(geo_pull)
+    assert set(pull_cubes) == set(bb_cubes), "cube 集合一致"
+    for name in ("Mir", "NoTex"):
+        a, b = bb_cubes[name], pull_cubes[name]
+        assert a["origin"] == b["origin"], f"{name} origin"
+        assert a["size"] == b["size"], f"{name} size"
+        assert a["pivot"] == b["pivot"], f"{name} pivot"
+        assert a["rotation"] == b["rotation"], f"{name} rotation"
+        assert a["mirror"] == b["mirror"], f"{name} mirror（BB mirror_uv 必须透传）"
+        assert a["uv"] == b["uv"], f"{name} uv（无纹理也保留显式 UV）"
+    # inflate 烘焙差异：origin/size 数值不同，最终世界盒必须全等
+    assert bb_cubes["Infl"]["origin"] != pull_cubes["Infl"]["origin"]
+    assert _world_box(bb_cubes["Infl"]) == _world_box(pull_cubes["Infl"]), \
+        "inflate cube 世界盒全等（bbmodel 单独带 inflate vs payload 烘焙进 origin/size）"
+    # 非 inflate cube 世界盒也全等（同构 sanity）
+    assert _world_box(bb_cubes["Mir"]) == _world_box(pull_cubes["Mir"])

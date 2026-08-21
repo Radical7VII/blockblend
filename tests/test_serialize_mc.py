@@ -1,16 +1,54 @@
 """serialize_mc（mcblend 场景 → SyncPayload）离线测试。
 
-mcblend 场景（armature + BONE parent + 不翻 X）的 BL→BB 几何序列化：读
-jsonimport 存的原始 BB 值（blockblend_bb / blockblend_bb_bones），避免矩阵
-反推（armature correction 使反推不精确，mcblend 同：存 mcpivot 导出）。
+阶段 2 编辑检测（2026-08-21）：序列化**从 Blender 当前状态反推** BB 值——
+round-trip（payload → jsonimport 构建 → serialize_mc 反推）全等；移动/旋转/
+缩放对象后反推出变化值（BB 端按 id diff 更新）。用户自建对象（无存值）跳过。
+
+fake 用 jsonimport 的纯函数（_mc_vec/_mc_set_size_positions/
+_mc_translate_delta + loader 的 _flip_*）模拟导入后的真实 Blender 状态，
+反推与构建互逆。
 """
-from blender_addon.serialize_mc import serialize_mc_scene
+import math
+
+import numpy as np
+
+from blender_addon.serialize_mc import (serialize_mc_scene, _pivot_from_bl,
+                                        _rotation_from_euler_xzy,
+                                        _size_origin_from_verts,
+                                        _mat_to_euler_xzy)
+from blender_addon.loader import _flip_origin, _flip_pivot, _flip_rotation
+from blender_addon.jsonimport import (_mc_vec, _mc_set_size_positions,
+                                       _mc_translate_delta)
+
+
+# ── fake（模拟 jsonimport 构建后的 Blender 对象）───────────────────
+
+
+def _euler_xzy_matrix(e):
+    """Euler('XZY') 弧度 → 旋转矩阵（Blender intrinsic：Rx @ Rz @ Ry）。"""
+    ax, az, ay = e
+
+    def rx(a):
+        return np.array([[1, 0, 0], [0, math.cos(a), -math.sin(a)],
+                         [0, math.sin(a), math.cos(a)]])
+
+    def rz(a):
+        return np.array([[math.cos(a), -math.sin(a), 0],
+                         [math.sin(a), math.cos(a), 0], [0, 0, 1]])
+
+    def ry(a):
+        return np.array([[math.cos(a), 0, math.sin(a)], [0, 1, 0],
+                         [-math.sin(a), 0, math.cos(a)]])
+    return rx(ax) @ rz(az) @ ry(ay)
 
 
 class _FakeBone:
-    def __init__(self, name, parent=None):
+    def __init__(self, name, parent=None, head=(0.0, 0.0, 0.0),
+                 matrix=None):
         self.name = name
         self.parent = parent
+        self.head_local = tuple(float(x) for x in head)
+        self.matrix_local = matrix
 
 
 class _FakeArmData:
@@ -30,16 +68,132 @@ class _FakeArm:
         return self._custom.get(key, default)
 
 
+class _FakeVert:
+    def __init__(self, co):
+        self.co = tuple(float(x) for x in co)
+
+
+class _FakeMesh:
+    def __init__(self, verts):
+        self.vertices = [_FakeVert(v) for v in verts]
+
+
 class _FakeCube:
-    def __init__(self, name, bone, bb):
+    def __init__(self, name, bone, bb, loc, rot_euler, verts,
+                 scale=(1.0, 1.0, 1.0), rotation_mode='XZY'):
         self.type = 'MESH'
         self.name = name
         self.parent_type = 'BONE'
         self.parent_bone = bone
+        self.location = tuple(float(x) for x in loc)
+        self.rotation_euler = tuple(float(x) for x in rot_euler)
+        self.rotation_mode = rotation_mode
+        self.scale = tuple(float(x) for x in scale)
+        self.data = _FakeMesh(verts)
         self._custom = {"blockblend_bb": bb}
 
     def get(self, key, default=None):
         return self._custom.get(key, default)
+
+
+# ── 构建辅助（模拟 jsonimport，payload 内部约定 → Blender 状态）─────
+
+
+def _build_cube(payload_cube):
+    """payload cube（内部）→ (loc, rotation_euler, verts)（jsonimport 构建）。"""
+    origin, size = payload_cube['origin'], payload_cube['size']
+    pivot, rot = payload_cube['pivot'], payload_cube['rotation']
+    inflate = payload_cube.get('inflate', 0.0)
+    origin_geo = _flip_origin(origin, size)
+    pivot_geo = _flip_pivot(pivot)
+    rot_geo = _flip_rotation(rot)
+    loc = _mc_vec(pivot_geo)
+    delta = _mc_translate_delta(origin_geo, size, pivot_geo)
+    verts = [(np.array(p) + np.array(delta)).tolist()
+             for p in _mc_set_size_positions(size, inflate)]
+    # obj.rotation_euler（rotation_mode='XZY'）：_mc_rotation(rot_geo)
+    e = (math.radians(rot_geo[0]), math.radians(rot_geo[2]),
+         -math.radians(rot_geo[1]))
+    return loc, e, verts
+
+
+def _build_bone(payload_bone):
+    """payload bone（内部）→ (head, matrix_local)（jsonimport 构建）。"""
+    pivot, rot = payload_bone['pivot'], payload_bone['rotation']
+    pivot_geo = _flip_pivot(pivot)
+    rot_geo = _flip_rotation(rot)
+    head = _mc_vec(pivot_geo)
+    e = (math.radians(rot_geo[0]), math.radians(rot_geo[2]),
+         -math.radians(rot_geo[1]))
+    m = np.eye(4)
+    m[:3, :3] = _euler_xzy_matrix(e)
+    m[:3, 3] = head
+    return head, m
+
+
+def _payload(bones, cubes):
+    return {"protocol": "blockblend", "version": 3, "source": "blender",
+            "scene_id": "s1", "scale": 16.0, "bones": bones,
+            "cubes": cubes, "animations": []}
+
+
+def _scene(arm, cubes):
+    return {"objects": [arm] + cubes, "name": "x"}
+
+
+# ── 纯函数反推数学 ────────────────────────────────────────────────
+
+
+def test_pivot_from_bl_matches_flip_mc_vec():
+    """_pivot_from_bl 是 _mc_vec∘_flip_pivot 的逆（X 翻号链路）。"""
+    pivot = [10.0, 2.0, 6.0]
+    loc = _mc_vec(_flip_pivot(pivot))
+    assert _pivot_from_bl(loc) == [10.0, 2.0, 6.0]
+
+
+def test_rotation_from_euler_xzy_matches_mc_rotation():
+    """_rotation_from_euler_xzy 是 _mc_rotation∘_flip_rotation 的逆。"""
+    rot = [10.0, 20.0, 30.0]
+    rot_geo = _flip_rotation(rot)
+    e = (math.radians(rot_geo[0]), math.radians(rot_geo[2]),
+         -math.radians(rot_geo[1]))
+    out = _rotation_from_euler_xzy(e)
+    assert all(abs(out[i] - rot[i]) < 1e-9 for i in range(3)), out
+
+
+def test_size_origin_from_verts_roundtrip():
+    """jsonimport 构建的顶点 → 反推 size/origin 复原（inflate 扣除、负号保持）。"""
+    import numpy as np
+    for c in (
+        {"origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
+         "rotation": [0, 0, 0], "inflate": 0.0},
+        {"origin": [1, -3, 7], "size": [2, 6, 3], "pivot": [0, 5, -2],
+         "rotation": [10, 20, 30], "inflate": 0.5},
+        {"origin": [2, 0, 0], "size": [-6, 3, 4], "pivot": [-1, 2, 0],
+         "rotation": [0, 0, 0], "inflate": 0.0},
+    ):
+        loc, _e, verts = _build_cube(c)
+        pivot = _pivot_from_bl(loc)
+        sign = [1 if x >= 0 else -1 for x in c["size"]]
+        size, origin = _size_origin_from_verts(verts, (1, 1, 1), pivot,
+                                               sign, c["inflate"])
+        assert all(abs(size[i] - c["size"][i]) < 1e-6 for i in range(3)), \
+            f"size {size} != {c['size']}"
+        assert all(abs(origin[i] - c["origin"][i]) < 1e-6 for i in range(3)), \
+            f"origin {origin} != {c['origin']}"
+
+
+def test_mat_to_euler_xzy_numpy_matches_mathutils_semantics():
+    """numpy 提取的 Euler('XZY') 与构建矩阵互逆（非万向锁）。"""
+    e = (0.3, -0.4, 0.8)
+    m = np.eye(4)
+    m[:3, :3] = _euler_xzy_matrix(e)
+    out = _mat_to_euler_xzy(m)
+    assert out is not None
+    assert all(abs(out[i] - e[i]) < 1e-9 for i in range(3)), out
+
+
+# ── serialize_mc_scene ────────────────────────────────────────────
 
 
 def test_serialize_mc_empty_scene():
@@ -48,48 +202,192 @@ def test_serialize_mc_empty_scene():
     assert out["cubes"] == [] and out["animations"] == []
 
 
-def test_serialize_mc_reads_stored_values():
-    """读 jsonimport 存的原始 BB 值 → 与输入 payload 一致（几何基线）。"""
-    arm = _FakeArm(
-        bones=[_FakeBone("Arm"), _FakeBone("Leg", parent=_FakeBone("Arm"))],
-        stored={"blockblend_bb_bones": {
-            "Arm": {"pivot": [0, 8, 0], "rotation": [0, 15, 0]},
-            "Leg": {"pivot": [0, 4, 0], "rotation": [0, 0, -10]},
-        }})
-    hand = _FakeCube("Hand", "Arm", {
-        "origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
-        "rotation": [10, 20, 30], "inflate": 0.0,
-        "uv": {"north": [0, 0, 8, 8]}, "texture_size": [16, 16],
-        "texture": "skin"})
-    foot = _FakeCube("Foot", "Leg", {
-        "origin": [0, 0, 0], "size": [-4, 2, 2], "pivot": [2, 1, 1],
-        "rotation": [0, 0, 0], "inflate": 0.0, "uv": None,
-        "texture_size": None})
-    out = serialize_mc_scene({"objects": [arm, hand, foot], "name": "x"}, 16.0)
-
-    bones = {b["name"]: b for b in out["bones"]}
-    assert bones["Arm"]["pivot"] == [0, 8, 0]
-    assert bones["Arm"]["rotation"] == [0, 15, 0]
-    assert bones["Arm"]["parent"] == "bb_root"
-    assert bones["Leg"]["parent"] == "Arm"
-
-    cubes = {c["name"]: c for c in out["cubes"]}
-    assert cubes["Hand"]["bone"] == "Arm"
-    assert cubes["Hand"]["origin"] == [8, 0, 4]
-    assert cubes["Hand"]["size"] == [4, 4, 4]
-    assert cubes["Hand"]["pivot"] == [10, 2, 6]
-    assert cubes["Hand"]["rotation"] == [10, 20, 30]
-    assert cubes["Hand"]["uv"]["north"] == {"uv": [0, 0, 8, 8], "rotation": 0}
-    assert cubes["Hand"]["texture_size"] == [16, 16]
-    assert cubes["Hand"]["texture"] == "skin"
-    # 负尺寸（镜像）保留
-    assert cubes["Foot"]["size"] == [-4, 2, 2]
-
-
 def test_serialize_mc_skips_user_objects():
     """无存值的用户自建对象不参与同步（bone 无存值跳过、cube 无存值跳过）。"""
     arm = _FakeArm(bones=[_FakeBone("Custom")], stored={})
-    plain = _FakeCube("Plain", "Custom", None)  # 无 blockblend_bb
+    plain = _FakeCube("Plain", "Custom", None, (0, 0, 0), (0, 0, 0), [])
     out = serialize_mc_scene({"objects": [arm, plain], "name": "x"}, 16.0)
     assert len(out["bones"]) == 1, "仅 bb_root"
     assert out["cubes"] == []
+
+
+def test_serialize_mc_roundtrip_unedited():
+    """payload → jsonimport 构建 → serialize_mc 反推：全等（无编辑基线）。"""
+    arm_bone = {"id": "b1", "name": "Arm", "parent": None,
+                "pivot": [0, 8, 0], "rotation": [0, 15, 0]}
+    leg_bone = {"id": "b2", "name": "Leg", "parent": "b1",
+                "pivot": [0, 4, 0], "rotation": [0, 0, -10]}
+    hand = {"id": "c1", "name": "Hand", "bone": "b1", "origin": [8, 0, 4],
+            "size": [4, 4, 4], "pivot": [10, 2, 6], "rotation": [10, 20, 30],
+            "inflate": 0.0, "uv": {"north": [0, 0, 8, 8]},
+            "texture_size": [16, 16], "texture": "skin"}
+    foot = {"id": "c2", "name": "Foot", "bone": "b2", "origin": [0, 0, 0],
+            "size": [-4, 2, 2], "pivot": [2, 1, 1], "rotation": [0, 0, 0],
+            "inflate": 0.0, "uv": None, "texture_size": None}
+
+    bones = []
+    id_to_name = {"b1": "Arm", "b2": "Leg"}
+    for b in (arm_bone, leg_bone):
+        head, m = _build_bone(b)
+        bones.append(_FakeBone(b["name"],
+                               parent=None if b["parent"] is None
+                               else _FakeBone("Arm"),
+                               head=head, matrix=m))
+    cubes = []
+    for c in (hand, foot):
+        loc, e, verts = _build_cube(c)
+        # parent_bone 是 Blender bone 名（不是 payload id）
+        cubes.append(_FakeCube(c["name"], id_to_name[c["bone"]], {
+            "id": c["id"],
+            "origin": c["origin"], "size": c["size"], "pivot": c["pivot"],
+            "rotation": c["rotation"], "inflate": c.get("inflate", 0.0),
+            "uv": c["uv"], "texture_size": c["texture_size"],
+            "texture": c.get("texture")}, loc, e, verts))
+
+    out = serialize_mc_scene(_scene(_FakeArm(bones, stored={
+        "blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 15, 0]},
+            "Leg": {"id": "b2", "pivot": [0, 4, 0], "rotation": [0, 0, -10]}}}), cubes),
+        16.0)
+
+    obones = {b["name"]: b for b in out["bones"]}
+    assert obones["Arm"]["id"] == "b1", "bone id 沿用拉取 payload（增量引用命中）"
+    assert obones["Leg"]["id"] == "b2"
+    assert all(abs(obones["Arm"]["pivot"][i] - [0, 8, 0][i]) < 1e-6
+               for i in range(3))
+    assert all(abs(obones["Arm"]["rotation"][i] - [0, 15, 0][i]) < 1e-6
+               for i in range(3))
+    assert obones["Arm"]["parent"] == "bb_root"
+    assert obones["Leg"]["parent"] == "Arm"
+
+    ocubes = {c["name"]: c for c in out["cubes"]}
+    assert ocubes["Hand"]["id"] == "c1", "cube id 沿用拉取 payload"
+    assert ocubes["Foot"]["id"] == "c2"
+    assert ocubes["Hand"]["bone"] == "b1", "cube.bone 是 bone id（applier 按 id 解析）"
+    assert ocubes["Foot"]["bone"] == "b2"
+    for key in ("origin", "size", "pivot", "rotation"):
+        got = ocubes["Hand"][key]
+        assert all(abs(got[i] - hand[key][i]) < 1e-6 for i in range(3)), \
+            f"{key}: {got} != {hand[key]}"
+    assert ocubes["Hand"]["uv"]["north"] == {"uv": [0, 0, 8, 8],
+                                             "rotation": 0}
+    assert ocubes["Hand"]["texture_size"] == [16, 16]
+    assert ocubes["Hand"]["texture"] == "skin"
+    # 负尺寸（镜像）保留
+    assert all(abs(ocubes["Foot"]["size"][i] - [-4, 2, 2][i]) < 1e-6
+               for i in range(3))
+
+
+def test_serialize_mc_inflate_roundtrip():
+    """inflate>0：顶点范围含膨胀，反推扣除后 size 复原。"""
+    c = {"origin": [1, -3, 7], "size": [2, 6, 3], "pivot": [0, 5, -2],
+         "rotation": [-15, 45, 10], "inflate": 0.5, "uv": None,
+         "texture_size": None}
+    loc, e, verts = _build_cube(c)
+    cube = _FakeCube("C", "Arm", dict(c), loc, e, verts)
+    out = serialize_mc_scene(_scene(
+        _FakeArm([_FakeBone("Arm")], stored={"blockblend_bb_bones": {
+            "Arm": {"pivot": [0, 0, 0], "rotation": [0, 0, 0]}}}),
+        [cube]), 16.0)
+    oc = out["cubes"][0]
+    assert all(abs(oc["size"][i] - c["size"][i]) < 1e-6 for i in range(3)), \
+        oc["size"]
+    assert all(abs(oc["origin"][i] - c["origin"][i]) < 1e-6
+               for i in range(3)), oc["origin"]
+
+
+def test_serialize_mc_move_cube_reflected_in_pivot():
+    """移动 cube（obj.location 变）→ payload pivot 反映（BB 端更新）。"""
+    c = {"origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
+         "rotation": [0, 0, 0], "inflate": 0.0, "uv": None,
+         "texture_size": None}
+    loc, e, verts = _build_cube(c)
+    loc = (loc[0] + 0.5, loc[1], loc[2])  # BL x +0.5
+    cube = _FakeCube("Hand", "Arm", dict(c), loc, e, verts)
+    out = serialize_mc_scene(_scene(
+        _FakeArm([_FakeBone("Arm")], stored={"blockblend_bb_bones": {
+            "Arm": {"pivot": [0, 0, 0], "rotation": [0, 0, 0]}}}),
+        [cube]), 16.0)
+    oc = out["cubes"][0]
+    # BL x 正方向 = BB 内部 x 负方向（翻 X 链路），0.5*16 = 8
+    assert oc["pivot"][0] == 2.0, oc["pivot"]
+
+
+def test_serialize_mc_rotate_cube_reflected_in_rotation():
+    """旋转 cube（rotation_euler 变）→ payload rotation 反映。"""
+    c = {"origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
+         "rotation": [0, 0, 0], "inflate": 0.0, "uv": None,
+         "texture_size": None}
+    loc, _e, verts = _build_cube(c)
+    e = (math.radians(5), 0.0, 0.0)  # 用户绕 BL x 转 5°
+    cube = _FakeCube("Hand", "Arm", dict(c), loc, e, verts)
+    out = serialize_mc_scene(_scene(
+        _FakeArm([_FakeBone("Arm")], stored={"blockblend_bb_bones": {
+            "Arm": {"pivot": [0, 0, 0], "rotation": [0, 0, 0]}}}),
+        [cube]), 16.0)
+    oc = out["cubes"][0]
+    assert abs(oc["rotation"][0] - (-5.0)) < 1e-6, oc["rotation"]
+
+
+def test_serialize_mc_edit_verts_reflected_in_size_origin():
+    """编辑模式改顶点 → size/origin 反映（用户拉伸 cube）。"""
+    c = {"origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
+         "rotation": [0, 0, 0], "inflate": 0.0, "uv": None,
+         "texture_size": None}
+    loc, e, verts = _build_cube(c)
+    # 沿 BL x 拉伸一个角 0.5 单位 = 8 BB 单位 → size.x 4 → 12
+    verts[0] = (verts[0][0] - 0.5, verts[0][1], verts[0][2])
+    cube = _FakeCube("Hand", "Arm", dict(c), loc, e, verts)
+    out = serialize_mc_scene(_scene(
+        _FakeArm([_FakeBone("Arm")], stored={"blockblend_bb_bones": {
+            "Arm": {"pivot": [0, 0, 0], "rotation": [0, 0, 0]}}}),
+        [cube]), 16.0)
+    oc = out["cubes"][0]
+    assert oc["size"][0] == 12.0, oc["size"]
+
+
+def test_serialize_mc_scale_cube_reflected_in_size():
+    """S 缩放 cube 对象（obj.scale 变）→ size 反映（顶点不变）。"""
+    c = {"origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
+         "rotation": [0, 0, 0], "inflate": 0.0, "uv": None,
+         "texture_size": None}
+    loc, e, verts = _build_cube(c)
+    cube = _FakeCube("Hand", "Arm", dict(c), loc, e, verts,
+                     scale=(1.0, 2.0, 1.0))
+    out = serialize_mc_scene(_scene(
+        _FakeArm([_FakeBone("Arm")], stored={"blockblend_bb_bones": {
+            "Arm": {"pivot": [0, 0, 0], "rotation": [0, 0, 0]}}}),
+        [cube]), 16.0)
+    oc = out["cubes"][0]
+    # BL y 轴 = 内部 z 轴：scale.y=2 → size.z ×2
+    assert oc["size"][2] == 8.0, oc["size"]
+
+
+def test_serialize_mc_move_bone_reflected_in_pivot():
+    """移动 bone（Edit Mode，head 变）→ bone pivot 反映。"""
+    bone = {"id": "b1", "name": "Arm", "parent": None, "pivot": [0, 8, 0],
+            "rotation": [0, 0, 0]}
+    head, m = _build_bone(bone)
+    head = (head[0] + 0.25, head[1], head[2])  # BL x +0.25 = BB x −4
+    fb = _FakeBone("Arm", None, head=head, matrix=m)
+    out = serialize_mc_scene(_scene(_FakeArm([fb], stored={
+        "blockblend_bb_bones": {"Arm": {"pivot": [0, 8, 0],
+                                        "rotation": [0, 0, 0]}}}), []),
+        16.0)
+    ob = {b["name"]: b for b in out["bones"]}["Arm"]
+    assert ob["pivot"][0] == -4.0, ob["pivot"]
+
+
+def test_serialize_mc_rotation_mode_not_xzy_falls_back():
+    """rotation_mode 非 'XZY'（用户手改/旧对象）→ rotation 回退存值。"""
+    c = {"origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
+         "rotation": [0, 0, 0], "inflate": 0.0, "uv": None,
+         "texture_size": None}
+    loc, _e, verts = _build_cube(c)
+    cube = _FakeCube("Hand", "Arm", dict(c), loc, (0.3, 0.0, 0.0), verts,
+                     rotation_mode='XYZ')
+    out = serialize_mc_scene(_scene(
+        _FakeArm([_FakeBone("Arm")], stored={"blockblend_bb_bones": {
+            "Arm": {"pivot": [0, 0, 0], "rotation": [0, 0, 0]}}}),
+        [cube]), 16.0)
+    assert out["cubes"][0]["rotation"] == [0, 0, 0]

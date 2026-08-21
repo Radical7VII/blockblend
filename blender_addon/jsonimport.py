@@ -129,6 +129,7 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
         bone_objs[name] = empty
         # 存内部 rotation（geometry 是 bedrock 约定，翻回内部给序列化）
         bb_bones[name] = {
+            "id": b.get("id"),
             "pivot": [float(x) for x in (b.get("pivot") or [0.0, 0.0, 0.0])],
             "rotation": _flip_rotation(b.get("rotation")),
         }
@@ -155,6 +156,11 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
             mesh.from_pydata(list(_CUBE_VERTS), [], list(_CUBE_FACES))
             obj = bpy.data.objects.new(cname, mesh)
             scene.collection.objects.link(obj)
+            # rotation_mode='XZY'（与 _mc_rotation 的欧拉序一致）：后续
+            # obj.rotation_euler 分量按 XZY 解释，serialize_mc 反推 rotation
+            # 直接读分量（2026-08-21 编辑检测）。必须在 rotate 前设置，
+            # 否则 rotate 按默认 'XYZ' 存分量、反推错轴。
+            obj.rotation_mode = 'XZY'
 
             # UV（变换前，bound_box 需要原始 cube）
             layer = mesh.uv_layers.new()
@@ -192,6 +198,7 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
                               (f.get("uv_size") or [0.0, 0.0]))
                     bb_uv[side] = [u0, v0, u0 + du, v0 + dv]
             obj["blockblend_bb"] = {
+                "id": c.get("id"),
                 "origin": _flip_origin(origin, size),
                 "size": list(size),
                 "pivot": _flip_pivot(pivot),

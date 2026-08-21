@@ -32,7 +32,7 @@ function cubeSig(c: CubePayload): string {
     return f ? `${d}:${(f.uv ?? []).join(',')}:${f.rotation ?? 0}` : `${d}:`;
   }).join('|');
   return [c.name, c.bone, c.origin.join(','), c.size.join(','), c.pivot.join(','),
-          c.rotation.join(','), c.inflate, uvSig, c.texture ?? '',
+          c.rotation.join(','), c.inflate, c.mirror === true, uvSig, c.texture ?? '',
           (c.texture_size ?? []).join(','), c.visibility !== false].join('|');
 }
 
