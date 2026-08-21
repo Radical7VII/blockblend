@@ -227,8 +227,15 @@ def test_serialize_mc_roundtrip_unedited():
 
     bones = []
     id_to_name = {"b1": "Arm", "b2": "Leg"}
+    matrix_by_name: dict = {}
     for b in (arm_bone, leg_bone):
         head, m = _build_bone(b)
+        # 真实 jsonimport：edit_bone.matrix = empty.matrix_world（keep-transform
+        # 子 world 含父旋转）→ 子矩阵 = 父矩阵 @ 子局部。反推用父逆左乘消掉
+        # 父旋转后恢复子局部（2026-08-21 修「父旋转污染子」）。
+        if b["parent"]:
+            m = matrix_by_name[id_to_name[b["parent"]]] @ m
+        matrix_by_name[b["name"]] = m
         bones.append(_FakeBone(b["name"],
                                parent=None if b["parent"] is None
                                else _FakeBone("Arm"),
@@ -258,7 +265,8 @@ def test_serialize_mc_roundtrip_unedited():
     assert all(abs(obones["Arm"]["rotation"][i] - [0, 15, 0][i]) < 1e-6
                for i in range(3))
     assert obones["Arm"]["parent"] == "bb_root"
-    assert obones["Leg"]["parent"] == "Arm"
+    assert obones["Leg"]["parent"] == "b1", \
+        "bone parent 是父 bone 的 id（resolveBone 按 id 解析，非名字）"
 
     ocubes = {c["name"]: c for c in out["cubes"]}
     assert ocubes["Hand"]["id"] == "c1", "cube id 沿用拉取 payload"
@@ -361,6 +369,37 @@ def test_serialize_mc_scale_cube_reflected_in_size():
     oc = out["cubes"][0]
     # BL y 轴 = 内部 z 轴：scale.y=2 → size.z ×2
     assert oc["size"][2] == 8.0, oc["size"]
+
+
+def test_serialize_mc_bone_rotation_is_local():
+    """bone rotation 是相对父的局部旋转——父旋转不污染子。
+
+    回归（2026-08-21）：直接用 matrix_local（世界）旋转反推，父转 18° 时
+    子 world 含父旋转 → 子也被写 18° → BB 端父子叠加持续弯曲。修复：父矩阵
+    逆左乘自身（M_parent⁻¹ @ M_self）消掉父旋转，恢复子局部旋转。
+    """
+    arm_rot = [0, 15, 0]
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": arm_rot})
+    leg_head = (0.0, 0.25, 0.0)
+    leg_self = np.eye(4)
+    leg_self[:3, 3] = leg_head  # 子自身 0 旋转（局部），只平移
+    leg_m = arm_m @ leg_self  # world 含父旋转（真实 jsonimport 语义）
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m),
+               _FakeBone("Leg", _FakeBone("Arm"), head=leg_head,
+                         matrix=leg_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": arm_rot},
+            "Leg": {"id": "b2", "pivot": [0, 4, 0],
+                    "rotation": [0, 0, 0]}}})
+    out = serialize_mc_scene({"objects": [arm], "name": "x"}, 16.0)
+    ob = {b["name"]: b for b in out["bones"]}
+    got_arm = ob["Arm"]["rotation"]
+    assert all(abs(got_arm[i] - arm_rot[i]) < 1e-6 for i in range(3)), \
+        f"Arm: {got_arm}"
+    # Leg 自身 0 旋转：反推必须 0（不被父 15° 污染）
+    got_leg = ob["Leg"]["rotation"]
+    assert all(abs(got_leg[i]) < 1e-6 for i in range(3)), f"Leg: {got_leg}"
 
 
 def test_serialize_mc_move_bone_reflected_in_pivot():
