@@ -491,6 +491,7 @@ def _fake_bpy_module():
     mod.utils = mock.MagicMock()
     mod.props = mock.MagicMock()
     mod.app = mock.MagicMock()
+    mod.data = mock.MagicMock()
     return mod
 
 
@@ -511,7 +512,7 @@ def test_pull_operator_mcblend_import_keeps_online():
     with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
         ui = mods["ui"]
         client = mock.MagicMock()
-        payload = _payload()
+        payload = _payload(textures=[{"name": "skin", "source": "data:..."}])
         client.get_snapshot.return_value = (payload, None)
         with mock.patch('blender_addon.client.SyncClient.shared',
                         return_value=client), \
@@ -520,6 +521,7 @@ def test_pull_operator_mcblend_import_keeps_online():
                                {"description": {}, "bones": []}]}), \
                 mock.patch('blender_addon.jsonimport.import_geometry',
                            return_value=(None, {"bones": 0, "cubes": 0})), \
+                mock.patch('blender_addon.importer._apply_textures') as apply_tex, \
                 mock.patch('blender_addon.watcher.ack_fingerprint') as ack:
             op = ui.BlockBlendPullOperator()
             op.report = lambda *a, **k: None
@@ -530,6 +532,9 @@ def test_pull_operator_mcblend_import_keeps_online():
             assert scene.blockblend_enabled is True, \
                 "拉取后保持在线（编辑实时同步回 BB）"
             ack.assert_called_once_with(payload, force=True)
+            # 位图先创建 Blender images，jsonimport 建材质节点按名赋图
+            apply_tex.assert_called_once()
+            assert apply_tex.call_args[0][1] == payload.get("textures")
 
 
 def test_pull_operator_does_not_ack_on_fetch_failure():

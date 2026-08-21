@@ -767,36 +767,6 @@ def test_ensure_material_nodes_creates_tex_node_when_missing():
     assert len(mat.node_tree.links) >= 1, "新节点必须连 Principled"
 
 
-def test_set_material_closest_scene_wide():
-    """场景级采样修复：遍历所有 mesh 材质的图像，设 Closest。"""
-    from blender_addon.importer import _set_material_closest
-    scene = FakeScene()
-    # 两个 mesh，一个材质有 Linear 图像，一个无图像
-    m1 = FakeMaterial("a")
-    m1.use_nodes = True
-    m1.node_tree = FakeNodeTree()
-    t1 = m1.node_tree.nodes.new("ShaderNodeTexImage")
-    t1.interpolation = "Linear"
-    t1.image = object()
-    o1 = FakeObj("A", otype='MESH')
-    o1.data = FakeMesh("A")
-    o1.data.materials = [m1]
-
-    m2 = FakeMaterial("b")
-    m2.use_nodes = True
-    m2.node_tree = FakeNodeTree()
-    m2.node_tree.nodes.new("ShaderNodeTexImage").interpolation = "Linear"  # 无图像
-    o2 = FakeObj("B", otype='MESH')
-    o2.data = FakeMesh("B")
-    o2.data.materials = [m2]
-
-    scene.objects = [o1, o2]
-    changed = _set_material_closest(scene)
-    # 两个材质都有 TEX_IMAGE 节点（一个 Linear 一个已设），全部设为 Closest
-    assert changed == 2, "所有 TEX_IMAGE 节点都设为 Closest"
-    assert t1.interpolation == "Closest"
-
-
 # ── 嵌套层级：标准 parent（location 存父局部，world = 绝对 pivot）──────
 
 

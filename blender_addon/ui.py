@@ -167,7 +167,6 @@ class BlockBlendPanel(bpy.types.Panel):
         row = box.row(align=True)
         row.operator("blockblend.validate", text="检查模型", icon='CHECKMARK')
         row.operator("blockblend.snap_grid", text="吸附像素网格", icon='SNAP_GRID')
-        row.operator("blockblend.tex_closest", text="材质采样 Closest", icon='TEXTURE')
         # draw() 高频重绘：只跑便宜检查，loose_parts 那种要遍历边的留给算子
         msgs = _scan_cheap(scene, _scale())
         for msg in msgs[:_PANEL_ISSUE_LINES]:
@@ -251,7 +250,13 @@ class BlockBlendPullOperator(bpy.types.Operator):
         try:
             import bpy as _bpy
             from .jsonimport import import_geometry
+            from .importer import _apply_textures
             geometry = payload_to_geometry(payload)
+            # 位图（BB→BL，2026-08-18）：先按 payload.textures 创建 Blender
+            # images，import_geometry 建材质节点时 _ensure_material_nodes 按
+            # 纹理名赋图——点击「同步到 Blender」texture 直接带过来
+            # （2026-08-21：此前只建空节点，用户要手动拖图）。
+            _apply_textures(_bpy.data, payload.get("textures"))
             arm, stats = import_geometry(_bpy.context.scene, geometry,
                                          with_armature=True)
         except Exception as e:
@@ -368,21 +373,6 @@ class BlockBlendValidateOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class BlockBlendTexClosestOperator(bpy.types.Operator):
-    bl_idname = "blockblend.tex_closest"
-    bl_label = "材质采样 Closest"
-    bl_description = ("把场景所有材质的图像纹理采样设为 Closest（最近邻），"
-                      "Minecraft 像素风保持锐利。BB 同步的材质在拉取时已设，"
-                      "手动指定图像后可用此按钮补设")
-
-    def execute(self, context):
-        scene = context.scene
-        from .importer import _set_material_closest
-        changed = _set_material_closest(scene)
-        self.report({'INFO'}, f"已将 {changed} 个材质图像采样设为 Closest")
-        return {'FINISHED'}
-
-
 class BlockBlendSnapOperator(bpy.types.Operator):
     bl_idname = "blockblend.snap_grid"
     bl_label = "吸附像素网格"
@@ -462,7 +452,7 @@ class BlockBlendInflateOperator(bpy.types.Operator):
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendImportJsonOperator,
             BlockBlendValidateOperator,
-            BlockBlendSnapOperator, BlockBlendTexClosestOperator,
+            BlockBlendSnapOperator,
             BlockBlendInflateOperator, BlockBlendPanel)
 
 

@@ -208,6 +208,22 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
                 "texture_size": [tex_w, tex_h] if bb_uv else None,
                 "texture": c.get("texture"),
             }
+            # 材质：有纹理名的 cube 建标准节点树（Image Texture 空节点 +
+            # Closest，连 Principled Base Color）。用户拖入图像后保持 Closest
+            # ——不需要面板「材质采样 Closest」按钮补设（2026-08-21 决策）。
+            tex = c.get("texture")
+            if tex:
+                try:
+                    from .importer import _ensure_material_nodes
+                    mats = bpy.data.materials
+                    mat = mats.get(tex) or mats.new(tex)
+                    if len(obj.data.materials) == 0:
+                        obj.data.materials.append(mat)
+                    else:
+                        obj.data.materials[0] = mat
+                    _ensure_material_nodes(mat, tex)
+                except Exception:
+                    pass  # 离线/异常环境（fake bpy）不崩，纹理名已在存值
             cube_objs.append((obj, bname, rotation))
 
     # 3. parenting keep-transform（mcblend：matrix_parent_inverse 抵消父世界）
