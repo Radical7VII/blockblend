@@ -7,7 +7,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 ## 硬边界（违反就是 bug）
 
 - **Blender 端访问 bpy 数据必须在主线程**。序列化在主线程完成后，纯 dict 交子线程发送。`watcher.py`。
-- **`bpy.types.Object` 没有 `.uuid`**。id 由插件自动生成 uuid 写回 `blockblend_id`（随 .blend 持久），序列化仅当空才写。`serializer._obj_id`。
+- **`bpy.types.Object` 没有 `.uuid`**。**旧 serializer 体系**（apply_snapshot，拉取不再使用）：id 由插件自动生成 uuid 写回 `blockblend_id`（随 .blend 持久），序列化仅当空才写。`serializer._obj_id`。**mcblend 体系（serialize_mc，2026-08-19 起现役）不写对象属性**：id = 拉取透传的存值 id（`blockblend_bb.id`）或按名字哈希 `_stable_id(name, prefix)`；`Scene.blockblend_id` 仍是场景级稳定 id。
 - **导入（拉取/JSON）必须分块、不许一次性占死主进程（2026-08-21）**：`jsonimport.GeometryImport` 是唯一导入入口——`step(n)` 每块处理 ≤ n 个工作项（bone/cube/parent/rotation/edit_bone/keep_transform），modal 算子（`ui._ChunkedImportMixin`）timer 驱动分块；网络拉取/文件解析在后台线程（纯 IO，不碰 bpy）。**ESC 取消走 `runner.cancel()` 清理已建对象**；完成时靠算子 `bl_options={'REGISTER','UNDO'}` 自动推单步撤销（**禁止在 modal 内手动 `ed.undo_push`**——实测损坏撤销栈 "Scene removed"）。导入期间必须 `watcher.suspend()`（分块 flush 持续触发 depsgraph，不挂起会把半成品场景推给 BB；`ack_fingerprint(payload, force=True)` 在 resume 前调用）。
 - **`view_layer.update()` 阶段级批量语义（2026-08-21 重构，已 headless 逐对象验证等价）**：keep-transform 下 parenting 不改父矩阵（parentinv 抵消），所以**单次 flush 后批量算 parentinv 与逐对象 flush 读到相同值**——导入全程只需 3 次 flush（建完对象后 / armature 建 edit_bones 前 / 重挂后校正前），937 cube 导入 53.7s → 1.06s。改构建顺序前先跑 headless 新旧对比（`GeometryImport` 分块数与结果无关）。
 - **`__init__.py` 子模块 import 必须延迟到 `register()` 内部**。顶层 import 拉 bpy，破坏离线 pytest。
@@ -97,7 +97,9 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。翻 X（用户 2026-08-04
 
 ```bash
 # Python 测试（335 个：332 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
-# venv 路径按平台：macOS/Linux `.venv/bin/python`，Windows `.venv/Scripts/python.exe`
+# 需要 Python ≥ 3.10（代码用 `X | None` 语法；仓库自带 .venv 若是 3.9 会 TypeError）。
+# 本机 macOS 无独立新版 Python 时，用 Blender 自带解释器实测可用：
+#   /Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13 -m pytest tests/
 .venv/bin/python -m pytest tests/
 
 # TS 测试（87 个，无需 Blockbench；index.test 已改为验证「禁用自动推送」）
@@ -130,7 +132,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 | 动画同步 spec（采样/rest delta/插值/时间模式/播放范围） | `docs/specs/2026-08-01-blockblend-animation-sync.md` |
 | 反向同步 spec（BB → BL 拉取、rest delta 双向、id 反查、合并语义） | `docs/specs/2026-08-01-blockblend-reverse-sync.md` |
 | 分域权威 spec（四期，已废弃，被双向同步取代） | `docs/specs/2026-08-04-blockblend-bb-model-authority.md` |
-| 双向同步 spec（四期 v2：操作完成粒度、后改者赢） | `docs/specs/2026-08-04-blockblend-bidirectional-sync.md` |
+| 双向同步 spec（四期 v2；2026-08-18 起架构已改 BL→BB 实时 + BB→BL 手动拉取，见 README/本文件同步架构段） | `docs/specs/2026-08-04-blockblend-bidirectional-sync.md` |
 | 实现踩过的坑（改前必看） | spec §13（一期）/ 动画 spec §5-§6（二期） |
 | 安装与使用 | `README.md` |
 | 任务拆分历史 | `docs/plans/2026-07-30-blockblend.md`（已执行，顶部有差异说明） |
