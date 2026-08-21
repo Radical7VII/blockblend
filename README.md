@@ -60,7 +60,8 @@ BL (add-on)                    BB (plugin)
 ### 面板控件
 
 - **开启 / 停止**：BL→BB 实时同步开关。「开启」= 启动同步并立即推送一次全量快照，之后编辑完成后自动同步（BL → BB 500ms 静默）；已开启时再点「开启」= 手动对齐（重推一次）。「停止」= 取消排队推送与重试、不再响应场景变更（BL→BB 停止）；BB→BL 手动拉取不受影响；未开启时置灰。
-- **同步到 Blender**：**手动**从 Blockbench 拉取整个工程合并进当前场景（幂等；这是 BB→BL 的唯一通道，Blockbench 为权威源）。**与导入 JSON 共用同一套构建算法**（mcblend 原版：armature 骨骼 + keep-transform parenting、SPHERE bone、UV/材质）。
+- **同步到 Blender**：**手动**从 Blockbench 拉取整个工程合并进当前场景（幂等；这是 BB→BL 的唯一通道，Blockbench 为权威源）。**与导入 JSON 共用同一套构建算法**（mcblend 原版：armature 骨骼 + keep-transform parenting、SPHERE bone、UV/材质）。**modal 分块导入（2026-08-21）**：网络拉取在后台线程、bpy 构建在主线程分块执行（每 tick 一块），导入期间视口/面板照常响应、状态栏显示进度、ESC 可取消（已建对象清理干净）、完成后整个导入为单步撤销。导入期间自动挂起 BL→BB 推送，不会把半成品场景推给 Blockbench。
+- **导入 JSON 模型**：从 .bbmodel / Bedrock geometry json 离线导入（不连 BB，不开启实时同步；若已开启先停止）。与「同步到 Blender」同为 modal 分块执行（UI 不卡死、ESC 取消、单步撤销）。
 - **时间模式**：动画 keyframe 时间映射——「帧号」= 相对 Blender 播放范围起点偏移（frame_start 映射到 Blockbench 帧 0，默认）；「时间换算」= 动画首帧归一化到 0。
 - **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **对象 ID 自动管理**：无需手动指定。同步时插件为每个对象自动生成稳定 BlockBlend ID（随 .blend 保存，跨会话/重开文件不变），两端按 id 增删改，不会因重开文件产生重复节点。
@@ -101,6 +102,8 @@ Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-b
 模型错位四修复与格式放宽（2026-08-16）：**BB 打开新模型 → BL 导入错位**根因 = mc 网格路径 X 翻号缺失（`_mc_translate` size 半偏移未随翻号取负），真实 Blender 4.4 全量 round-trip origin 漂移 0/60、5.2 single cube bound_box 精确；父缩放烘进子几何（`matrix.decompose()` 不除缩放，含 round-trip 测试）。格式门禁三处放宽（serializeAll / applier / detectAndPush 不再要求 Bedrock，只要求 Outliner 就绪）——非 Bedrock 工程（Generic 等）打开模型、开启同步即可双向连接；同时修复放宽后暴露的 applier 崩溃（`Outliner.nodes` 是 getter = `Project.groups.concat(Project.elements)`，非 Bedrock 工程下 undefined.concat → HTTP 500 无限重试，改走 `outlinerNodes()` 校验 + root 树遍历回退）。BB 打开工程推全量时 BL 自动开启同步链接（无需先手动点「开启」）。自动化测试：Python 294（291 通过/3 跳过）+ TypeScript 94 全过。
 
 手动模式改造与模型适配（2026-08-18）：**同步架构改为 BL→BB 实时 + BB→BL 手动**——BB 端移除 finished_edit/load_project/new_project 自动推送监听（消除双向回声死循环），BL 端停用 receiver 自动接收，「同步到 Blender」成为 BB→BL 唯一通道。同时修复「史山」模型（937 cube）真机暴露的两处崩溃：父 Empty 矩阵奇异（scale 轴 0）→ `matrix.inverted()` 抛 ValueError 崩溃（`_safe_inverse` 三处回退）；0 尺寸轴 cube（瞳孔贴片 z=0）→ CubePolygons.build 抛 "is not a cube"（分派加 degenerate 条件走 legacy）。headless Blender 5.1 真机验证：937 cube + 240 bone 全部 apply 成功，round-trip 937 cube 中 79 个数值差异**全部视觉等效**（31 个 rotation 是欧拉表示歧义矩阵差<1e-3、24 个 origin/size 是镜像 size 符号翻转 8 角点匹配）；欧拉 rotation 多轮往返第 2 轮起完全收敛（无死循环）。自动化测试：Python 296（293 通过/3 跳过）+ TypeScript 83 全过。
+
+导入不卡主进程（2026-08-21）：**拉取/JSON 导入改 modal 分块**——网络拉取与文件解析放后台线程（纯 IO），bpy 构建在主线程按 `GeometryImport.step()` 分块执行（每块 ≤ 数十 ms，timer 驱动），导入期间事件循环持续运转（GUI 探针实测 40+ 次 tick）、视口/面板照常响应、ESC 取消（清理已建对象）、整个导入单步撤销。同日内核优化：`view_layer.update()` 从每对象一次降为阶段级 3 次（keep-transform 下 parenting 不改父矩阵，单次 flush 与逐对象 flush 读到相同值）——**937 cube / 240 bone 导入 53.7s → 1.06s（50×）**。headless 真机逐对象对比：旧实现 / 新同步包装 / 新分块三路输出（world 矩阵、parent、parentinv、顶点、骨骼层级、材质）完全一致。导入期间 `watcher.suspend()` 挂起推送，防半成品同步。自动化测试：Python 332 通过/3 跳过（+26：plan 分块计划、pull modal 流程、suspend 守卫、test_validate 桩修复） + TypeScript 87 全过。
 
 同步错位三根因修复（2026-08-18 同日，用户真机验证）：**cube 的 origin/pivot/size 都是模型坐标**（snapshot.ts 无烘焙发 BB 内部值，实测含 bone 位置）——02fac80「cube 局部坐标」方案用户实测 BB 错位已两次回退（性能优化不得改坐标语义）；importer pivots 直接映射 payload pivot、**不加 bone 偏移**（加了双重 → BL cube 错位、empty 对）；镜像 cube（cat 24 个）Blender dimensions 恒正丢负号 → 记 `blockblend_mirror` 恢复 + bbox 负轴取 max 角；Pull 后 apply 触发防抖回声推全量 → `ack_fingerprint(force=True)` 清 dirty + BL serialize 基线（拉取后静默）。验证（937 cube/240 bone headless）：BL cube location 全局部（0/937 超阈值）、BL serialize vs BB payload origin/size/pivot 数值 0 失配、BB 渲染 0/937 错位、移动 bone serialize 11ms（UV 缓存上限 256→8192，937 cube 全命中）。自动化测试：Python 299 通过/3 跳过 + TypeScript 83 全过。
 

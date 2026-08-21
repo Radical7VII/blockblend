@@ -244,8 +244,29 @@ def _has_action_change(depsgraph) -> bool:
     return False
 
 
+# 导入等主线程重活期间暂停 BL→BB 推送（2026-08-21）：modal 分块导入时
+# depsgraph 持续变更，不挂起会把半成品场景推给 Blockbench。计数式，
+# suspend/resume 成对调用，可嵌套；stop() 是关闭同步，与此正交。
+_suspend_depth = 0
+
+
+def suspend() -> None:
+    """暂停 BL→BB 推送（防抖触发与发送全部短路）。导入期间调用。"""
+    global _suspend_depth
+    _suspend_depth += 1
+
+
+def resume() -> None:
+    """恢复推送（与 suspend 成对）。深度归零即恢复。"""
+    global _suspend_depth
+    if _suspend_depth > 0:
+        _suspend_depth -= 1
+
+
 def _on_depsgraph_update(scene, depsgraph):
     global _anim_dirty
+    if _suspend_depth:
+        return
     if not scene.blockblend_enabled:
         return
     # MESH 数据块更新（UV 编辑 / apply 重建 mesh / 材质槽变化）→ UV 提取
@@ -308,6 +329,10 @@ def _on_vis_poll():
         return None
     if not scene.blockblend_enabled:
         return _VIS_POLL_INTERVAL
+    if _suspend_depth:
+        # 挂起期间基线不动：导入完成后首轮对比旧基线若触发，内容与
+        # ack 基线一致会被回声判定吞掉，不会白推
+        return _VIS_POLL_INTERVAL
     sig = _visibility_sig(scene)
     if sig != _last_vis_sig:
         _last_vis_sig = sig
@@ -366,6 +391,11 @@ def _timer_callback():
         return None
     if not scene.blockblend_enabled:
         _dirty = False
+        _timer = None
+        return None
+    if _suspend_depth:
+        # 挂起中：本次防抖到期直接作废（不保留 _dirty 队列——导入完成后的
+        # ack_fingerprint(force=True) 会以 BB 内容覆盖基线，无需补发）
         _timer = None
         return None
     if not _dirty:
@@ -611,6 +641,8 @@ def stop():
 
 def sync_now():
     """立即推送一次全量快照（「开启」按钮/勾选启用时调用；亦作手动对齐手段）。"""
+    if _suspend_depth:
+        return
     scene = bpy.context.scene
     if scene is None:
         return

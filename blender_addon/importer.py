@@ -615,47 +615,56 @@ def _apply_textures(data: Any, textures) -> int:
     """
     if not textures:
         return 0
-    import base64
-    import os
-    import tempfile
     images = getattr(data, "images", None)
     if images is None:
         return 0
     count = 0
     for tex in textures or []:
-        name = tex.get("name")
-        source = tex.get("source") or ""
-        if not name or not source:
-            continue
-        try:
-            b64 = source.split(",", 1)[-1]
-            png = base64.b64decode(b64)
-            fd, path = tempfile.mkstemp(suffix=".png")
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(png)
-                bl_img = images.get(name)
-                if bl_img is None:
-                    bl_img = images.load(path)
-                    bl_img.name = name
-                else:
-                    # 重拉取：已有同名 → load 临时图复制像素再删临时
-                    tmp = images.load(path)
-                    bl_img.pixels = tmp.pixels
-                    images.remove(tmp)
-                try:
-                    bl_img.pack()  # 内嵌 .blend，跨会话保留
-                except Exception:
-                    pass
-                count += 1
-            finally:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
-        except Exception:
-            continue  # 单纹理失败不崩，其余照常
+        if _apply_texture(data, tex):
+            count += 1
     return count
+
+
+def _apply_texture(data: Any, tex) -> bool:
+    """单个纹理 → Blender image（`_apply_textures` 的循环体，拆出供
+    jsonimport 的 GeometryImport 分块复用）。成功创建/更新返回 True，
+    失败/缺数据返回 False（不抛）。"""
+    import base64
+    import os
+    import tempfile
+    name = tex.get("name")
+    source = tex.get("source") or ""
+    if not name or not source:
+        return False
+    try:
+        b64 = source.split(",", 1)[-1]
+        png = base64.b64decode(b64)
+        fd, path = tempfile.mkstemp(suffix=".png")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(png)
+            images = data.images
+            bl_img = images.get(name)
+            if bl_img is None:
+                bl_img = images.load(path)
+                bl_img.name = name
+            else:
+                # 重拉取：已有同名 → load 临时图复制像素再删临时
+                tmp = images.load(path)
+                bl_img.pixels = tmp.pixels
+                images.remove(tmp)
+            try:
+                bl_img.pack()  # 内嵌 .blend，跨会话保留
+            except Exception:
+                pass
+            return True
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    except Exception:
+        return False  # 单纹理失败不崩，其余照常
 
 
 def _ensure_material_nodes(mat: Any, texture_name: str) -> None:

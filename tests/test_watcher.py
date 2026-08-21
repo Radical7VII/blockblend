@@ -960,3 +960,44 @@ def test_stop_resets_anim_dirty(fake_bpy):
     watcher._retry_timer = None
     watcher.stop()
     assert watcher._anim_dirty is True, "stop 后重开必须全算动画"
+
+def test_suspend_blocks_depsgraph_handler(fake_bpy):
+    """suspend() 期间 depsgraph 事件短路（导入分块 flush 会持续触发，
+    不挂起会把半成品场景推给 Blockbench）；resume() 恢复。"""
+    from blender_addon import watcher
+    watcher._suspend_depth = 0
+    try:
+        with mock.patch.object(watcher, "_mark_dirty") as mark:
+            scene = mock.MagicMock()
+            scene.blockblend_enabled = True
+            depsgraph = mock.MagicMock()
+            depsgraph.updates = [mock.MagicMock(
+                id=mock.MagicMock(type='MESH'))]
+            watcher.suspend()
+            watcher._on_depsgraph_update(scene, depsgraph)
+            assert not mark.called, "挂起期间不得触发推送"
+            watcher.resume()
+            watcher._on_depsgraph_update(scene, depsgraph)
+            assert mark.called, "恢复后正常触发"
+    finally:
+        watcher._suspend_depth = 0
+
+
+def test_timer_callback_suspended_skips_send(fake_bpy):
+    """挂起期间防抖到期不序列化不发送（_timer 作废；导入完成后的
+    ack_fingerprint(force=True) 以 BB 内容覆盖基线，无需补发）。"""
+    from blender_addon import watcher
+    watcher._suspend_depth = 0
+    try:
+        watcher._dirty = True
+        watcher._timer = object()
+        with mock.patch.object(watcher, "_serialize") as ser, \
+                mock.patch.object(watcher, "_start_send") as send:
+            watcher.suspend()
+            watcher._timer_callback()
+            assert not ser.called and not send.called
+        assert watcher._timer is None, "挂起时防抖 timer 作废"
+    finally:
+        watcher._suspend_depth = 0
+        watcher._dirty = False
+        watcher._timer = None

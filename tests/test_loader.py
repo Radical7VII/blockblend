@@ -5,6 +5,7 @@ loader 做格式归一化（.bbmodel → minecraft:geometry 结构，.json 透�
 test_jsonimport.py。
 """
 import json
+from typing import Any, Dict, Tuple
 
 from blender_addon.loader import load_geometry_dict, payload_to_geometry
 

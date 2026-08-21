@@ -501,40 +501,86 @@ def _fake_bpy_module():
 from conftest import isolated_addon_import as _isolated_addon_import
 
 
+def _modal_ctx(scene):
+    """modal 驱动用的最小 context：window_manager（timer/progress 桩）+ area。"""
+    wm = types.SimpleNamespace(
+        event_timer_add=lambda *a, **k: object(),
+        modal_handler_add=lambda *a, **k: None,
+        event_timer_remove=lambda *a, **k: None,
+        progress_begin=lambda *a, **k: None,
+        progress_update=lambda *a, **k: None,
+        progress_end=lambda *a, **k: None)
+    return types.SimpleNamespace(
+        scene=scene, window_manager=wm, window=object(),
+        area=types.SimpleNamespace(header_text_set=lambda *a, **k: None))
+
+
+def _fake_job(bones=0, cubes=0):
+    """一次 step 即完成的 GeometryImport 替身（分块执行器的契约）。"""
+    job = mock.MagicMock()
+    job.done = False
+    job.units_done = 0
+    job.total_units = 1
+    job.stats = {"bones": bones, "cubes": cubes}
+    job.armature = None
+
+    def _step(n):
+        job.units_done = 1
+        job.done = True
+    job.step.side_effect = _step
+    return job
+
+
+def _run_pull_modal(op, ctx):
+    """驱动 pull 的 invoke → 后台拉取线程 → modal 直到收尾。返回最终结果。"""
+    assert op.invoke(ctx, None) == {'RUNNING_MODAL'}
+    op._fetch_thread.join(timeout=5)
+    assert not op._fetch_thread.is_alive(), "拉取线程应在超时内完成"
+    result = {'RUNNING_MODAL'}
+    while result == {'RUNNING_MODAL'}:
+        result = op.modal(ctx, types.SimpleNamespace(
+            type='TIMER', value='PRESS'))
+    return result
+
+
 def test_pull_operator_mcblend_import_keeps_online():
-    """「同步到 Blender」拉取成功 → mcblend 式导入 + **保持在线**（拉取后
+    """「同步到 Blender」拉取成功 → mcblend 式分块导入 + **保持在线**（拉取后
     Blender 编辑实时同步回 BB）+ force ack（拉取内容记为已确认，防回声推回）。
 
-    2026-08-21 阶段 2：serialize_mc 编辑检测支持 mcblend 场景 BL→BB 实时，
-    拉取后不再 stop + 强制离线（阶段 1 临时行为，当时 watcher 还是旧 Empty
-    序列化）。
+    2026-08-21 起导入为 modal 分块（UI 不卡死）：网络拉取在后台线程，
+    GeometryImport 在主线程分块 step()，watcher 挂起防半成品推送；位图
+    纹理随几何一起分块创建（不再单独 _apply_textures 一次性跑）。
     """
     with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
         ui = mods["ui"]
         client = mock.MagicMock()
         payload = _payload(textures=[{"name": "skin", "source": "data:..."}])
         client.get_snapshot.return_value = (payload, None)
+        job = _fake_job()
         with mock.patch('blender_addon.client.SyncClient.shared',
                         return_value=client), \
                 mock.patch('blender_addon.loader.payload_to_geometry',
                            return_value={"minecraft:geometry": [
                                {"description": {}, "bones": []}]}), \
-                mock.patch('blender_addon.jsonimport.import_geometry',
-                           return_value=(None, {"bones": 0, "cubes": 0})), \
-                mock.patch('blender_addon.importer._apply_textures') as apply_tex, \
+                mock.patch('blender_addon.jsonimport.GeometryImport',
+                           return_value=job) as GI, \
+                mock.patch('blender_addon.watcher.suspend') as suspend, \
+                mock.patch('blender_addon.watcher.resume') as resume, \
                 mock.patch('blender_addon.watcher.ack_fingerprint') as ack:
             op = ui.BlockBlendPullOperator()
             op.report = lambda *a, **k: None
             scene = _FakeScene()
             scene.blockblend_enabled = False
-            ctx = types.SimpleNamespace(scene=scene)
-            assert op.execute(ctx) == {'FINISHED'}
+            assert _run_pull_modal(op, _modal_ctx(scene)) == {'FINISHED'}
             assert scene.blockblend_enabled is True, \
                 "拉取后保持在线（编辑实时同步回 BB）"
             ack.assert_called_once_with(payload, force=True)
-            # 位图先创建 Blender images，jsonimport 建材质节点按名赋图
-            apply_tex.assert_called_once()
-            assert apply_tex.call_args[0][1] == payload.get("textures")
+            suspend.assert_called_once()
+            resume.assert_called_once()
+            # 分块执行器：纹理位图随几何一起传给 GeometryImport
+            GI.assert_called_once()
+            assert GI.call_args[1]["textures"] == payload.get("textures")
+            assert job.step.called, "导入经分块 step() 驱动"
 
 
 def test_pull_operator_does_not_ack_on_fetch_failure():
@@ -550,6 +596,6 @@ def test_pull_operator_does_not_ack_on_fetch_failure():
             op = ui.BlockBlendPullOperator()
             op.report = lambda *a, **k: None
             scene = _FakeScene()
-            assert op.execute(types.SimpleNamespace(scene=scene)) == {'CANCELLED'}
+            assert _run_pull_modal(op, _modal_ctx(scene)) == {'CANCELLED'}
             ack.assert_not_called()
             assert scene.blockblend_status == "未连接"

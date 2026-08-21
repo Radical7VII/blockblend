@@ -253,7 +253,8 @@ def ui():
     # 在类体求值：桩缺了 import ui 直接炸，全部 operator 用例 collection 失败
     #（2026-08-13 inflate 功能加了 operator，桩没跟上，基线即红）。
     fake.props = types.SimpleNamespace(
-        FloatProperty=lambda **kw: mock.MagicMock())
+        FloatProperty=lambda **kw: mock.MagicMock(),
+        StringProperty=lambda **kw: mock.MagicMock())
     fake.context = types.SimpleNamespace(
         preferences=types.SimpleNamespace(addons={}))
     fake.utils = types.SimpleNamespace(

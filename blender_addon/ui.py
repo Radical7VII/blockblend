@@ -2,9 +2,163 @@
 
 布局：控制按钮（开启/停止，同行紧凑）→ 状态框 → 建模校验框。控件量小，不做折叠。端口/缩放/防抖在偏好设置（Preferences > Add-ons > BlockBlend）。
 """
+import threading
+
 import bpy
 
 from . import validate  # 纯函数模块，不拉 bpy，可在 draw() 里安全调用
+
+# modal 分块导入参数：每个 timer tick 处理的工作项数与 tick 间隔。工作项 =
+# 单个对象/关系（bone/cube/parent/rotation/edit_bone/keep_transform），最坏
+# 单块 ≈ 60ms（937 cube/240 bone headless 计时，含阶段入口一次性开销：
+# mode_set/3 次 flush），约 2 帧，UI 在块间正常重绘，不再一次占死主进程。
+_IMPORT_CHUNK = 48
+_IMPORT_TICK = 0.03
+
+
+class _ChunkedImportMixin:
+    """modal 分块导入公共逻辑（「同步到 Blender」与「导入 JSON 模型」共用）。
+
+    网络拉取/文件解析在后台线程（纯 IO，不碰 bpy）；bpy 构建在主线程按
+    `GeometryImport.step()` 分块执行——导入期间事件循环持续运转，视口/面板
+    正常响应，ESC 可取消（cancel 清理已创建对象）。算子声明 UNDO：modal
+    完成时 Blender 自动推一个撤销步（整个导入一步撤回；手动 ed.undo_push
+    在 modal 内会损坏撤销栈，2026-08-21 实测）。
+    """
+    _timer = None
+    _job = None            # GeometryImport 执行器
+    _fetch_thread = None
+    _fetch_result = None   # (payload|geometry|None, error)
+    _failed = False
+    _suspended = False     # watcher 是否已挂起（pull 路径）
+    _payload = None        # pull 路径：ack 基线用
+    _op_label = "导入"
+    _stopped_note = ""     # JSON 路径：导入前是否停了实时同步
+
+    # ── 生命周期（子类 execute/invoke 调用）──────────────────
+
+    def _start_modal(self, context, header_text):
+        """注册 timer + modal handler，返回 {'RUNNING_MODAL'}。"""
+        wm = context.window_manager
+        self._timer = wm.event_timer_add(_IMPORT_TICK, window=context.window)
+        wm.modal_handler_add(self)
+        area = getattr(context, "area", None)
+        if area is not None:
+            area.header_text_set(header_text)
+        return {'RUNNING_MODAL'}
+
+    def _start_fetch_thread(self, target):
+        """后台线程执行纯 IO 准备（网络/文件解析）；结果存 _fetch_result。"""
+        self._fetch_result = None
+        self._fetch_thread = threading.Thread(target=target, daemon=True)
+        self._fetch_thread.start()
+
+    # ── modal 回调（子类 _start_job 负责建 job）───────────────
+
+    def modal(self, context, event):
+        if event.type == 'ESC' and event.value == 'PRESS':
+            self._abort(context, "已取消导入")
+            return {'CANCELLED'}
+        if event.type != 'TIMER':
+            return {'PASS_THROUGH'}  # 其它事件放行：导入期间视口照常操作
+        if self._job is None:
+            if self._failed:
+                return {'CANCELLED'}
+            self._start_job(context)
+            if self._job is None:
+                return {'CANCELLED'} if self._failed else {'RUNNING_MODAL'}
+            wm = context.window_manager
+            try:
+                wm.progress_begin(0, max(1, self._job.total_units))
+            except Exception:
+                pass
+        try:
+            self._job.step(_IMPORT_CHUNK)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self._abort(context, f"{self._op_label}失败: {e}")
+            return {'CANCELLED'}
+        wm = context.window_manager
+        try:
+            wm.progress_update(self._job.units_done)
+        except Exception:
+            pass
+        area = getattr(context, "area", None)
+        if area is not None:
+            area.header_text_set(
+                f"BlockBlend: {self._op_label}中 "
+                f"{self._job.units_done}/{self._job.total_units}（ESC 取消）")
+        if not self._job.done:
+            return {'RUNNING_MODAL'}
+        self._finish(context)
+        return {'FINISHED'}
+
+    # ── 收尾（成功/失败/取消）───────────────────────────────
+
+    def _finish(self, context):
+        """导入完成：状态/摘要/单步 Undo。子类可先做 ack 再调 super()。"""
+        stats = self._job.stats
+        arm = self._job.armature
+        self._cleanup_modal(context, resume=True)
+        from datetime import datetime
+        scene = context.scene
+        scene.blockblend_status = "已导入"
+        scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
+        scene.blockblend_last_error = ""
+        summary = (f"已导入: bones {stats['bones']}, cubes {stats['cubes']}"
+                   + ("；已创建骨骼(armature)" if arm is not None else "")
+                   + self._stopped_note)
+        self.report({'INFO'}, summary)
+
+    def _fail(self, context, msg, status="导入失败"):
+        """准备阶段失败（拉取/解析/建执行器）：无对象可清理，直接报错。"""
+        self._failed = True
+        self._cleanup_modal(context, resume=True)
+        scene = context.scene
+        scene.blockblend_status = status
+        scene.blockblend_last_error = msg
+        self.report({'ERROR'}, msg)
+
+    def _abort(self, context, msg):
+        """取消/异常：清理已创建对象、恢复上下文、报消息。"""
+        if self._job is not None:
+            try:
+                self._job.cancel()
+            except Exception:
+                pass
+        self._cleanup_modal(context, resume=True)
+        scene = context.scene
+        scene.blockblend_status = "已取消"
+        scene.blockblend_last_error = msg
+        self.report({'INFO'}, msg)
+
+    def _cleanup_modal(self, context, resume=False):
+        """撤销进度/头部文案，恢复 watcher，移除 timer。"""
+        wm = context.window_manager
+        try:
+            wm.progress_end()
+        except Exception:
+            pass
+        area = getattr(context, "area", None)
+        if area is not None:
+            try:
+                area.header_text_set(None)
+            except Exception:
+                pass
+        if resume and self._suspended:
+            try:
+                from . import watcher
+                watcher.resume()
+            except Exception:
+                pass
+            self._suspended = False
+        if self._timer is not None:
+            try:
+                wm.event_timer_remove(self._timer)
+            except Exception:
+                pass
+            self._timer = None
 
 
 def _prefs():
@@ -219,77 +373,93 @@ class BlockBlendStopOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class BlockBlendPullOperator(bpy.types.Operator):
+class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
     bl_idname = "blockblend.pull"
     bl_label = "同步到 Blender"
     bl_description = ("从 Blockbench 拉取快照，用 mcblend 式导入（armature 骨骼、"
                       "不翻 X 坐标）合并进场景；拉取后保持在线，Blender 编辑"
-                      "实时同步回 Blockbench")
+                      "实时同步回 Blockbench。modal 分块导入：UI 不卡死，"
+                      "ESC 取消")
+    bl_options = {'REGISTER', 'UNDO'}
 
-    def execute(self, context):
+    _op_label = "拉取导入"
+    _port = 32456
+    _was_enabled = False
+
+    def invoke(self, context, event):
         scene = context.scene
-        from datetime import datetime
-        from .client import SyncClient
-        from .loader import payload_to_geometry
         prefs = _prefs()
-        port = prefs.blockblend_port if prefs is not None else 32456
+        self._port = prefs.blockblend_port if prefs is not None else 32456
+        self._was_enabled = scene.blockblend_enabled
+        scene.blockblend_status = "拉取中…"
+        scene.blockblend_last_error = ""
+        self._job = None
+        self._failed = False
+        self._suspended = False
+        self._payload = None
+        # 网络 + JSON 解析在后台线程（纯 IO，不碰 bpy）；导入分块在主线程
+        self._start_fetch_thread(self._fetch)
+        return self._start_modal(context, "BlockBlend: 拉取快照…（ESC 取消）")
 
-        client = SyncClient.shared(port)
+    def _fetch(self):
+        from .client import SyncClient
+        client = SyncClient.shared(self._port)
         payload, error = client.get_snapshot()
-        if payload is None:
-            scene.blockblend_status = "未连接"
-            scene.blockblend_last_error = f"拉取失败: {error}"
-            self.report({'ERROR'}, f"拉取失败: {error}")
-            return {'CANCELLED'}
+        self._fetch_result = (payload, error)
 
-        # 阶段 2（2026-08-21）：mcblend 场景支持 BL→BB 实时同步（serialize_mc
-        # 编辑检测）→ 拉取后**保持在线**，Blender 编辑立即可见。不再 stop +
-        # 强制离线（那是阶段 1 的临时行为——当时 watcher 还是旧 Empty 序列化，
-        # 会错推 armature 场景）。
-        was_enabled = scene.blockblend_enabled
+    def _start_job(self, context):
+        if self._fetch_result is None:
+            return  # 仍在拉取
+        payload, error = self._fetch_result
+        if payload is None:
+            self._fail(context, f"拉取失败: {error}", status="未连接")
+            return
         try:
-            import bpy as _bpy
-            from .jsonimport import import_geometry
-            from .importer import _apply_textures
+            from .loader import payload_to_geometry
+            from .jsonimport import GeometryImport
             geometry = payload_to_geometry(payload)
-            # 位图（BB→BL，2026-08-18）：先按 payload.textures 创建 Blender
-            # images，import_geometry 建材质节点时 _ensure_material_nodes 按
-            # 纹理名赋图——点击「同步到 Blender」texture 直接带过来
-            # （2026-08-21：此前只建空节点，用户要手动拖图）。
-            _apply_textures(_bpy.data, payload.get("textures"))
-            arm, stats = import_geometry(_bpy.context.scene, geometry,
-                                         with_armature=True)
+            # 位图（BB→BL，2026-08-18）：GeometryImport 首阶段按
+            # payload.textures 分块创建 images，建材质节点时
+            # _ensure_material_nodes 按纹理名赋图——texture 直接带过来。
+            # 导入期间挂起 watcher：分块 flush 会持续触发 depsgraph，不挂起
+            # 会把半成品场景推给 Blockbench。
+            from . import watcher
+            watcher.suspend()
+            self._suspended = True
+            self._payload = payload
+            self._job = GeometryImport(context.scene, geometry,
+                                       with_armature=True,
+                                       textures=payload.get("textures"))
         except Exception as e:
-            scene.blockblend_status = "导入失败"
-            scene.blockblend_last_error = f"拉取导入失败: {e}"
-            self.report({'ERROR'}, f"拉取导入失败: {e}")
-            return {'CANCELLED'}
+            self._fail(context, f"拉取导入失败: {e}")
+
+    def _finish(self, context):
         # 拉取成功：确保同步开启（拉取后编辑立即可见；已开启则维持原状态）。
         # 首次从关闭开启时抑制 enabled 回调的 sync_now（拉取内容 = BB 内容，
         # 无需立即推回）；force ack 把基线推进到拉取结果，防抖不回声。
-        from . import watcher
-        if not was_enabled:
-            watcher._suppress_next_sync = True
-            scene.blockblend_enabled = True
-        watcher.ack_fingerprint(payload, force=True)
-        scene.blockblend_status = "已导入"
-        scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
-        scene.blockblend_last_error = ""
-        summary = (f"已导入: bones {stats['bones']}, cubes {stats['cubes']}"
-                   + ("；已创建骨骼(armature)" if arm is not None else ""))
-        self.report({'INFO'}, summary)
-        return {'FINISHED'}
+        scene = context.scene
+        try:
+            from . import watcher
+            if not self._was_enabled:
+                watcher._suppress_next_sync = True
+                scene.blockblend_enabled = True
+            watcher.ack_fingerprint(self._payload, force=True)
+        except Exception:
+            pass
+        super()._finish(context)
 
 
-class BlockBlendImportJsonOperator(bpy.types.Operator):
+class BlockBlendImportJsonOperator(_ChunkedImportMixin, bpy.types.Operator):
     bl_idname = "blockblend.import_json"
     bl_label = "导入 JSON 模型"
     bl_description = ("从 .bbmodel / Bedrock geometry json 导入模型到 Blender"
                       "（离线纯导入，不开启实时同步；跟 mcblend 一致：keep-transform"
-                      " + armature 骨骼）")
+                      " + armature 骨骼）。modal 分块导入：UI 不卡死，ESC 取消")
+    # UNDO：modal 算子完成时 Blender 自动推一个撤销步（整个导入一步撤回）
     bl_options = {'REGISTER', 'UNDO'}
 
     filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    _op_label = "JSON 导入"
 
     def invoke(self, context, event):
         context.window_manager.fileselect_add(self)
@@ -297,44 +467,46 @@ class BlockBlendImportJsonOperator(bpy.types.Operator):
 
     def execute(self, context):
         scene = context.scene
-        from datetime import datetime
         if not self.filepath:
             scene.blockblend_last_error = "导入失败: 未选择文件"
             self.report({'ERROR'}, "导入失败: 未选择文件")
             return {'CANCELLED'}
-        from .loader import load_geometry_dict
-        from .jsonimport import import_geometry
-        geometry, error = load_geometry_dict(self.filepath)
-        if geometry is None:
-            scene.blockblend_status = "导入失败"
-            scene.blockblend_last_error = f"导入失败: {error}"
-            self.report({'ERROR'}, f"导入失败: {error}")
-            return {'CANCELLED'}
         # JSON 导入是离线操作（mcblend 语义，对象不参与同步）：与实时同步
-        # 互斥，若已开启先停止。
-        stopped = False
+        # 互斥，若已开启先停止（现行为）。
+        self._stopped_note = ""
         if scene.blockblend_enabled:
             from . import watcher
             watcher.stop()
             scene.blockblend_enabled = False
-            stopped = True
-        try:
-            import bpy as _bpy
-            arm, stats = import_geometry(_bpy.context.scene, geometry,
-                                         with_armature=True)
-        except Exception as e:
-            scene.blockblend_status = "导入失败"
-            scene.blockblend_last_error = f"导入失败: {e}"
-            self.report({'ERROR'}, f"导入失败: {e}")
-            return {'CANCELLED'}
-        scene.blockblend_status = "已导入"
-        scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
+            self._stopped_note = "；已停止同步"
+        scene.blockblend_status = "导入中…"
         scene.blockblend_last_error = ""
-        summary = (f"已导入: bones {stats['bones']}, cubes {stats['cubes']}"
-                   + ("；已创建骨骼(armature)" if arm is not None else "")
-                   + ("；已停止同步" if stopped else ""))
-        self.report({'INFO'}, summary)
-        return {'FINISHED'}
+        self._job = None
+        self._failed = False
+        self._suspended = False
+        self._payload = None
+        # 文件读取 + JSON 解析在后台线程（纯 IO，不碰 bpy）；导入分块在主线程
+        self._start_fetch_thread(self._load)
+        return self._start_modal(context, "BlockBlend: 解析模型文件…（ESC 取消）")
+
+    def _load(self):
+        from .loader import load_geometry_dict
+        geometry, error = load_geometry_dict(self.filepath)
+        self._fetch_result = (geometry, error)
+
+    def _start_job(self, context):
+        if self._fetch_result is None:
+            return  # 仍在解析
+        geometry, error = self._fetch_result
+        if geometry is None:
+            self._fail(context, f"导入失败: {error}")
+            return
+        try:
+            from .jsonimport import GeometryImport
+            self._job = GeometryImport(context.scene, geometry,
+                                       with_armature=True)
+        except Exception as e:
+            self._fail(context, f"导入失败: {e}")
 
 
 class BlockBlendValidateOperator(bpy.types.Operator):

@@ -5,12 +5,21 @@ build_with_armature）逐项一致。
 `[x, z, y]` swap 不翻 X、旋转 `(rx, rz, -ry)`（Euler 'XZY'）。2026-08-19
 用户实测 JSON 导入效果与 mcblend 有偏差（X 镜像），要求完全一致，故本模块
 不复用 apply_snapshot（翻 X 系统），全部按 mcblend 原版数学实现。只服务
-`blockblend.import_json`，不参与同步（对象不写 blockblend_id）。
+`blockblend.import_json` 与 `blockblend.pull`（拉取统一走 mcblend 式导入），
+不参与同步（对象不写 blockblend_id）。
 
 UV/面拓扑复用 mcimport.py 的 mcblend 移植（CubePolygons/_set_uv/
 default_uv_for，与坐标系统无关）。
 
 顶层不 import bpy（离线 pytest 只测纯函数；构建函数内惰性 import）。
+
+增量执行（2026-08-21）：`GeometryImport` 把构建拆成小块（bone/cube/
+parent/rotation/edit_bone/keep_transform 单个工作项），modal 算子用
+`step(n)` 分块驱动——导入不再一次性占死主进程，UI 可在块间重绘、ESC 可
+取消。`import_geometry()` 保留为同步包装（一步跑完，测试/旧调用方）。
+块粒度不影响结果：阶段顺序与单块实现一致，`view_layer.update()` 从每对象
+一次降为阶段级 3 次（keep-transform 下 parenting 不改父矩阵，单次 flush
+与逐对象 flush 读到相同值；headless 真机新旧实现逐对象矩阵对比验证）。
 """
 from __future__ import annotations
 
@@ -66,13 +75,94 @@ def _mc_translate_delta(origin: Collection[float], size: Collection[float],
     return (float(delta[0]), float(delta[1]), float(delta[2]))
 
 
-# ── 构建（真实 bpy；mcblend build_with_empties + build_with_armature）──
+# ── 导入计划（纯数据，无 bpy，可离线单测）────────────────────────────
 
-_CUBE_VERTS = [(-0.5, -0.5, -0.5), (-0.5, -0.5, 0.5), (-0.5, 0.5, -0.5),
-               (-0.5, 0.5, 0.5), (0.5, -0.5, -0.5), (0.5, -0.5, 0.5),
-               (0.5, 0.5, -0.5), (0.5, 0.5, 0.5)]
-_CUBE_FACES = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1),
-               (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+
+def _parse_cubes(bones: List[Dict[str, Any]]) -> List[Tuple[str, Dict[str, Any]]]:
+    """bones → [(bone_name, cube_dict)]，mcblend 默认值语义。
+
+    `_load_bone` 默认 mirror=False / inflate=0.0，cube 省略字段时继承
+    （`_load_cube` default_mirror/default_inflate）；pivot 默认 (0,0,0)
+    （不是 origin！）。
+    """
+    out: List[Tuple[str, Dict[str, Any]]] = []
+    for b in bones:
+        bname = str(b.get("name") or "bone")
+        bone_mirror = bool(b.get("mirror") or False)
+        bone_inflate = float(b.get("inflate") or 0.0)
+        for i, c in enumerate(b.get("cubes") or []):
+            cname = str(c.get("name") or f"{bname}.{i + 1}")
+            out.append((bname, {
+                "name": cname,
+                "id": c.get("id"),
+                "origin": [float(x) for x in (c.get("origin") or [0.0, 0.0, 0.0])],
+                "size": [float(x) for x in (c.get("size") or [0.0, 0.0, 0.0])],
+                "pivot": [float(x) for x in (c.get("pivot") or [0.0, 0.0, 0.0])],
+                "rotation": [float(x) for x in (c.get("rotation") or [0.0, 0.0, 0.0])],
+                "inflate": float(c.get("inflate", bone_inflate)),
+                "mirror": bool(c.get("mirror", bone_mirror)),
+                "uv": c.get("uv"),
+                "texture": c.get("texture"),
+            }))
+    return out
+
+
+def _plan_import(geometry: Dict[str, Any], with_armature: bool = True,
+                 textures: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """解析 geometry → 导入计划（纯数据，无 bpy，可离线单测）。
+
+    返回各阶段工作项列表与纹理尺寸；阶段顺序 = mcblend 构建序列：
+    textures → bones(Empty) → cubes(Mesh) → parenting → rotations →
+    edit_bones → edit_bone_parents → keep_transform(重挂 armature) →
+    校正。`GeometryImport` 按此列表分块执行；块数不影响结果。
+
+    - bone_parents: [(bone_name, parent_name)]（Empty 层级）
+    - cube_parents: [(cube_index, bone_name)]（cube → bone Empty）
+    - bone_rotations / cube_rotations: 仅非零旋转（|rot| > 1e-9）
+    - edit_bones / edit_parents: with_armature 时的骨骼名/层级
+    - keep_transform: with_armature 时重挂 armature 的 cube 下标
+    """
+    geo = _geometry(geometry)
+    desc = geo.get("description") or {}
+    try:
+        tex_w = int(desc.get("texture_width") or 16)
+        tex_h = int(desc.get("texture_height") or 16)
+    except (TypeError, ValueError):
+        tex_w, tex_h = 16, 16
+    bones = geo.get("bones") or []
+    parsed_bones: List[Dict[str, Any]] = []
+    for b in bones:
+        parsed_bones.append({
+            "name": str(b.get("name") or "bone"),
+            "id": b.get("id"),
+            "pivot": [float(x) for x in (b.get("pivot") or [0.0, 0.0, 0.0])],
+            "rotation": [float(x) for x in (b.get("rotation") or [0.0, 0.0, 0.0])],
+            "parent": b.get("parent"),
+        })
+    cubes = _parse_cubes(bones)
+    bone_names = {b["name"] for b in parsed_bones}
+    return {
+        "tex_w": tex_w,
+        "tex_h": tex_h,
+        "textures": list(textures or []),
+        "bones": parsed_bones,
+        "cubes": cubes,
+        "bone_parents": [(b["name"], b["parent"]) for b in parsed_bones
+                         if b["parent"] and b["parent"] in bone_names
+                         and b["parent"] != b["name"]],
+        "cube_parents": [(i, bname) for i, (bname, _c) in enumerate(cubes)
+                         if bname in bone_names],
+        "bone_rotations": [b["name"] for b in parsed_bones
+                           if any(abs(x) > 1e-9 for x in b["rotation"])],
+        "cube_rotations": [i for i, (_bname, c) in enumerate(cubes)
+                           if any(abs(x) > 1e-9 for x in c["rotation"])],
+        "edit_bones": [b["name"] for b in parsed_bones] if with_armature else [],
+        "edit_parents": [(b["name"], b["parent"]) for b in parsed_bones
+                         if with_armature and b["parent"]
+                         and b["parent"] in bone_names],
+        "keep_transform": list(range(len(cubes))) if with_armature else [],
+        "stats": {"bones": len(parsed_bones), "cubes": len(cubes)},
+    }
 
 
 def _geometry(geometry: Dict[str, Any]) -> Dict[str, Any]:
@@ -83,243 +173,408 @@ def _geometry(geometry: Dict[str, Any]) -> Dict[str, Any]:
     return geometry
 
 
-def import_geometry(scene: Any, geometry: Dict[str, Any],
-                    with_armature: bool = True) -> Tuple[Any, Dict[str, int]]:
-    """按 mcblend 导入 Bedrock geometry dict（loader.load_geometry_dict 输出）。
+# ── 增量执行器（真实 bpy；mcblend build_with_empties + build_with_armature）──
 
-    build_with_empties：bone → SPHERE Empty（location = 绝对 pivot）、cube →
-    Mesh（primitive → set_size → pivot → translate），keep-transform parenting；
-    build_with_armature：Empty 转 armature + edit_bones（默认 with_armature=True，
-    与 mcblend 默认导入一致）。
+_CUBE_VERTS = [(-0.5, -0.5, -0.5), (-0.5, -0.5, 0.5), (-0.5, 0.5, -0.5),
+               (-0.5, 0.5, 0.5), (0.5, -0.5, -0.5), (0.5, -0.5, 0.5),
+               (0.5, 0.5, -0.5), (0.5, 0.5, 0.5)]
+_CUBE_FACES = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1),
+               (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+
+
+class GeometryImport:
+    """mcblend 式导入的增量执行器：modal 算子分块驱动，防卡死主进程。
+
+    `step(max_items)` 每块处理至多 max_items 个工作项（bone/cube/parent/
+    rotation/edit_bone/keep_transform 单个对象或关系），返回累计处理数；
+    `done` 后 `armature`/`stats` 可用。`cancel()` 清理已创建对象并恢复
+    视图上下文（活动对象/模式）。
+
+    分块不改变结果：阶段顺序与单块实现一致，仅把 `view_layer.update()` 从
+    每对象一次降为阶段级 3 次（2026-08-21 headless 真机新旧实现逐对象
+    矩阵对比验证）。纹理位图（payload.textures，BB→BL）也在此分块创建。
+    """
+
+    # 阶段序号（顺序即 mcblend 构建序列）
+    _P_TEXTURES = 0
+    _P_BONES = 1
+    _P_CUBES = 2
+    _P_PARENT = 3
+    _P_ROT = 4
+    _P_EDIT_BONES = 5
+    _P_EDIT_PARENTS = 6
+    _P_EXIT_EDIT = 7
+    _P_KEEP_TRANSFORM = 8
+    _P_CORRECT = 9
+    _P_FINISH = 10
+
+    def __init__(self, scene: Any, geometry: Dict[str, Any],
+                 with_armature: bool = True,
+                 textures: Optional[List[Dict[str, Any]]] = None):
+        import bpy
+        self._bpy = bpy
+        plan = _plan_import(geometry, with_armature=with_armature,
+                            textures=textures)
+        self.plan = plan
+        self.with_armature = with_armature
+        self.scene = scene
+        self.stats = dict(plan["stats"])
+        self.tex_w, self.tex_h = plan["tex_w"], plan["tex_h"]
+        # 运行状态
+        self._phase = self._P_TEXTURES
+        self._idx = 0
+        self._items: List[Any] = list(plan["textures"])
+        self.done = False
+        self.units_done = 0
+        self.total_units = sum(len(plan[k]) for k in (
+            "textures", "bones", "cubes", "bone_parents", "cube_parents",
+            "bone_rotations", "cube_rotations", "edit_bones",
+            "edit_parents", "keep_transform"))
+        # 构建产物
+        self.bone_objs: Dict[str, Any] = {}
+        self.bb_bones: Dict[str, Dict[str, Any]] = {}
+        self.cube_objs: List[Tuple[Any, str, List[float]]] = []
+        self.armature: Any = None
+        self._arm_data: Any = None
+        self._created: List[Any] = []
+        self._uv_converter: Any = None
+        self._mathutils: Any = None
+        self._apply_texture: Any = None
+        self._flip_rotation: Any = None
+        self._flip_origin: Any = None
+        self._flip_pivot: Any = None
+        # 视图上下文（cancel 恢复；导入结束保持现状 = 活动对象为 armature）
+        self._saved_active = bpy.context.view_layer.objects.active
+        self._saved_mode = bpy.context.mode
+        if bpy.context.mode != 'OBJECT':
+            try:
+                bpy.ops.object.mode_set(mode='OBJECT')
+            except Exception:
+                pass
+
+    # ── 公共 API ─────────────────────────────────────────────
+
+    def step(self, max_items: int) -> int:
+        """处理至多 max_items 个工作项；返回已处理总数（units_done）。"""
+        budget = max_items
+        while budget > 0 and not self.done:
+            n = self._step_phase(budget)
+            if n <= 0:
+                self._advance()
+                continue
+            budget -= n
+            self.units_done += n
+        return self.units_done
+
+    def cancel(self) -> None:
+        """取消导入：清理已创建对象、恢复视图上下文。"""
+        bpy = self._bpy
+        try:
+            if bpy.context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+        except Exception:
+            pass
+        for obj in reversed(self._created):
+            try:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            except Exception:
+                pass
+        try:
+            bpy.context.view_layer.objects.active = self._saved_active
+        except Exception:
+            pass
+        try:
+            if self._saved_active is not None and self._saved_mode not in ('OBJECT',):
+                target = ('EDIT' if self._saved_mode.startswith('EDIT')
+                          else self._saved_mode)
+                if target not in ('OBJECT',):
+                    bpy.ops.object.mode_set(mode=target)
+        except Exception:
+            pass
+
+    # ── 阶段机 ───────────────────────────────────────────────
+
+    def _step_phase(self, budget: int) -> int:
+        """处理当前阶段至多 budget 个工作项；返回处理数（0 = 已耗尽）。"""
+        items = self._items
+        i = self._idx
+        if i >= len(items):
+            return 0
+        n = min(budget, len(items) - i)
+        for j in range(i, i + n):
+            self._do_item(items[j])
+        self._idx = i + n
+        return n
+
+    def _advance(self) -> None:
+        """推进到下一阶段并做阶段入口动作（不消耗预算）。"""
+        self._phase += 1
+        self._idx = 0
+        p = self._phase
+        bpy = self._bpy
+        plan = self.plan
+        if p == self._P_BONES:
+            self._items = list(plan["bones"])
+        elif p == self._P_CUBES:
+            self._items = list(plan["cubes"])
+        elif p == self._P_PARENT:
+            # 入口：一次性 flush，让所有新建对象的 matrix_world 刷新
+            #（否则缓存 identity，parentinv 不抵消，2026-08-19 mcblend 对照）。
+            # 单次 flush 即可：keep-transform 下 parenting 不改父矩阵，
+            # 逐对象 flush 与单次 flush 读到相同值（2026-08-21 重构）。
+            bpy.context.view_layer.update()
+            items: List[Any] = [
+                (self.bone_objs[bname], self.bone_objs[pname])
+                for bname, pname in plan["bone_parents"]]
+            items += [
+                (self.cube_objs[i][0], self.bone_objs[bname])
+                for i, bname in plan["cube_parents"]]
+            self._items = items
+        elif p == self._P_ROT:
+            import mathutils
+            self._mathutils = mathutils
+            rot_of = {b["name"]: b["rotation"] for b in plan["bones"]}
+            items = [(self.bone_objs[bname], rot_of[bname])
+                     for bname in plan["bone_rotations"]]
+            items += [(self.cube_objs[i][0], self.cube_objs[i][2])
+                      for i in plan["cube_rotations"]]
+            self._items = items
+        elif p == self._P_EDIT_BONES:
+            if not self.with_armature:
+                return  # 空阶段：_step_phase 返回 0，继续推进
+            bpy.context.view_layer.update()  # 旋转后的世界矩阵刷新
+            arm_data = bpy.data.armatures.new("BlockBlendArmature")
+            arm_obj = bpy.data.objects.new("Armature", arm_data)
+            self.scene.collection.objects.link(arm_obj)
+            self._created.append(arm_obj)
+            self._arm_data = arm_data
+            self.armature = arm_obj
+            if self.bb_bones:
+                arm_obj["blockblend_bb_bones"] = dict(self.bb_bones)
+            bpy.context.view_layer.objects.active = arm_obj
+            bpy.ops.object.mode_set(mode='EDIT')
+            self._items = [(b["name"], self.bone_objs[b["name"]])
+                           for b in plan["bones"]]
+        elif p == self._P_EDIT_PARENTS:
+            if not self.with_armature:
+                return
+            self._items = [(b["name"], b["parent"]) for b in plan["bones"]
+                           if b["parent"] and b["parent"] in self.bone_objs]
+        elif p == self._P_EXIT_EDIT:
+            if not self.with_armature:
+                return
+            bpy.ops.object.mode_set(mode='OBJECT')
+        elif p == self._P_KEEP_TRANSFORM:
+            if not self.with_armature:
+                return
+            self._items = [(self.cube_objs[i][0], bname)
+                           for i, bname in plan["cube_parents"]]
+        elif p == self._P_CORRECT:
+            if not self.with_armature:
+                return
+            # 重挂 armature 后批量一次 flush，再读世界矩阵做校正
+            bpy.context.view_layer.update()
+            self._items = [(self.cube_objs[i][0], bname)
+                           for i, bname in plan["cube_parents"]]
+        elif p == self._P_FINISH:
+            if self.with_armature:
+                for empty in list(self.bone_objs.values()):
+                    try:
+                        bpy.data.objects.remove(empty, do_unlink=True)
+                    except Exception:
+                        pass
+            self.done = True
+
+    def _do_item(self, item: Any) -> None:
+        p = self._phase
+        if p == self._P_TEXTURES:
+            self._do_texture(item)
+        elif p == self._P_BONES:
+            self._do_bone(item)
+        elif p == self._P_CUBES:
+            self._do_cube(item)
+        elif p == self._P_PARENT:
+            child, parent = item
+            child.parent = parent
+            child.matrix_parent_inverse = parent.matrix_world.inverted()
+        elif p == self._P_ROT:
+            obj, rot = item
+            obj.rotation_euler.rotate(
+                self._mathutils.Euler(_mc_rotation(rot), 'XZY'))
+        elif p == self._P_EDIT_BONES:
+            name, empty = item
+            nb = self._arm_data.edit_bones.new(name)
+            nb.head = (0.0, 0.0, 0.0)
+            nb.tail = (0.0, 0.3, 0.0)
+            nb.matrix = empty.matrix_world
+        elif p == self._P_EDIT_PARENTS:
+            bname, pname = item
+            try:
+                self._arm_data.edit_bones[bname].parent = \
+                    self._arm_data.edit_bones[pname]
+            except KeyError:
+                pass
+        elif p == self._P_KEEP_TRANSFORM:
+            obj, bname = item
+            parent_inverse = obj.matrix_parent_inverse.copy()
+            obj.parent = self.armature
+            obj.parent_bone = bname
+            obj.parent_type = 'BONE'
+            obj.matrix_parent_inverse = parent_inverse
+        elif p == self._P_CORRECT:
+            obj, bname = item
+            pb = self.armature.pose.bones[bname]
+            correction = self._mathutils.Matrix.Translation(pb.head - pb.tail)
+            obj.matrix_world = correction @ obj.matrix_world
+
+    # ── 各工作项实现（mcblend 构建序列逐项复刻）──────────────────
+
+    def _do_texture(self, tex: Dict[str, Any]) -> None:
+        """单个纹理 → Blender image（_apply_textures 循环体的分块复用）。"""
+        try:
+            if self._apply_texture is None:
+                from .importer import _apply_texture
+                self._apply_texture = _apply_texture
+            self._apply_texture(self._bpy.data, tex)
+        except Exception:
+            pass
+
+    def _do_bone(self, b: Dict[str, Any]) -> None:
+        """bone → SPHERE Empty（location = 绝对 pivot，mcblend _mc_pivot）。"""
+        bpy = self._bpy
+        name = b["name"]
+        empty = bpy.data.objects.new(name, None)
+        empty.empty_display_type = 'SPHERE'
+        empty.empty_display_size = 0.2
+        self.scene.collection.objects.link(empty)
+        empty.location = _mc_vec(b["pivot"])
+        self.bone_objs[name] = empty
+        self._created.append(empty)
+        # 存内部 rotation（geometry 是 bedrock 约定，翻回内部给序列化）
+        if self._flip_rotation is None:
+            from .loader import _flip_rotation
+            self._flip_rotation = _flip_rotation
+        self.bb_bones[name] = {
+            "id": b.get("id"),
+            "pivot": list(b["pivot"]),
+            "rotation": self._flip_rotation(b["rotation"]),
+        }
+
+    def _do_cube(self, item: Tuple[str, Dict[str, Any]]) -> None:
+        """cube → Mesh（mcblend 构建序列：UV 变换前 → set_size → pivot → translate）。"""
+        bpy = self._bpy
+        bname, c = item
+        cname = c["name"]
+        origin, size = c["origin"], c["size"]
+        pivot, rotation = c["pivot"], c["rotation"]
+        inflate, mirror = c["inflate"], c["mirror"]
+        uv, tex = c["uv"], c["texture"]
+
+        mesh = bpy.data.meshes.new(cname)
+        mesh.from_pydata(list(_CUBE_VERTS), [], list(_CUBE_FACES))
+        obj = bpy.data.objects.new(cname, mesh)
+        self.scene.collection.objects.link(obj)
+        self._created.append(obj)
+        # rotation_mode='XZY'（与 _mc_rotation 的欧拉序一致）：后续
+        # obj.rotation_euler 分量按 XZY 解释，serialize_mc 反推 rotation
+        # 直接读分量（2026-08-21 编辑检测）。必须在 rotate 前设置，
+        # 否则 rotate 按默认 'XYZ' 存分量、反推错轴。
+        obj.rotation_mode = 'XZY'
+
+        # UV（变换前，bound_box 需要原始 cube）
+        from .mcimport import CubePolygons, _set_uv, default_uv_for
+        layer = mesh.uv_layers.new()
+        cp = CubePolygons.build(obj, mirror)
+        uv_size = (int(size[0]), int(size[1]), int(size[2]))
+        if isinstance(uv, dict) and uv:
+            # mcblend _set_uv 需要完整六面（KeyError 若缺面）；缺失面
+            #（Blockbench enabled=false / 未展开）用默认 box UV 补全
+            full = dict(default_uv_for(uv_size, mirror))
+            full.update(uv)
+            _set_uv(self._uv_converter_for(), cp, full, layer)
+        else:
+            _set_uv(self._uv_converter_for(), cp,
+                    default_uv_for(uv_size, mirror), layer)
+
+        # 几何：set_size → pivot(location) → translate(verts)
+        positions = _mc_set_size_positions(size, inflate)
+        for vi, p in enumerate(positions):
+            mesh.vertices[vi].co = p
+        obj.location = _mc_vec(pivot)
+        delta = _mc_translate_delta(origin, size, pivot)
+        for v in mesh.vertices:
+            v.co = tuple(float(x) + delta[j] for j, x in enumerate(v.co))
+        # 存原始 BB 值（BL→BB 序列化读值；armature correction 使矩阵反推
+        # 不精确，mcblend 同：存 mcpivot）。geometry 是 bedrock 约定
+        #（origin/pivot/rotation 全翻），存回**内部**约定（反翻转）。
+        bb_uv: Optional[Dict[str, Any]] = None
+        if isinstance(uv, dict) and uv:
+            bb_uv = {}
+            for side, f in uv.items():
+                u0, v0 = (float(x) for x in (f.get("uv") or [0.0, 0.0]))
+                du, dv = (float(x) for x in
+                          (f.get("uv_size") or [0.0, 0.0]))
+                bb_uv[side] = [u0, v0, u0 + du, v0 + dv]
+        if self._flip_origin is None:
+            from .loader import _flip_origin, _flip_pivot, _flip_rotation
+            self._flip_origin, self._flip_pivot, self._flip_rotation = \
+                _flip_origin, _flip_pivot, _flip_rotation
+        obj["blockblend_bb"] = {
+            "id": c.get("id"),
+            "origin": self._flip_origin(origin, size),
+            "size": list(size),
+            "pivot": self._flip_pivot(pivot),
+            "rotation": self._flip_rotation(rotation),
+            "inflate": inflate,
+            "uv": bb_uv,
+            "texture_size": [self.tex_w, self.tex_h] if bb_uv else None,
+            "texture": tex,
+        }
+        # 材质：有纹理名的 cube 建标准节点树（Image Texture 空节点 +
+        # Closest，连 Principled Base Color）。用户拖入图像后保持 Closest
+        # ——不需要面板「材质采样 Closest」按钮补设（2026-08-21 决策）。
+        if tex:
+            try:
+                from .importer import _ensure_material_nodes
+                mats = bpy.data.materials
+                mat = mats.get(tex) or mats.new(tex)
+                if len(obj.data.materials) == 0:
+                    obj.data.materials.append(mat)
+                else:
+                    obj.data.materials[0] = mat
+                _ensure_material_nodes(mat, tex)
+            except Exception:
+                pass  # 离线/异常环境（fake bpy）不崩，纹理名已在存值
+        self.cube_objs.append((obj, bname, rotation))
+
+    def _uv_converter_for(self):
+        """UV 坐标转换器（懒建：mcimport 惰性 import）。"""
+        if self._uv_converter is None:
+            from .mcimport import CoordinatesConverter
+            self._uv_converter = CoordinatesConverter(
+                np.array([[0, self.tex_w], [0, self.tex_h]]),
+                np.array([[0, 1], [1, 0]]))
+        return self._uv_converter
+
+
+# ── 同步包装（测试/旧调用方；modal 算子用 GeometryImport 分块）──────
+
+
+def import_geometry(scene: Any, geometry: Dict[str, Any],
+                    with_armature: bool = True,
+                    textures: Optional[List[Dict[str, Any]]] = None
+                    ) -> Tuple[Any, Dict[str, int]]:
+    """按 mcblend 导入 Bedrock geometry dict（一次跑完）。
+
+    等价于把 GeometryImport 分块跑到底：build_with_empties（bone → SPHERE
+    Empty、cube → Mesh、keep-transform parenting）+ build_with_armature
+    （默认 with_armature=True，Empty 转 armature + edit_bones）。
 
     对象不写 blockblend_id（纯离线，不参与同步）。返回 (armature 或 None,
     stats)。
     """
-    import bpy
-    import mathutils
-    from .mcimport import (CoordinatesConverter, CubePolygons, _set_uv,
-                           default_uv_for)
-    from .loader import _flip_rotation, _flip_origin, _flip_pivot
-
-    geo = _geometry(geometry)
-    desc = geo.get("description") or {}
-    try:
-        tex_w = int(desc.get("texture_width") or 16)
-        tex_h = int(desc.get("texture_height") or 16)
-    except (TypeError, ValueError):
-        tex_w, tex_h = 16, 16
-    uv_converter = CoordinatesConverter(
-        np.array([[0, tex_w], [0, tex_h]]), np.array([[0, 1], [1, 0]]))
-    bones = geo.get("bones") or []
-    bone_objs: Dict[str, Any] = {}
-    # (obj, bone_name, rotation)
-    cube_objs: List[Tuple[Any, str, List[float]]] = []
-    # bone name → 原始 BB 值（BL→BB 序列化读值，避免矩阵反推——armature
-    # correction + Blender 重解算使反推不精确，mcblend 同：存 mcpivot）
-    bb_bones: Dict[str, Dict[str, Any]] = {}
-
-    # 1. bone → SPHERE Empty（location = 绝对 pivot，mcblend _mc_pivot）
-    for b in bones:
-        name = str(b.get("name") or "bone")
-        empty = bpy.data.objects.new(name, None)
-        empty.empty_display_type = 'SPHERE'
-        empty.empty_display_size = 0.2
-        scene.collection.objects.link(empty)
-        empty.location = _mc_vec(b.get("pivot") or [0.0, 0.0, 0.0])
-        bone_objs[name] = empty
-        # 存内部 rotation（geometry 是 bedrock 约定，翻回内部给序列化）
-        bb_bones[name] = {
-            "id": b.get("id"),
-            "pivot": [float(x) for x in (b.get("pivot") or [0.0, 0.0, 0.0])],
-            "rotation": _flip_rotation(b.get("rotation")),
-        }
-
-    # 2. cube → Mesh（mcblend 构建序列：UV 变换前 → set_size → pivot → translate）
-    for b in bones:
-        bname = str(b.get("name") or "bone")
-        # mcblend _load_bone 默认 mirror=False / inflate=0.0，传给其 cubes
-        #（cube 省略字段时继承，_load_cube default_mirror/default_inflate）
-        bone_mirror = bool(b.get("mirror") or False)
-        bone_inflate = float(b.get("inflate") or 0.0)
-        for i, c in enumerate(b.get("cubes") or []):
-            cname = str(c.get("name") or f"{bname}.{i + 1}")
-            origin = [float(x) for x in (c.get("origin") or [0.0, 0.0, 0.0])]
-            size = [float(x) for x in (c.get("size") or [0.0, 0.0, 0.0])]
-            # mcblend _load_cube 默认 pivot = (0,0,0)（不是 origin！）
-            pivot = [float(x) for x in (c.get("pivot") or [0.0, 0.0, 0.0])]
-            rotation = [float(x) for x in (c.get("rotation") or [0.0, 0.0, 0.0])]
-            inflate = float(c.get("inflate", bone_inflate))
-            mirror = bool(c.get("mirror", bone_mirror))
-            uv = c.get("uv")
-
-            mesh = bpy.data.meshes.new(cname)
-            mesh.from_pydata(list(_CUBE_VERTS), [], list(_CUBE_FACES))
-            obj = bpy.data.objects.new(cname, mesh)
-            scene.collection.objects.link(obj)
-            # rotation_mode='XZY'（与 _mc_rotation 的欧拉序一致）：后续
-            # obj.rotation_euler 分量按 XZY 解释，serialize_mc 反推 rotation
-            # 直接读分量（2026-08-21 编辑检测）。必须在 rotate 前设置，
-            # 否则 rotate 按默认 'XYZ' 存分量、反推错轴。
-            obj.rotation_mode = 'XZY'
-
-            # UV（变换前，bound_box 需要原始 cube）
-            layer = mesh.uv_layers.new()
-            cp = CubePolygons.build(obj, mirror)
-            if isinstance(uv, dict) and uv:
-                # mcblend _set_uv 需要完整六面（KeyError 若缺面）；缺失面
-                #（Blockbench enabled=false / 未展开）用默认 box UV 补全
-                full = dict(default_uv_for(
-                    (int(size[0]), int(size[1]), int(size[2])), mirror))
-                full.update(uv)
-                _set_uv(uv_converter, cp, full, layer)
-            else:
-                _set_uv(uv_converter, cp,
-                        default_uv_for((int(size[0]), int(size[1]), int(size[2])),
-                                       mirror),
-                        layer)
-
-            # 几何：set_size → pivot(location) → translate(verts)
-            positions = _mc_set_size_positions(size, inflate)
-            for vi, p in enumerate(positions):
-                mesh.vertices[vi].co = p
-            obj.location = _mc_vec(pivot)
-            delta = _mc_translate_delta(origin, size, pivot)
-            for v in mesh.vertices:
-                v.co = tuple(float(x) + delta[j] for j, x in enumerate(v.co))
-            # 存原始 BB 值（BL→BB 序列化读值；armature correction 使矩阵反推
-            # 不精确，mcblend 同：存 mcpivot）。geometry 是 bedrock 约定
-            #（origin/pivot/rotation 全翻），存回**内部**约定（反翻转）。
-            bb_uv: Optional[Dict[str, Any]] = None
-            if isinstance(uv, dict) and uv:
-                bb_uv = {}
-                for side, f in uv.items():
-                    u0, v0 = (float(x) for x in (f.get("uv") or [0.0, 0.0]))
-                    du, dv = (float(x) for x in
-                              (f.get("uv_size") or [0.0, 0.0]))
-                    bb_uv[side] = [u0, v0, u0 + du, v0 + dv]
-            obj["blockblend_bb"] = {
-                "id": c.get("id"),
-                "origin": _flip_origin(origin, size),
-                "size": list(size),
-                "pivot": _flip_pivot(pivot),
-                "rotation": _flip_rotation(rotation),
-                "inflate": inflate,
-                "uv": bb_uv,
-                "texture_size": [tex_w, tex_h] if bb_uv else None,
-                "texture": c.get("texture"),
-            }
-            # 材质：有纹理名的 cube 建标准节点树（Image Texture 空节点 +
-            # Closest，连 Principled Base Color）。用户拖入图像后保持 Closest
-            # ——不需要面板「材质采样 Closest」按钮补设（2026-08-21 决策）。
-            tex = c.get("texture")
-            if tex:
-                try:
-                    from .importer import _ensure_material_nodes
-                    mats = bpy.data.materials
-                    mat = mats.get(tex) or mats.new(tex)
-                    if len(obj.data.materials) == 0:
-                        obj.data.materials.append(mat)
-                    else:
-                        obj.data.materials[0] = mat
-                    _ensure_material_nodes(mat, tex)
-                except Exception:
-                    pass  # 离线/异常环境（fake bpy）不崩，纹理名已在存值
-            cube_objs.append((obj, bname, rotation))
-
-    # 3. parenting keep-transform（mcblend：matrix_parent_inverse 抵消父世界）
-    #    每个 parent 前必须 view_layer.update()：父的 matrix_world 在刚创建/
-    #    location 赋值后可能未刷新（缓存 identity），不更新则 inverse 不抵消
-    #    → 子世界位置多叠一个父位置（2026-08-19 对照 mcblend 实测）。
-    for b in bones:
-        bname = str(b.get("name") or "bone")
-        p = b.get("parent")
-        if p and p in bone_objs and p != bname:
-            e = bone_objs[bname]
-            e.parent = bone_objs[p]
-            bpy.context.view_layer.update()
-            e.matrix_parent_inverse = bone_objs[p].matrix_world.inverted()
-    for obj, bname, _rot in cube_objs:
-        parent = bone_objs.get(bname)
-        if parent is not None:
-            obj.parent = parent
-            bpy.context.view_layer.update()
-            obj.matrix_parent_inverse = parent.matrix_world.inverted()
-
-    # 4. 旋转（mcblend 在 parenting 后 rotate，rotate 前也 update）
-    for b in bones:
-        bname = str(b.get("name") or "bone")
-        rot = b.get("rotation") or [0.0, 0.0, 0.0]
-        if any(abs(x) > 1e-9 for x in rot):
-            bpy.context.view_layer.update()
-            bone_objs[bname].rotation_euler.rotate(
-                mathutils.Euler(_mc_rotation(rot), 'XZY'))
-    for obj, _bname, rot in cube_objs:
-        if any(abs(x) > 1e-9 for x in rot):
-            bpy.context.view_layer.update()
-            obj.rotation_euler.rotate(
-                mathutils.Euler(_mc_rotation(rot), 'XZY'))
-
-    stats = {"bones": len(bone_objs), "cubes": len(cube_objs)}
-    if not with_armature:
-        return None, stats
-    return _empties_to_armature(scene, bones, bone_objs, cube_objs,
-                                bb_bones), stats
-
-
-def _empties_to_armature(scene: Any, bones: List[Dict[str, Any]],
-                         bone_objs: Dict[str, Any],
-                         cube_objs: List[Tuple[Any, str, List[float]]],
-                         bb_bones: Optional[Dict[str, Dict[str, Any]]] = None) -> Any:
-    """build_with_armature：Empty 层级 → armature + edit_bones（mcblend 原版）。"""
-    import bpy
-    import mathutils
-    if not bone_objs:
-        return None
-    arm_data = bpy.data.armatures.new("BlockBlendArmature")
-    arm_obj = bpy.data.objects.new("Armature", arm_data)
-    scene.collection.objects.link(arm_obj)
-    # 存 bone 原始 BB 值（BL→BB 序列化读值；Empty 随后删除，值挂 armature）
-    if bb_bones:
-        arm_obj["blockblend_bb_bones"] = dict(bb_bones)
-    bpy.context.view_layer.objects.active = arm_obj
-    bpy.ops.object.mode_set(mode='EDIT')
-    edit_bones = arm_data.edit_bones
-    for b in bones:
-        bname = str(b.get("name") or "bone")
-        empty = bone_objs.get(bname)
-        if empty is None:
-            continue
-        nb = edit_bones.new(bname)
-        nb.head = (0.0, 0.0, 0.0)
-        nb.tail = (0.0, 0.3, 0.0)
-        nb.matrix = empty.matrix_world
-    for b in bones:
-        bname = str(b.get("name") or "bone")
-        p = b.get("parent")
-        if p and p in bone_objs:
-            try:
-                edit_bones[bname].parent = edit_bones[p]
-            except KeyError:
-                pass
-    bpy.ops.object.mode_set(mode='OBJECT')
-
-    def _keep_transform(obj: Any, bname: str) -> None:
-        bpy.context.view_layer.update()
-        parent_inverse = obj.matrix_parent_inverse.copy()
-        obj.parent = arm_obj
-        obj.parent_bone = bname
-        obj.parent_type = 'BONE'
-        obj.matrix_parent_inverse = parent_inverse
-        bpy.context.view_layer.update()
-        pb = arm_obj.pose.bones[bname]
-        correction = mathutils.Matrix.Translation(pb.head - pb.tail)
-        obj.matrix_world = correction @ obj.matrix_world
-
-    for obj, bname, _rot in cube_objs:
-        try:
-            _keep_transform(obj, bname)
-        except Exception:
-            pass
-    for empty in bone_objs.values():
-        bpy.data.objects.remove(empty, do_unlink=True)
-    return arm_obj
+    runner = GeometryImport(scene, geometry, with_armature=with_armature,
+                            textures=textures)
+    while not runner.done:
+        runner.step(1 << 30)
+    return runner.armature, runner.stats

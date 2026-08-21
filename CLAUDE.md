@@ -8,6 +8,8 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 
 - **Blender 端访问 bpy 数据必须在主线程**。序列化在主线程完成后，纯 dict 交子线程发送。`watcher.py`。
 - **`bpy.types.Object` 没有 `.uuid`**。id 由插件自动生成 uuid 写回 `blockblend_id`（随 .blend 持久），序列化仅当空才写。`serializer._obj_id`。
+- **导入（拉取/JSON）必须分块、不许一次性占死主进程（2026-08-21）**：`jsonimport.GeometryImport` 是唯一导入入口——`step(n)` 每块处理 ≤ n 个工作项（bone/cube/parent/rotation/edit_bone/keep_transform），modal 算子（`ui._ChunkedImportMixin`）timer 驱动分块；网络拉取/文件解析在后台线程（纯 IO，不碰 bpy）。**ESC 取消走 `runner.cancel()` 清理已建对象**；完成时靠算子 `bl_options={'REGISTER','UNDO'}` 自动推单步撤销（**禁止在 modal 内手动 `ed.undo_push`**——实测损坏撤销栈 "Scene removed"）。导入期间必须 `watcher.suspend()`（分块 flush 持续触发 depsgraph，不挂起会把半成品场景推给 BB；`ack_fingerprint(payload, force=True)` 在 resume 前调用）。
+- **`view_layer.update()` 阶段级批量语义（2026-08-21 重构，已 headless 逐对象验证等价）**：keep-transform 下 parenting 不改父矩阵（parentinv 抵消），所以**单次 flush 后批量算 parentinv 与逐对象 flush 读到相同值**——导入全程只需 3 次 flush（建完对象后 / armature 建 edit_bones 前 / 重挂后校正前），937 cube 导入 53.7s → 1.06s。改构建顺序前先跑 headless 新旧对比（`GeometryImport` 分块数与结果无关）。
 - **`__init__.py` 子模块 import 必须延迟到 `register()` 内部**。顶层 import 拉 bpy，破坏离线 pytest。
 - **Blockbench Cube 更新必须 `cube.extend({...})` + `Canvas.updateAll()`**。逐属性赋值不触发 mesh 重建。
 - **AddonPreferences 属性必须类内注解声明**（`port: bpy.props.IntProperty(...)`），运行时赋值读回 `_PropertyDeferred` 不生效。低频设置（端口/缩放/防抖）在 Preferences，面板只留高频控件。
@@ -94,7 +96,7 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。翻 X（用户 2026-08-04
 ## 常用命令
 
 ```bash
-# Python 测试（327 个：324 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
+# Python 测试（335 个：332 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
 # venv 路径按平台：macOS/Linux `.venv/bin/python`，Windows `.venv/Scripts/python.exe`
 .venv/bin/python -m pytest tests/
 
@@ -142,4 +144,5 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 三期：反向同步（Blockbench → Blender）：面板「同步到 Blender」拉取 BB 工程全量快照（bones/cubes/animations）按 id 合并进当前场景，BB 为权威源；动画 keyframe delta → fcurve（rest + delta），id 经 applier 反查双向一致；bone 组 → Empty（顶层无 parent）、cube 带纹理时还原每面 UV 层与材质名、跳过 enabled=false 面、负尺寸翻转面。见 `docs/specs/2026-08-01-blockblend-reverse-sync.md`。
 四期：双向同步 v2（BB ↔ Blender 双向、操作完成粒度、后改者赢）：BL 防抖推 BB（watcher 序列化 + 增量）；BB 事件驱动（finished_edit）增量 POST /sync-reverse 到 BL receiver.py（:32457）；回环靠方向感知终止（BB 端 pushBaseline 重置 + BL 端 ack 基线指纹对比，无定时抑制）。动画双向（id = action.blockblend_id 稳定，M2）。见 `docs/specs/2026-08-04-blockblend-bidirectional-sync.md`。
 原生功能正向迁移（2026-08-13）：BL→BB 补上长期缺失的 `uv`/`texture`/`texture_size` 传输（协议早有字段但两端都没实现）——在 Blender 里展 UV、指定材质真正到达 Blockbench。新增 `inflate`（对象属性 + N 面板算子）与 `visibility`（Blender 按 H 隐藏 → BB 不可见）双向映射；N 面板「检查模型」把非盒子网格/多岛 mesh/mesh 动画/网格偏移列出（不再静默变形）+「吸附像素网格」算子。详见 `docs/specs/2026-08-04-blockblend-bidirectional-sync.md` §7 与 CLAUDE.md 硬边界。
+导入不卡主进程（2026-08-21）：拉取/JSON 导入改 modal 分块（`GeometryImport.step()` + `_ChunkedImportMixin` timer 驱动）——导入期间事件循环持续运转（GUI 探针实测）、视口/面板照常响应、ESC 取消清理、单步撤销；`view_layer.update()` 降为阶段级 3 次（937 cube/240 bone 导入 53.7s → 1.06s，50×）；导入期间 `watcher.suspend()` 防半成品推送。headless 真机三路对比（旧/新同步包装/新分块）逐对象完全一致。详见 README「验证状态」2026-08-21 段。
 未做：mesh 岛分解（一个 mesh 对象 = 一个 cube，多岛需按 P 拆分）、冲突提示、NLA 多轨道、多会话。改这些属于新一期。
