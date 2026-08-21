@@ -15,10 +15,10 @@ Blender ↔ Blockbench 同步插件。
 BL (add-on)                    BB (plugin)
   depsgraph 监听                 HTTP server（:32456）
   ├─ 防抖（编辑中重置）           ├─ onSync：应用 BL 推送（实时方向）
-  ├─ serialize_scene             └─ onSnapshot：响应手动拉取
+  ├─ serialize_mc_scene           └─ onSnapshot：响应手动拉取
   └─ POST /sync → BB :32456            ▲
                                         │ GET /snapshot（「同步到 Blender」按钮）
-                                   手动拉取 → apply_snapshot 合并进场景
+                                   手动拉取 → payload_to_geometry → jsonimport（mcblend 构建）
 ```
 
 - **BL→BB 实时**：Blender 编辑（depsgraph）→ 500ms 静默 → 增量/全量 POST /sync → Blockbench apply。**单向**，BB 不自动推回。
@@ -60,7 +60,7 @@ BL (add-on)                    BB (plugin)
 ### 面板控件
 
 - **开启 / 停止**：BL→BB 实时同步开关。「开启」= 启动同步并立即推送一次全量快照，之后编辑完成后自动同步（BL → BB 500ms 静默）；已开启时再点「开启」= 手动对齐（重推一次）。「停止」= 取消排队推送与重试、不再响应场景变更（BL→BB 停止）；BB→BL 手动拉取不受影响；未开启时置灰。
-- **同步到 Blender**：**手动**从 Blockbench 拉取整个工程合并进当前场景（幂等；这是 BB→BL 的唯一通道，Blockbench 为权威源）。**与导入 JSON 共用同一套构建算法**（mcblend 同步：pivot 绝对 + 标准 parent（子跟随父，2026-08-05 改）、SPHERE bone、UV/材质）。
+- **同步到 Blender**：**手动**从 Blockbench 拉取整个工程合并进当前场景（幂等；这是 BB→BL 的唯一通道，Blockbench 为权威源）。**与导入 JSON 共用同一套构建算法**（mcblend 原版：armature 骨骼 + keep-transform parenting、SPHERE bone、UV/材质）。
 - **时间模式**：动画 keyframe 时间映射——「帧号」= 相对 Blender 播放范围起点偏移（frame_start 映射到 Blockbench 帧 0，默认）；「时间换算」= 动画首帧归一化到 0。
 - **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **对象 ID 自动管理**：无需手动指定。同步时插件为每个对象自动生成稳定 BlockBlend ID（随 .blend 保存，跨会话/重开文件不变），两端按 id 增删改，不会因重开文件产生重复节点。
