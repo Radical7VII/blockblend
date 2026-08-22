@@ -139,6 +139,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 | 分域权威 spec（四期，已废弃，被双向同步取代） | `docs/specs/2026-08-04-blockblend-bb-model-authority.md` |
 | 双向同步 spec（四期 v2；2026-08-18 起架构已改 BL→BB 实时 + BB→BL 手动拉取，见 README/本文件同步架构段） | `docs/specs/2026-08-04-blockblend-bidirectional-sync.md` |
 | 实现踩过的坑（改前必看） | spec §13（一期）/ 动画 spec §5-§6（二期） |
+| **功能设计总览（依据源码原理文档，含待迁移/待做/协议扩展）** | `docs/specs/2026-08-23-blockblend-features.md` |
 | 安装与使用 | `README.md` |
 | 任务拆分历史 | `docs/plans/2026-07-30-blockblend.md`（已执行，顶部有差异说明） |
 | 一期缺口优化（2026-08：稳定 id / 自动重试 / 错误诊断） | `docs/plans/2026-08-01-blockblend-phase1-gaps.md` |

@@ -204,6 +204,7 @@ PY
 - [反向同步 spec（三期）](docs/specs/2026-08-01-blockblend-reverse-sync.md)
 - [分域权威 spec（四期，已废弃，被双向同步取代）](docs/specs/2026-08-04-blockblend-bb-model-authority.md)
 - [双向同步 spec（四期 v2：操作完成粒度、后改者赢）](docs/specs/2026-08-04-blockblend-bidirectional-sync.md)
+- [功能设计总览（依据 `docs/blockbench/` 源码原理文档：全功能域现状/待迁移/待做 + 协议扩展 + 分期路线）](docs/specs/2026-08-23-blockblend-features.md)
 - [实现计划](docs/plans/2026-07-30-blockblend.md)
 - [二期动画实现计划](docs/plans/2026-08-01-blockblend-animation-sync.md)
 - [Blockbench 源码原理与算法文档（改同步前必看）](docs/blockbench/README.md)（01 数据模型 / 02 坐标变换 / 03 动画 / 04 UV / 05 纹理 / 06 文件格式 / 07 预览 / 08 网格 / 09 编辑基础设施）
