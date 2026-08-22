@@ -457,7 +457,8 @@ def _timer_callback():
     return max(0.001, _debounce_ms() / 1000.0)
 
 
-def _start_send(payload, port, next_fps=None, outgoing_fp=None) -> bool:
+def _start_send(payload, port, next_fps=None, outgoing_fp=None,
+                manual: bool = False) -> bool:
     """起一个发送线程；已有在途发送时返回 False。
 
     全量快照幂等，跳过不会丢数据：被跳过的变更已在 _dirty 里，
@@ -472,6 +473,11 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None) -> bool:
     _update_ui 前移 _sent_fps；失败不更新 → 重发全部未确认变化。
     outgoing_fp：ack 基线指纹。增量发送时传全量指纹（回声检测语义），
     缺省回退 payload 指纹（全量发送场景一致）。
+
+    manual=True（「推送到 Blockbench」手动按钮，2026-08-22）：同步开关
+    （blockblend_enabled）未开启也执行；成功回调不因 enabled=False 丢弃
+    结果（状态/ack/增量基线照常前移，失败照常退避重试并写错误——手动
+    推送不能静默吞失败）。
     """
     global _sending, _outgoing_fp, _pending_next_fps, _pending_next_fps_scene_id, _send_id, _active_send_id
     if _sending:
@@ -492,12 +498,14 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None) -> bool:
     threading.Thread(
         target=_send, daemon=True,
         args=(payload, port, _active_send_id, _outgoing_fp,
-              _pending_next_fps, _pending_next_fps_scene_id, _apply_epoch),
+              _pending_next_fps, _pending_next_fps_scene_id, _apply_epoch,
+              manual),
     ).start()
     return True
 
 
-def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch):
+def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch,
+          manual: bool = False):
     # shared 实例：跨发送复用 keep-alive 连接（实例内锁串行化）
     client = SyncClient.shared(port)
     ok, error, warnings = client.post_sync(payload)
@@ -519,8 +527,10 @@ def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch):
             return None
         s = bpy.context.scene
         # 已停止：丢弃飞行中线程的结果，不覆盖「已停止」状态；
-        # 仍清 in-flight 标志，避免停止后同步被永久跳过
-        if s is None or not s.blockblend_enabled:
+        # 仍清 in-flight 标志，避免停止后同步被永久跳过。
+        # manual（「推送到 Blockbench」按钮）不受开关约束：手动推送在
+        # enabled=False 时也执行，成功/失败结果必须照常回写，不能静默吞掉。
+        if s is None or (not s.blockblend_enabled and not manual):
             _sending = False
             return None
         _sending = False
@@ -639,8 +649,12 @@ def stop():
         scene.blockblend_status = "已停止"
 
 
-def sync_now():
-    """立即推送一次全量快照（「开启」按钮/勾选启用时调用；亦作手动对齐手段）。"""
+def sync_now(manual: bool = False):
+    """立即推送一次全量快照（「开启」按钮/勾选启用时调用；亦作手动对齐手段）。
+
+    manual=True（「推送到 Blockbench」按钮，2026-08-22）：同步开关未开启
+    也执行（手动全量同步），发送完成回调不因 enabled=False 丢弃结果。
+    """
     if _suspend_depth:
         return
     scene = bpy.context.scene
@@ -653,7 +667,7 @@ def sync_now():
     # 在途时静默跳过（在途快照即对齐快照，幂等）
     _, next_fps = to_incremental(payload, None)
     port = _port()
-    _start_send(payload, port, next_fps=next_fps)
+    _start_send(payload, port, next_fps=next_fps, manual=manual)
 
 
 _HANDLER_ATTR = "_blockblend_depsgraph_handler"

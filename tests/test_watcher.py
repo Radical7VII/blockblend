@@ -563,6 +563,66 @@ def test_update_ui_uses_captured_context_not_module_globals(fake_bpy):
         assert watcher._sent_fps_scene_id == "m"
 
 
+def test_update_ui_manual_push_bypasses_disabled_gate(fake_bpy):
+    """手动推送（manual=True，2026-08-22）在同步开关关闭时也回写成功结果。
+
+    「推送到 Blockbench」按钮不依赖实时同步开关：enabled=False 时发送完成
+    回调必须照常前移 ack/增量基线并更新状态——否则手动全量推送失败会静默
+    吞掉（无状态、无重试），用户以为推了实际没推。
+    """
+    from blender_addon import watcher
+    registered = []
+    with mock.patch.object(
+            watcher.bpy.app.timers, "register",
+            side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        watcher._sending = False
+        watcher._active_send_id = 1
+        watcher._apply_epoch = 0
+        watcher._last_acked_fp = None
+        watcher._sent_fps = None
+        watcher._sent_fps_scene_id = None
+        prev_enabled = watcher.bpy.context.scene.blockblend_enabled
+        watcher.bpy.context.scene.blockblend_enabled = False
+
+        fake_client = mock.MagicMock(post_sync=mock.MagicMock(return_value=(True, "", [])))
+        with mock.patch.object(watcher.SyncClient, "shared", return_value=fake_client):
+            watcher._send(dict(FULL_PAYLOAD), 32456, send_id=1, outgoing_fp="fp-manual",
+                          next_fps={"b:b1": "fp1"}, scene_id="m", apply_epoch=0,
+                          manual=True)
+        cb = registered[0]
+        cb()
+        assert watcher._last_acked_fp == "fp-manual", "手动推送结果不得被 enabled 门丢弃"
+        assert watcher._sent_fps == {"b:b1": "fp1"}
+        assert watcher.bpy.context.scene.blockblend_last_sync != ""
+        # watcher.bpy 是共享模块级绑定（本文件首个测试的 fake），改回原值防污染
+        watcher.bpy.context.scene.blockblend_enabled = prev_enabled
+
+
+def test_update_ui_disabled_gate_still_drops_regular_push(fake_bpy):
+    """非手动（实时/开启触发）在 enabled=False 时仍丢弃结果（「已停止」语义不变）。"""
+    from blender_addon import watcher
+    registered = []
+    with mock.patch.object(
+            watcher.bpy.app.timers, "register",
+            side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        watcher._sending = False
+        watcher._active_send_id = 1
+        watcher._apply_epoch = 0
+        watcher._last_acked_fp = None
+        watcher._sent_fps = None
+        prev_enabled = watcher.bpy.context.scene.blockblend_enabled
+        watcher.bpy.context.scene.blockblend_enabled = False
+
+        fake_client = mock.MagicMock(post_sync=mock.MagicMock(return_value=(True, "", [])))
+        with mock.patch.object(watcher.SyncClient, "shared", return_value=fake_client):
+            watcher._send(dict(FULL_PAYLOAD), 32456, send_id=1, outgoing_fp="fp-auto",
+                          next_fps={"b:b1": "fp1"}, scene_id="m", apply_epoch=0)
+        registered[0]()
+        assert watcher._last_acked_fp is None, "已停止：普通推送结果必须丢弃"
+        assert watcher._sent_fps is None
+        watcher.bpy.context.scene.blockblend_enabled = prev_enabled
+
+
 def test_retry_callback_scene_switch_resets_baseline(fake_bpy):
     """重试路径场景切换：_retry_callback 也必须重置增量基线（与 _timer_callback 对齐）。
 

@@ -100,6 +100,56 @@ def test_snap_operator_is_registered(ui):
     assert ui.BlockBlendSnapOperator in ui._classes
 
 
+# ── 推送到 Blockbench（手动全量推送，2026-08-22）───────────────────
+
+
+def _stub_watcher(monkeypatch, suspend=0):
+    """把 blender_addon.watcher 换成最小桩（operator 内 `from . import watcher`）。
+
+    conftest 的 isolated_addon_import 会在 fixture 退出时 purge 掉 sys.modules
+    里的 blender_addon.*，monkeypatch 还原时条目可能已被清掉——setitem/setattr
+    的还原宽容处理（try/except）。
+    """
+    import sys
+    import types
+    import blender_addon
+    stub = types.ModuleType("blender_addon.watcher")
+    stub._suspend_depth = suspend
+    calls = []
+    stub.sync_now = lambda manual=False: calls.append(manual)
+    try:
+        monkeypatch.setitem(sys.modules, "blender_addon.watcher", stub)
+    except KeyError:
+        pass
+    try:
+        monkeypatch.setattr(blender_addon, "watcher", stub)
+    except AttributeError:
+        pass
+    return calls
+
+
+def test_push_operator_calls_sync_now_full(ui, monkeypatch):
+    """手动推送 = 全量对齐（sync_now(manual=True)），与开关状态无关。"""
+    calls = _stub_watcher(monkeypatch)
+    result, reports = _run(ui.BlockBlendPushOperator(), _scene([]))
+    assert result == {'FINISHED'}
+    assert calls == [True], "必须走 sync_now 全量推送路径（manual=True）"
+    assert reports[0][0] == {'INFO'}
+
+
+def test_push_operator_cancels_while_import_in_flight(ui, monkeypatch):
+    """导入进行中（suspend）推送会被取消：半成品覆盖 BB 比不推更糟。"""
+    calls = _stub_watcher(monkeypatch, suspend=1)
+    result, reports = _run(ui.BlockBlendPushOperator(), _scene([]))
+    assert result == {'CANCELLED'}
+    assert calls == []
+    assert reports[0][0] == {'WARNING'}
+
+
+def test_push_operator_is_registered(ui):
+    assert ui.BlockBlendPushOperator in ui._classes
+
+
 # ── inflate 算子 ──────────────────────────────────────────────────
 
 

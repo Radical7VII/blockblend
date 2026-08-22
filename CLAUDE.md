@@ -63,6 +63,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 
 **方向一（BL→BB，实时）**：
 - **触发 = 操作完成**：GL 防抖 80ms（无偏好兑底 500）→ POST /sync 全量/增量。不走 Undo 的修改（控制台/脚本/纹理绘制）不触发。BB cube 序列化 origin/size 烘焙 inflate+stretch（源码 `adjustFromAndToForInflateAndStretch` 同式），指纹含 stretch。
+- **手动全量推送（2026-08-22「推送到 Blockbench」`blockblend.push`）**：`watcher.sync_now(manual=True)`——全量整包（不带 deleted，BB 端按全量差集对账）+ 增量基线重置；**不依赖 `blockblend_enabled`**（关闭也执行）。`_start_send/_send` 带 `manual` 标志：`_update_ui` 的 enabled 门对 manual 放行（否则开关关闭时手动推送结果被丢弃——无状态、失败静默无重试）。导入挂起中（`_suspend_depth`）按钮取消（半成品覆盖 BB 比不推更糟）。
 - **增量同步 v3**：`SyncPayload.deleted` 字段存在 = 增量（只 upsert payload 内对象 + 删 deleted，**不做差集**——否则未发送的未变化对象被误删）；缺失 = 全量。BL 端 `_sent_fps`/`to_incremental` 增量，首推/场景切换全量。BB 端 applier 按 id diff。
 - **回声终止**：BB apply 后重置 pushBaseline（不推自己 apply 结果——虽然 BB 不再反向推，保留防「BL 推回」的语义兜底）。BL 端 `_last_acked_fp` 推送成功前移。
 

@@ -197,9 +197,11 @@ class BlockBlendPanel(bpy.types.Panel):
         sub.enabled = scene.blockblend_enabled
         sub.operator("blockblend.stop", text="停止", icon='CANCEL')
 
-        # 反向同步：从 Blockbench 拉取，mcblend 式导入（armature 骨骼，离线）
+        # 手动同步方向对：拉取（BB→BL，mcblend 式导入）与
+        # 全量推送（BL→BB，不等防抖、不依赖实时同步开关）
         row = layout.row(align=True)
         row.operator("blockblend.pull", text="同步到 Blender", icon='IMPORT')
+        row.operator("blockblend.push", text="推送到 Blockbench", icon='EXPORT')
 
         # 离线导入：选择 .bbmodel / Bedrock geometry json 文件导入（不连 BB）
         row = layout.row(align=True)
@@ -349,6 +351,24 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
         super()._finish(context)
 
 
+class BlockBlendPushOperator(bpy.types.Operator):
+    bl_idname = "blockblend.push"
+    bl_label = "推送到 Blockbench"
+    bl_description = ("手动全量推送一次到 Blockbench（不等防抖、不依赖实时同步开关）："
+                      "序列化当前场景全部 bone/cube 整包发送，BB 端按全量对账。"
+                      "与「同步到 Blender」配对：那是 BB→BL 拉取，这是 BL→BB 推送")
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        from . import watcher
+        if watcher._suspend_depth:
+            self.report({'WARNING'}, "导入进行中，已取消推送（避免半成品覆盖 Blockbench）")
+            return {'CANCELLED'}
+        watcher.sync_now(manual=True)
+        self.report({'INFO'}, "已开始全量推送，结果见状态框")
+        return {'FINISHED'}
+
+
 class BlockBlendImportJsonOperator(_ChunkedImportMixin, bpy.types.Operator):
     bl_idname = "blockblend.import_json"
     bl_label = "导入 JSON 模型"
@@ -486,7 +506,8 @@ class BlockBlendInflateOperator(bpy.types.Operator):
 
 
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
-            BlockBlendPullOperator, BlockBlendImportJsonOperator,
+            BlockBlendPullOperator, BlockBlendPushOperator,
+            BlockBlendImportJsonOperator,
             BlockBlendSnapOperator,
             BlockBlendInflateOperator, BlockBlendPanel)
 
