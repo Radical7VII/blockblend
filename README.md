@@ -132,6 +132,7 @@ Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-b
 - Blockbench 端整次 diff 合并为单条 Undo（设计决策，避免拖动产生几百条 undo）。
 - cube 的 `size` 保留小数，不强制取整。
 - 不要求 Blockbench 工程必须是 Bedrock 格式（2026-08-16 放宽）：非 Bedrock 工程（Generic 等）也能同步，只需打开工程（Outliner 就绪）。仅当 Blockbench 无工程打开时同步被跳过。
+- **Java 工程（centered_grid=false，角点原点 0..16）拉取时坐标自动 X/Z −8 居中**（2026-08-23，F2.6）：与 Blockbench 预览及 Bedrock 工程（−8..8）统一；推回时对称还原（armature 记 `blockblend_centered_grid` 标记）。旧版 Blockbench 插件不发 `centered_grid` → 按居中处理（不偏移，旧行为）。
 - 单窗口同步（连一个 Blockbench 实例）。
 - 断连后自动重试：发送失败按 1s→2s→4s→8s→10s 指数退避（封顶 10s），成功后清零；无需手动干预。
 

@@ -7,7 +7,8 @@ test_jsonimport.py。
 import json
 from typing import Any, Dict, Tuple
 
-from blender_addon.loader import load_geometry_dict, payload_to_geometry
+from blender_addon.loader import (_bbmodel_to_geometry, load_geometry_dict,
+                                  payload_to_geometry)
 
 
 def _payload():
@@ -75,6 +76,41 @@ def test_payload_to_geometry_negative_size_preserved():
     assert hand["size"] == [-4, 4, 4], "负尺寸保留（镜像 cube）"
 
 
+def test_payload_to_geometry_centered_grid_false_offsets():
+    """角点原点工程（centered_grid=false，Java）→ origin/pivot X/Z −8 居中。
+
+    F2.6（2026-08-23）：与 Blockbench 预览（scene.position 居中）一致，且与
+    Bedrock 工程（−8..8）统一坐标语义；几何标记 _blockblend_centered_grid
+    让 serialize_mc 反推对称 +8（见 test_serialize_mc_centered_grid_roundtrip）。
+    """
+    p = _payload()
+    p["centered_grid"] = False
+    geo = payload_to_geometry(p)["minecraft:geometry"][0]
+    # 原始 payload：cube origin [8,0,4] size [4,4,4] pivot [10,2,6]；
+    # bone Arm pivot [0,8,0]。−8 后：origin [0,0,−4]、pivot [2,2,−2]、
+    # bone pivot [−8,8,−8]；再走 _flip_*（X 翻号）
+    by_name = {b["name"]: b for b in geo["bones"]}
+    assert by_name["Arm"]["pivot"] == [8, 8, -8], \
+        f"bone pivot X/Z −8 后翻 X: {by_name['Arm']['pivot']}"
+    hand = by_name["Arm"]["cubes"][0]
+    assert hand["origin"] == [-4, 0, -4], f"origin X/Z −8 后 flip: {hand['origin']}"
+    assert hand["pivot"] == [-2, 2, -2], f"pivot X/Z −8 后 flip: {hand['pivot']}"
+    assert hand["size"] == [4, 4, 4], "size 不受平移影响"
+    assert geo["_blockblend_centered_grid"] is False, "标记源工程坐标系"
+
+
+def test_payload_to_geometry_centered_grid_default_no_offset():
+    """centered_grid 缺失（旧端）/ true（Bedrock）→ 不偏移（现状）。"""
+    for p in (_payload(), dict(_payload(), centered_grid=True)):
+        geo = payload_to_geometry(p)["minecraft:geometry"][0]
+        by_name = {b["name"]: b for b in geo["bones"]}
+        assert by_name["Arm"]["pivot"] == [0, 8, 0]
+        hand = by_name["Arm"]["cubes"][0]
+        assert hand["origin"] == [-12, 0, 4], "无偏移：origin = -(from_x+size_x)"
+        assert hand["pivot"] == [-10, 2, 6]
+        assert geo["_blockblend_centered_grid"] is True
+
+
 def _bbmodel():
     """小型 bbmodel：Root → Arm(旋转) → 两个 cube（一个带显式 UV、一个禁用面）。"""
     return {
@@ -124,6 +160,38 @@ def test_bbmodel_group_hierarchy_and_absolute_pivot():
     assert by_name["Arm"]["pivot"] == [0, 16, 0], "pivot = group.origin（绝对）"
     # rotation 转 bedrock 约定（X/Y 反号，Z 不变）：内部 (0,15,0) → (0,-15,0)
     assert by_name["Arm"]["rotation"] == [0, -15, 0]
+
+
+def test_bbmodel_java_format_offsets():
+    """bbmodel meta.model_format=java_block（角点原点）→ origin/pivot X/Z −8。
+
+    F2.6（2026-08-23）：离线导入与网络拉取（payload.centered_grid=false）
+    同一坐标约定——对同一模型两条路径输出一致。
+    """
+    data = _bbmodel()
+    data["meta"] = {"format_version": "5.0", "model_format": "java_block"}
+    geo = _bbmodel_to_geometry(data)
+    assert geo["_blockblend_centered_grid"] is False
+    by_name = {b["name"]: b for b in geo["bones"]}
+    # Arm group origin [0,16,0] → X/Z −8 → [−8,16,−8] → flip X → [8,16,−8]
+    assert by_name["Arm"]["pivot"] == [8, 16, -8], by_name["Arm"]["pivot"]
+    # Head cube from [0,16,0] size [8,8,8] pivot [4,20,4] → −8 → flip
+    head = by_name["Arm"]["cubes"][0]
+    assert head["origin"] == [0, 16, -8], head["origin"]
+    assert head["pivot"] == [4, 20, -4], head["pivot"]
+
+
+def test_bbmodel_bedrock_format_no_offset():
+    """bbmodel meta.model_format=bedrock（居中）→ 不偏移（现状）。"""
+    data = _bbmodel()
+    data["meta"] = {"format_version": "5.0", "model_format": "bedrock"}
+    geo = _bbmodel_to_geometry(data)
+    assert geo["_blockblend_centered_grid"] is True
+    by_name = {b["name"]: b for b in geo["bones"]}
+    assert by_name["Arm"]["pivot"] == [0, 16, 0], "bedrock 不偏移"
+    head = by_name["Arm"]["cubes"][0]
+    assert head["origin"] == [-8, 16, 0], head["origin"]
+    assert head["pivot"] == [-4, 20, 4], head["pivot"]
 
 
 def test_bbmodel_cube_conversion_and_uv():

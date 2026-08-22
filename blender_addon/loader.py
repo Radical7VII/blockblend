@@ -59,15 +59,45 @@ def _flip_pivot(pivot: Any) -> List[float]:
     return [-p[0], p[1], p[2]]
 
 
+# ── 坐标系居中（F2.6，2026-08-23）───────────────────────────────
+
+
+# centered_grid=false（Java block/item）的工程坐标是角点原点 0..16，
+# Blockbench 预览经 scene.position=(−8,0,−8) 居中显示；Bedrock/generic
+# （centered_grid=true）天然 −8..8 对称。导入时把角点原点工程 X/Z −8
+# 统一为居中约定（与 Blockbench 预览一致），并打标记让 serialize_mc 反推
+# 时对称 +8（见 serialize_mc._pivot_from_bl）。只动 X/Z（Y 是垂直轴，
+# 与水平居中无关；02 §7 convertTo 的 centered_grid 切换同式）。
+def _center_offset(v: Any) -> List[float]:
+    """角点原点（0..16）坐标 → 居中（−8..8）：X/Z −8。内部坐标域。"""
+    x, y, z = (float(c) for c in (v or [0.0, 0.0, 0.0]))
+    return [x - 8.0, y, z - 8.0]
+
+
+# bbmodel meta.model_format → 是否居中。Blockbench 格式特征 centered_grid
+# （02 §1.1）：Java block/item = false（角点原点）；其余（bedrock/generic/
+# free/未知）= true。只列已知非居中格式，未知按居中（不偏移，现状）——
+# 宁可保持旧行为也不猜错方向。
+_CORNER_ORIGIN_FORMATS = ("java_block", "java_item")
+
+
 # ── .bbmodel → Bedrock geometry dict ─────────────────────────────
 
 
-def _element_to_cube(el: Dict[str, Any]) -> Dict[str, Any]:
-    """bbmodel element（from/to/uv/rotation）→ Bedrock cube dict。"""
+def _element_to_cube(el: Dict[str, Any], centered: bool = True) -> Dict[str, Any]:
+    """bbmodel element（from/to/uv/rotation）→ Bedrock cube dict。
+
+    centered=False（Java 角点原点工程，F2.6）：origin/pivot X/Z −8 居中，
+    与网络拉取（payload_to_geometry）同一约定——两条路径输出一致。
+    """
     fr = [float(x) for x in (el.get("from") or [0.0, 0.0, 0.0])]
     to = [float(x) for x in (el.get("to") or [0.0, 0.0, 0.0])]
     origin = [min(fr[i], to[i]) for i in range(3)]
     size = [abs(to[i] - fr[i]) for i in range(3)]
+    pivot = el.get("origin") or [0.0, 0.0, 0.0]
+    if not centered:
+        origin = _center_offset(origin)
+        pivot = _center_offset(pivot)
     uv = {}
     for d in _FACE_DIRS:
         face = (el.get("faces") or {}).get(d)
@@ -84,7 +114,7 @@ def _element_to_cube(el: Dict[str, Any]) -> Dict[str, Any]:
         # origin/pivot 转 bedrock 约定（X 翻号，模拟 compileCube 导出）
         "origin": _flip_origin(origin, size),
         "size": size,
-        "pivot": _flip_pivot(el.get("origin") or [0.0, 0.0, 0.0]),
+        "pivot": _flip_pivot(pivot),
         "rotation": _flip_rotation(el.get("rotation")),
         "inflate": float(el.get("inflate") or 0.0),
         "mirror": bool(el.get("mirror_uv") or False),
@@ -93,7 +123,14 @@ def _element_to_cube(el: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
-    """bbmodel JSON → Bedrock geometry dict（minecraft:geometry[0] 同构）。"""
+    """bbmodel JSON → Bedrock geometry dict（minecraft:geometry[0] 同构）。
+
+    F2.6（2026-08-23）：meta.model_format 决定坐标系——java_block/java_item
+    （centered_grid=false，角点原点 0..16）导入时 X/Z −8 居中，与网络拉取
+    （payload.centered_grid）一致；其余格式（bedrock/generic/未知）不偏移。
+    """
+    meta = data.get("meta") or {}
+    centered = meta.get("model_format") not in _CORNER_ORIGIN_FORMATS
     elements: Dict[str, Any] = {
         e.get("uuid"): e for e in (data.get("elements") or [])
         if isinstance(e, dict) and e.get("uuid")
@@ -120,7 +157,7 @@ def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
                         bones.append({"name": "root", "parent": None,
                                       "pivot": [0, 0, 0],
                                       "rotation": [0, 0, 0], "cubes": []})
-                    bones[-1]["cubes"].append(_element_to_cube(el))
+                    bones[-1]["cubes"].append(_element_to_cube(el, centered))
                 continue
             if not isinstance(node, dict):
                 continue
@@ -130,15 +167,18 @@ def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
                     bones.append({"name": "root", "parent": None,
                                   "pivot": [0, 0, 0], "rotation": [0, 0, 0],
                                   "cubes": []})
-                bones[-1]["cubes"].append(_element_to_cube(el))
+                bones[-1]["cubes"].append(_element_to_cube(el, centered))
                 walk(node.get("children"), parent)
             else:
                 # group（bbmodel 的 group 无 type 字段）
                 name = str(node.get("name") or node.get("uuid") or "group")
+                g_pivot = node.get("origin") or [0.0, 0.0, 0.0]
+                if not centered:
+                    g_pivot = _center_offset(g_pivot)
                 bones.append({
                     "name": name,
                     "parent": parent,
-                    "pivot": _flip_pivot(node.get("origin") or [0.0, 0.0, 0.0]),
+                    "pivot": _flip_pivot(g_pivot),
                     "rotation": _flip_rotation(node.get("rotation")),
                     "cubes": [],
                 })
@@ -152,6 +192,8 @@ def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
             "texture_width": tex_w,
             "texture_height": tex_h,
         },
+        # 私有标记：与 payload_to_geometry 同构（jsonimport → armature 记录）
+        "_blockblend_centered_grid": centered,
         "bones": bones,
     }
 
@@ -175,6 +217,9 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
     """
     bones = payload.get("bones") or []
     cubes = payload.get("cubes") or []
+    # F2.6（2026-08-23）：BB 工程坐标系是否居中。false = 角点原点
+    #（Java block/item，0..16）→ 导入时 X/Z −8 居中统一语义。
+    centered = bool(payload.get("centered_grid", True))
     id_to_name: Dict[str, str] = {}
     for b in bones:
         if b.get("id") != "bb_root":
@@ -197,11 +242,14 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
         pid = b.get("parent")
         parent = id_to_name.get(pid) if pid and pid != "bb_root" else None
         name = id_to_name[b["id"]]
+        b_pivot = b.get("pivot") or [0.0, 0.0, 0.0]
+        if not centered:
+            b_pivot = _center_offset(b_pivot)
         out_bones.append({
             "name": name,
             "id": b.get("id"),
             "parent": parent,
-            "pivot": _flip_pivot(b.get("pivot") or [0.0, 0.0, 0.0]),
+            "pivot": _flip_pivot(b_pivot),
             "rotation": _flip_rotation(b.get("rotation")),
         })
         bone_cubes[name] = []
@@ -238,12 +286,16 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
                 uv[side] = {"uv": [u0, v0], "uv_size": [u1 - u0, v1 - v0]}
         origin = [float(x) for x in (c.get("origin") or [0.0, 0.0, 0.0])]
         size = [float(x) for x in (c.get("size") or [0.0, 0.0, 0.0])]
+        c_pivot = c.get("pivot") or [0.0, 0.0, 0.0]
+        if not centered:
+            origin = _center_offset(origin)
+            c_pivot = _center_offset(c_pivot)
         cube_dict = {
             "name": str(c.get("name") or c.get("id") or "cube"),
             "id": c.get("id"),
             "origin": _flip_origin(origin, size),
             "size": size,
-            "pivot": _flip_pivot(c.get("pivot") or [0.0, 0.0, 0.0]),
+            "pivot": _flip_pivot(c_pivot),
             "rotation": _flip_rotation(c.get("rotation")),
             "inflate": float(c.get("inflate") or 0.0),
             "mirror": bool(c.get("mirror") or False),
@@ -261,6 +313,9 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
             "texture_width": tex_w,
             "texture_height": tex_h,
         },
+        # 私有标记：jsonimport 据此在 armature 记录源工程坐标系（serialize_mc
+        # 反推对称 +8）。只影响同步/导入路径，mcblend 结构不解析它。
+        "_blockblend_centered_grid": centered,
         "bones": out_bones,
     }]}
 

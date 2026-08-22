@@ -128,8 +128,12 @@ def _plan_import(geometry: Dict[str, Any], with_armature: bool = True,
     - bone_rotations / cube_rotations: 仅非零旋转（|rot| > 1e-9）
     - edit_bones / edit_parents: with_armature 时的骨骼名/层级
     - keep_transform: with_armature 时重挂 armature 的 cube 下标
+    - centered_grid: 源工程坐标系是否居中（F2.6，2026-08-23）。loader 的
+      私有标记 `_blockblend_centered_grid`（false = 角点原点工程，坐标已
+      X/Z −8 居中）；缺失 = 居中（Bedrock/旧路径，不偏移）。
     """
     geo = _geometry(geometry)
+    centered_grid = bool(geo.get("_blockblend_centered_grid", True))
     desc = geo.get("description") or {}
     try:
         tex_w = int(desc.get("texture_width") or 16)
@@ -168,6 +172,7 @@ def _plan_import(geometry: Dict[str, Any], with_armature: bool = True,
                          if with_armature and b["parent"]
                          and b["parent"] in bone_names],
         "keep_transform": list(range(len(cubes))) if with_armature else [],
+        "centered_grid": centered_grid,
         "stats": {"bones": len(parsed_bones), "cubes": len(cubes)},
     }
 
@@ -224,6 +229,7 @@ class GeometryImport:
                             textures=textures)
         self.plan = plan
         self.with_armature = with_armature
+        self.centered_grid = plan["centered_grid"]
         self.scene = scene
         self.stats = dict(plan["stats"])
         self.tex_w, self.tex_h = plan["tex_w"], plan["tex_h"]
@@ -358,6 +364,12 @@ class GeometryImport:
             self.armature = arm_obj
             if self.bb_bones:
                 arm_obj["blockblend_bb_bones"] = dict(self.bb_bones)
+            # F2.6（2026-08-23）：角点原点工程（centered_grid=false）坐标已
+            # X/Z −8 居中，记录到 armature——serialize_mc 反推时对称 +8 回
+            # BB 内部，否则拉取后推回整体偏移 8px 持续往返。缺失 = 居中
+            # 工程（Bedrock 等），反推不偏移（旧行为）。
+            if not self.centered_grid:
+                arm_obj["blockblend_centered_grid"] = False
             bpy.context.view_layer.objects.active = arm_obj
             bpy.ops.object.mode_set(mode='EDIT')
             self._items = [(b["name"], self.bone_objs[b["name"]])

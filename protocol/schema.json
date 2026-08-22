@@ -31,6 +31,10 @@
       "minimum": 0,
       "description": "推送序号（BB→BL）：单调递增，接收端拒绝乱序/重复推送；可选（旧端无）"
     },
+    "centered_grid": {
+      "type": "boolean",
+      "description": "BB 工程坐标系是否居中（F2.6，2026-08-23）：false = 角点原点（Java block/item，0..16），BL 端导入时 cube origin/pivot 与 bone pivot 的 X/Z 轴 −8 居中并在 armature 记录标记，推回时对称 +8；true/缺失 = 居中（Bedrock/generic，−8..8），不偏移。可选（旧端无）"
+    },
     "bones": {
       "type": "array",
       "items": {

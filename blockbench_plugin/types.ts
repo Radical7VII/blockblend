@@ -64,6 +64,12 @@ export interface SyncPayload {
    *  字段存在（含空数组）= 增量快照（只 upsert payload 内对象 + 删 deleted）；
    *  字段缺失 = 全量快照（接收端按 keep_ids 差集删除，旧行为）。 */
   deleted?: string[];
+  /** BB 工程坐标系是否居中（F2.6，2026-08-23）：true = centered_grid
+   *  （Bedrock/generic，模型坐标 −8..8 对称）；false = 角点原点
+   *  （Java block/item，0..16）。BL 端据此在导入时统一坐标语义：
+   *  false 时 cube origin/pivot 与 bone pivot 的 X/Z 轴 −8 居中，反推时
+   *  对称 +8。可选：旧端/缺失按 true 处理（不偏移，现状）。 */
+  centered_grid?: boolean;
 }
 
 export interface BoneDiff {

@@ -515,6 +515,36 @@ test('非 Bedrock 格式也能序列化（不要求格式，只要求 Outliner �
   Format.id = 'bedrock';
 });
 
+test('serializeProject 带 centered_grid（格式坐标系，F2.6）', () => {
+  // 2026-08-23：payload 头带 BB 工程坐标系（Format.centered_grid）——
+  // false = 角点原点（Java），BL 端导入 X/Z −8 居中；true/未知 = 不偏移。
+  reset();
+  const cube = new MockCube({ from: [-2, -2, -2], to: [10, 10, 10] });
+  Outliner.root = [cube];
+  const saved = (Format as any).centered_grid;
+  try {
+    (Format as any).centered_grid = false;
+    const r = serializeProject();
+    assert.ok(r.ok, '角点原点工程应能序列化');
+    assert.equal(r.payload.centered_grid, false,
+      '角点原点工程（Java block/item）→ false');
+    (Format as any).centered_grid = true;
+    const r2 = serializeProject();
+    assert.ok(r2.ok);
+    assert.equal(r2.payload.centered_grid, true,
+      '居中工程（Bedrock/generic）→ true');
+  } finally {
+    (Format as any).centered_grid = saved;
+  }
+  // 缺失（旧端/未知格式）→ 按 true 处理：serializeProject 恒发实际值，
+  // 消费端（loader.payload_to_geometry）缺失时默认 true 不偏移
+  delete (Format as any).centered_grid;
+  const r3 = serializeProject();
+  assert.ok(r3.ok);
+  assert.equal(r3.payload.centered_grid, true,
+    '未知格式缺失 → true（不偏移）');
+});
+
 test('Outliner 未就绪返回 error', () => {
   reset();
   const orig = (globalThis as any).Outliner;

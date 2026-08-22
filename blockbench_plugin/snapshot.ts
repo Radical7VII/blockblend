@@ -41,6 +41,14 @@ const ROOT_ID = 'bb_root';
 
 const FACE_DIRS = ['north', 'east', 'south', 'west', 'up', 'down'] as const;
 
+// BB 工程坐标系是否居中（F2.6，2026-08-23）：Format.centered_grid。
+// false（Java block/item）= 角点原点 0..16，BL 端导入需 X/Z −8 居中；
+// true/未知（Bedrock/generic 等）= 对称 −8..8，不偏移。缺失按 true
+//（旧端/未知格式保持现状，不引入偏移）。
+function centeredGrid(): boolean {
+  return (typeof Format !== 'undefined' ? (Format as any).centered_grid : true) !== false;
+}
+
 type FaceDir = typeof FACE_DIRS[number];
 
 // cube 主纹理 → 名字 + 尺寸（Blender 端 UV 归一化用）。
@@ -251,6 +259,7 @@ export function serializeIncremental(
       cubes: all.cubes,
       animations: all.animations,
       textures: serializeTextures(),
+      centered_grid: centeredGrid(),
     };
     return { ok: true, payload, nextFps: currFps };
   }
@@ -325,6 +334,7 @@ export function serializeIncremental(
     animations: all.animations,
     textures: serializeTextures(),
     deleted,
+    centered_grid: centeredGrid(),
   };
 
   return { ok: true, payload, nextFps: currFps };
@@ -512,6 +522,7 @@ export function serializeProject(): SnapshotResult {
     cubes: all.cubes,
     animations: all.animations,
     textures: serializeTextures(),
+    centered_grid: centeredGrid(),
   };
   return { ok: true, payload };
 }

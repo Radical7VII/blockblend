@@ -430,6 +430,51 @@ def test_serialize_mc_move_bone_reflected_in_pivot():
     assert ob["pivot"][0] == -4.0, ob["pivot"]
 
 
+def test_serialize_mc_centered_grid_roundtrip():
+    """角点原点工程（Java，centered_grid=false）反推 round-trip：对称 +8。
+
+    F2.6（2026-08-23）：拉取时 loader 把 origin/pivot X/Z −8 居中
+    （test_loader 覆盖），jsonimport 在 armature 记 blockblend_centered_grid=
+    False。serialize_mc 反推必须对称 +8 回 BB 内部——否则「拉取 Java 工程 →
+    编辑 → 推回」每轮整体偏移 8px（BB 角点原点 vs BL 居中），diff 恒判变化。
+    """
+    from blender_addon.loader import _center_offset
+    # BB 内部（Java，角点原点 0..16）
+    java_cube = {"origin": [0, 0, 0], "size": [16, 16, 16],
+                 "pivot": [8, 8, 8], "rotation": [0, 0, 0], "inflate": 0.0,
+                 "uv": None, "texture_size": None}
+    java_bone_pivot = [0, 8, 0]
+    # 导入后 BL 场景：坐标已居中（loader −8 X/Z），armature 带标记
+    centered_cube = {"origin": _center_offset(java_cube["origin"]),
+                     "size": java_cube["size"],
+                     "pivot": _center_offset(java_cube["pivot"]),
+                     "rotation": java_cube["rotation"], "inflate": 0.0,
+                     "uv": None, "texture_size": None}
+    loc, e, verts = _build_cube(centered_cube)
+    cube = _FakeCube("Box", "Root", dict(centered_cube, id="c1"), loc, e,
+                     verts)
+    head = _mc_vec(_flip_pivot(_center_offset(java_bone_pivot)))
+    m = np.eye(4)
+    m[:3, 3] = head
+    arm = _FakeArm(
+        bones=[_FakeBone("Root", None, head=head, matrix=m)],
+        stored={"blockblend_bb_bones": {
+            "Root": {"id": "b1", "pivot": _center_offset(java_bone_pivot),
+                     "rotation": [0, 0, 0]}},
+            "blockblend_centered_grid": False})
+    out = serialize_mc_scene(_scene(arm, [cube]), 16.0)
+    oc = out["cubes"][0]
+    assert all(abs(oc["pivot"][i] - java_cube["pivot"][i]) < 1e-6
+               for i in range(3)), f"pivot 必须 +8 回 BB 内部: {oc['pivot']}"
+    assert all(abs(oc["origin"][i] - java_cube["origin"][i]) < 1e-6
+               for i in range(3)), f"origin 随 pivot +8: {oc['origin']}"
+    assert all(abs(oc["size"][i] - java_cube["size"][i]) < 1e-6
+               for i in range(3)), f"size 不受平移影响: {oc['size']}"
+    ob = {b["name"]: b for b in out["bones"]}["Root"]
+    assert all(abs(ob["pivot"][i] - java_bone_pivot[i]) < 1e-6
+               for i in range(3)), f"bone pivot +8: {ob['pivot']}"
+
+
 def test_serialize_mc_rotation_mode_not_xzy_falls_back():
     """rotation_mode 非 'XZY'（用户手改/旧对象）→ rotation 回退存值。"""
     c = {"origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],

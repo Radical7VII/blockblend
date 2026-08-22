@@ -35,8 +35,8 @@
 
 | # | 功能域（源码文档） | 核心功能 | 状态 |
 |---|---|---|---|
-| D1 | 数据模型与身份（01） | 稳定 id ↔ uuid、类型覆盖、层级树、Property 驱动序列化 | 部分 [已实现]，部分 [待做] |
-| D2 | 坐标与变换（02） | 坐标映射、枢轴、inflate/stretch、镜像、reparent 补偿、格式能力感知 | 大部分 [已实现]；格式能力感知 [待做] |
+| D1 | 数据模型与身份（01） | 稳定 id ↔ uuid、类型覆盖、层级树、reparent 对账、Property 驱动序列化 | [已实现]（reparent round-trip 2026-08-23 测试锁定） |
+| D2 | 坐标与变换（02） | 坐标映射、枢轴、inflate/stretch、镜像、reparent 补偿、格式能力感知（centered_grid） | [已实现]（F2.6 2026-08-23） |
 | D3 | 动画（03） | keyframe rest delta、插值映射、时间模式、loop、Molang、uniform | 旧 Empty 体系 [已实现]；mcblend 迁移 [迁移中] |
 | D4 | UV（04） | per-face UV、box_uv 重建、v 翻转、rotation 规范化、纹理尺寸 | 旧体系 [已实现]；serialize_mc 编辑检测 [迁移中] |
 | D5 | 纹理（05） | 位图传输、flipbook、图层、材质组/PBR | 位图 [已实现]；flipbook/图层 [待做] |
@@ -123,11 +123,15 @@
 - BL 侧：`_apply_rot_inv` 左乘父逆矩阵（只反旋转不除缩放——父 Empty scale 必须烘进子几何，CLAUDE.md 硬边界）。
 - 跨端：见 F1.3 的姿态比较判定。
 
-#### F2.6 格式能力感知 [待做]
+#### F2.6 格式能力感知 [已实现]（2026-08-23）
 
 - 源码：`meta.model_format` 决定 `centered_grid`（±8 偏移）、`rotate_cubes`（Cube.rotation 允许）、`euler_order`、`box_uv`、`bone_rig`（02 §7、06 §8.1）。
-- 现状：快照直接搬 BB 内部值（`c.from/to/c.origin` 无烘焙，02fac80 局部方案已两次回退——性能优化不得改坐标语义）。
-- 设计：拉取时读取 `meta.model_format` 与格式能力（`centered_grid` 等）存入 payload 头，BL 端据此统一 `from/to` 的角点原点语义（Java 0..16 vs Bedrock −8..8）；**不得在序列化链路里二次偏移**（一旦导入时已统一，反推必须同一约定）。
+- 实现（payload 头 + 对称偏移，不碰 BB 内部数据）：
+  - BB 端 `serializeProject`/`serializeIncremental` 发 `centered_grid`（=`Format.centered_grid`，缺失/未知按 true）。
+  - BL 端 `loader.payload_to_geometry` 在 `centered_grid=false`（Java block/item 角点原点 0..16）时对 cube origin/pivot 与 bone pivot 的 **X/Z −8** 居中（内部坐标域、flip 前），并在 geometry 打私有标记 `_blockblend_centered_grid`；`.bbmodel` 离线路径 `_bbmodel_to_geometry` 按 `meta.model_format`（仅 `java_block`/`java_item` 非居中，未知按 true 保守）同式处理——两条路径对同一模型输出一致。
+  - `jsonimport` 建 armature 时若非居中写 `arm["blockblend_centered_grid"]=False`；`serialize_mc` 反推经 `_pivot_from_bl(loc, centered_grid)` 对称 **X/Z +8**（origin 随 pivot 公式自动跟随）。
+- **硬约束**：loader 偏移 / jsonimport 标记 / serialize_mc 反推三处必须同步改，否则「拉取 Java 工程 → 编辑 → 推回」每轮整体偏移 8px 持续往返；Y 轴不参与（垂直轴与水平居中无关）。
+- 不做：`rotate_cubes`/`euler_order`/`box_uv` 随快照（拉取已统一约定，反推同式；格式切换在 BB 端 convertTo 批量改写，BL 端按全量对账容忍）。
 
 #### F2.7 roll（整块旋转）[已实现（BL 侧通过对象旋转）/ 不做（BB→BL 拆分）]
 
@@ -278,9 +282,9 @@
 - `.bbmodel` / Bedrock geometry json → 与拉取同一 `jsonimport.import_geometry`（modal 分块 + 撤销）；不连 BB、不写 id 属性（纯离线对照）。
 - 依据：bbmodel schema 字段级读取（06 §6）+ `processCompatibility` 旧版迁移逻辑（06 §7）在 loader 层实现（旧版字段 `cubes`→`elements`、`geometry_name`→`model_identifier` 等别名）。
 
-#### F6.3 格式能力随快照传输 [待做]
+#### F6.3 格式能力随快照传输 [已实现]（2026-08-23）
 
-- 见 F2.6：payload 头带 `model_format`/`centered_grid`/`box_uv`/`euler_order`，BL 端按格式统一坐标约定；格式切换（BB 端 convertTo，02 §7）会批量改写坐标——快照 diff 需容忍整批「更新」（一次全量对账而非增量误判）。
+- 见 F2.6：payload 头带 `centered_grid`（最小集，`model_format` 不传——BL 只消费坐标语义），BL 端按格式统一坐标约定。格式切换（BB 端 convertTo，02 §7）会批量改写坐标——快照 diff 需容忍整批「更新」（一次全量对账而非增量误判）。
 
 #### F6.4 版本兼容 [待做]
 
@@ -374,7 +378,7 @@
 | 版本 | 新增 | 对应功能 | 状态 |
 |---|---|---|---|
 | v3 | textures（PNG base64） | F5.1 | [已实现] |
-| v4 | payload 头 `model_format`/`centered_grid`/`box_uv`/`euler_order` | F2.6/F6.3 | [待做] |
+| v4 | payload 头 `centered_grid` | F2.6/F6.3 | [已实现]（2026-08-23） |
 | v4 | mesh 对象类型（vertices/faces/uv/seams/shading） | F8.1 | [待做] |
 | v4 | cube per-face texture（六面各材质名） | F4.5 | [待做] |
 | v4 | animation 扩展：`uniform`/`quaternion_interpolation`/`rotation_global`/Molang 表达式透传 | F3.6/F3.8 | [待做] |
@@ -401,9 +405,9 @@ BL→BB 实时几何 + 动画（旧体系）+ BB→BL 手动拉取 + mcblend 导
 - 协议 v4 mesh 类型 + 构建/提取 + 顶点 key 映射 + seams + shading。
 - 验收：BB mesh 对象 ↔ Blender 网格双向；UV seam 拆顶点 round-trip 视觉一致；n-gon 安全导入。
 
-### P3：纹理增强（D5）与格式能力（D2.6/D6.3）
-- flipbook 拆帧/元数据、per-face 材质传输、格式能力随快照、box_uv 重建（F4.3）。
-- 验收：flipbook 纹理在 Blender 中按帧序播放；六面贴图 round-trip 不丢；Java（0..16）与 Bedrock（−8..8）工程拉取坐标一致。
+### P3：纹理增强（D5）
+- flipbook 拆帧/元数据、per-face 材质传输、box_uv 重建（F4.3）。~~格式能力随快照~~（已交付：F2.6/F6.3，2026-08-23——Java 0..16 与 Bedrock −8..8 工程拉取坐标已统一居中）。
+- 验收：flipbook 纹理在 Blender 中按帧序播放；六面贴图 round-trip 不丢。
 
 ### P4：一致性与工具
 - 冲突提示（F9.3）、按岛拆分算子（F8.4）、权重同步（F8.3，需 armature_rig 支持评估）。

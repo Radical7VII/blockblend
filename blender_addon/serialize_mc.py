@@ -74,7 +74,7 @@ def _empty_payload(scene: Any, scale: float) -> Dict[str, Any]:
 # ── 反推纯函数（jsonimport 构建的逆，离线可测）────────────────────
 
 
-def _pivot_from_bl(loc: Any) -> List[float]:
+def _pivot_from_bl(loc: Any, centered_grid: bool = True) -> List[float]:
     """BONE 空间位置（BL 坐标，相对 bone head）→ BB 内部 pivot（相对 bone）。
 
     导入时 obj.location = _mc_vec(pivot_geo)，pivot_geo = 内部 pivot 翻 X；
@@ -82,8 +82,16 @@ def _pivot_from_bl(loc: Any) -> List[float]:
 
     **注意**：cube 的 loc 含 jsonimport 校正残留（bone-local Y −0.3），调用
     方（cube 反推）必须先补回 BONE_TAIL_LENGTH；bone 用 head_local 无残留。
+
+    centered_grid=False（F2.6，2026-08-23）：源工程是角点原点（Java，
+    0..16），导入时 loader 已对 X/Z −8 居中——反推对称 +8 回 BB 内部
+    （Y 是垂直轴不动，与 loader._center_offset 互逆）。
     """
-    return [-float(loc[0]) * 16.0, float(loc[2]) * 16.0, float(loc[1]) * 16.0]
+    p = [-float(loc[0]) * 16.0, float(loc[2]) * 16.0, float(loc[1]) * 16.0]
+    if not centered_grid:
+        p[0] += 8.0
+        p[2] += 8.0
+    return p
 
 
 def _rotation_from_euler_xzy(e: Any) -> List[float]:
@@ -171,6 +179,10 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
         return _empty_payload(scene, scale)
     arm = armatures[0]
     stored_bones = _as_dict(arm.get("blockblend_bb_bones")) or {}
+    # F2.6（2026-08-23）：角点原点工程（Java）标记——jsonimport 建 armature
+    # 时写入（centered_grid=false，坐标已 X/Z −8 居中）。缺失 = 居中工程
+    #（Bedrock 等），不偏移（旧行为）。
+    centered_grid = bool(arm.get("blockblend_centered_grid", True))
 
     bones: List[Dict[str, Any]] = [{
         "id": BB_ROOT, "name": BB_ROOT, "parent": None,
@@ -202,7 +214,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
         # （用户实测「left arm z-18，left fore arm 也被设 z-18」2026-08-21）。
         try:
             head = b.head_local
-            pivot = _pivot_from_bl(head)
+            pivot = _pivot_from_bl(head, centered_grid)
         except Exception:
             pass
         try:
@@ -250,7 +262,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
         # BL→BB 反推暴露。与 jsonimport.BONE_TAIL_LENGTH 同源。
         loc = tuple(float(x) for x in o.location)
         pivot = _pivot_from_bl(
-            (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2]))
+            (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2]), centered_grid)
         size_sign = [1 if float(x) >= 0 else -1
                      for x in (sv.get("size") or [0.0, 0.0, 0.0])]
         inflate = float(sv.get("inflate") or 0.0)
