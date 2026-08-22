@@ -69,8 +69,7 @@ BL (add-on)                    BB (plugin)
 - **时间模式**：动画 keyframe 时间映射——「帧号」= 相对 Blender 播放范围起点偏移（frame_start 映射到 Blockbench 帧 0，默认）；「时间换算」= 动画首帧归一化到 0。
 - **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **对象 ID 自动管理**：无需手动指定。mcblend 体系下每个对象按**名字哈希**生成稳定 id（`serialize_mc._stable_id`）；从 BB 拉取导入的对象沿用 payload 里的原始 id（存在 `blockblend_bb.id`），推回 BB 时 BB 端按 id 反查命中、不会复制。两端按 id 增删改，不会因重开文件产生重复节点。
-- **检查模型**：按 Bedrock 约束扫描场景并列出问题——非盒子网格（球/圆柱/细分过的会被按包围盒近似）、一个 mesh 里有多个分离部分（只会导出一个大包围盒，建议按 P 拆开）、mesh 挂了动画（Bedrock 只有 bone 能动画，会被忽略）、尺寸不在像素网格上（提示，不是错误）。面板平时只跑便宜检查，点按钮才做完整扫描（含连通分量）。
-- **吸附像素网格**：把选中对象（未选中则全场景 mesh）的位置与尺寸吸附到 Bedrock 像素网格（步长 1/缩放系数），消除 0.37 这类小数尺寸。会把某个分量吸附成 0 的情况保留原值，不会把对象压成平面。
+- **吸附像素网格**：把选中对象（未选中则全场景 mesh）的位置与尺寸吸附到 Bedrock 像素网格（步长 1/缩放系数），消除 0.37 这类小数尺寸。会把某个分量吸附成 0 的情况保留原值，不会把对象压成平面。小数尺寸在 Bedrock 里是合法的（不强制取整），这个按钮只在你想要整数像素时用。
 - **cube 属性（选中 mesh 时显示）**：**inflate**（Bedrock 沿法线整体外扩的像素数，做盔甲层/外套层用；存对象自定义属性，随 .blend 保存）与**隐藏**开关（Blender 里隐藏 → Blockbench 里同步为不可见）。
 
 ### 偏好设置（Preferences > Add-ons > BlockBlend）
@@ -114,7 +113,7 @@ Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-b
 ## 已知限制
 
 - **同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）、UV 层与材质、纹理位图（BB→BL：payload 带 PNG base64，**拉取即应用**——`_apply_textures` 创建 image，jsonimport 建材质节点时按纹理名赋图并内嵌 .blend，2026-08-21）、inflate、可见性。**动画同步基于旧 Empty 体系，mcblend/armature 场景下未迁移（serialize_mc 暂输出空 animations，2026-08-21）**。**拉取/JSON 导入为有纹理 cube 建 Image Texture 节点并设 Closest（最近邻）采样**，拖入图像后保持 Closest——无「材质采样 Closest」按钮（2026-08-21 删）。**per-face 贴图（BB 六面各贴不同纹理）在 BL→BB 方向被保留**——Blender 只有一个材质名，`applyCubeFaces` 只在面原本无纹理时指派，不会抹掉 BB 手工维护的每面贴图；BB→BL 导入方向仍按 cube 主纹理归一化（per-face 差异是已知限制）。
-- **一个 Blender mesh 对象 = 一个 Bedrock cube**：`size` 取 `dimensions`、`origin` 从 `bound_box` 反推，**不看网格拓扑**。所以编辑模式里挤出/环切/细分、或一个 mesh 里放多个分离盒子，都只会得到一个轴对齐包围盒。要多个 cube 就用多个对象（编辑模式按 P 拆分）。「检查模型」按钮会把这些情况列出来，不再静默变形。
+- **一个 Blender mesh 对象 = 一个 Bedrock cube**：`size` 取 `dimensions`、`origin` 从 `bound_box` 反推，**不看网格拓扑**。所以编辑模式里挤出/环切/细分、或一个 mesh 里放多个分离盒子，都只会得到一个轴对齐包围盒。要多个 cube 就用多个对象（编辑模式按 P 拆分）。
 - **正向 UV 需要纹理尺寸**：Blender 的 UV 是 0..1 归一化的，换算成 Bedrock 像素坐标需要知道纹理尺寸。优先读材质里图像纹理节点的实际尺寸；没有图像时回退对象属性 `blockblend_texture_size`（BB→BL 导入时自动记下）。两者都没有时正向发 `uv: null`，Blockbench 端**保持原有 UV 不动**（不会被清空）。**mcblend 场景（serialize_mc）不提取 Blender 网格 UV**——直接读 jsonimport 存的原始值（`blockblend_bb.uv`），无存值发 null；Blender 里重新展 UV 不会触发 UV 更新。
 - **inflate 会在 BB→BL 方向被烘焙**：Blockbench 序列化时把 inflate 烘进 origin/size 并发 `inflate: 0`。所以在 Blender 设了 inflate 推给 BB 后，若再从 BB 推回来，该值会变成几何尺寸、`blockblend_inflate` 归零。视觉结果始终一致，只是失去参数化手柄。
 - **cube 镜像 UV（BB `mirror_uv`）随 BB→BL 保留**：拉取/导入时按 mirror 展开 UV（与 .bbmodel 的 `mirror_uv` 同源）；无纹理 cube 的显式 UV 也保留，与 JSON 导入一致。

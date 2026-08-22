@@ -1,0 +1,140 @@
+"""ui.py 接线：吸附像素网格 + inflate 算子（fake bpy 注入）。
+
+ui.py 顶层 import bpy，注入最小 fake。检查模型（validate）功能已移除
+（2026-08-22），这里只保留仍在用的算子接线。
+"""
+import math
+import types
+from unittest import mock
+
+import pytest
+
+
+@pytest.fixture
+def ui():
+    """ui.py 顶层 import bpy：注入最小 fake。
+
+    Panel/Operator 必须是真类（MagicMock 实例不能当基类），偏好设置留空
+    让 `_scale()` 走 16.0 回退分支。
+
+    必须走 conftest 的 isolated_addon_import：只 pop sys.modules 不够，
+    `from blender_addon import ui` 会优先取包属性上残留的旧模块（绑着别的
+    测试文件的 bpy 桩，`_scale()` 返回 MagicMock）——整套跑时才暴露。
+    """
+    from conftest import isolated_addon_import
+    fake = types.ModuleType("bpy")
+    fake.types = types.SimpleNamespace(
+        Panel=type("Panel", (), {}), Operator=type("Operator", (), {}))
+    # BlockBlendInflateOperator 的类注解（value: bpy.props.FloatProperty）
+    # 在类体求值：桩缺了 import ui 直接炸，全部 operator 用例 collection 失败
+    fake.props = types.SimpleNamespace(
+        FloatProperty=lambda **kw: mock.MagicMock(),
+        StringProperty=lambda **kw: mock.MagicMock())
+    fake.context = types.SimpleNamespace(
+        preferences=types.SimpleNamespace(addons={}))
+    fake.utils = types.SimpleNamespace(
+        register_class=lambda c: None, unregister_class=lambda c: None)
+    with isolated_addon_import(fake, "blender_addon.ui") as mods:
+        yield mods["ui"]
+
+
+def _obj(name, *, dims=(1.0, 1.0, 1.0), loc=(0.0, 0.0, 0.0), otype='MESH'):
+    mesh = types.SimpleNamespace(vertices=[None] * 8, polygons=[None] * 6)
+    return types.SimpleNamespace(name=name, type=otype, data=mesh, mode='OBJECT',
+                                 dimensions=list(dims), location=list(loc),
+                                 animation_data=None)
+
+
+def _scene(objs):
+    return types.SimpleNamespace(objects=objs)
+
+
+def _run(op, scene, selected=()):
+    reports = []
+    op.report = lambda level, msg: reports.append((set(level), msg))
+    ctx = types.SimpleNamespace(scene=scene, selected_objects=list(selected))
+    return op.execute(ctx), reports
+
+
+# ── 吸附像素网格 ──────────────────────────────────────────────────
+
+
+def test_snap_operator_snaps_selected_only(ui):
+    target = _obj("A", dims=(0.7, 1.0, 1.0), loc=(0.3, 0.0, 0.0))
+    other = _obj("B", dims=(0.7, 1.0, 1.0), loc=(0.3, 0.0, 0.0))
+    scene = _scene([target, other])
+    result, reports = _run(ui.BlockBlendSnapOperator(), scene, selected=[target])
+    assert result == {'FINISHED'}
+    assert target.dimensions[0] == pytest.approx(11.0 / 16.0)
+    assert target.location[0] == pytest.approx(5.0 / 16.0)
+    assert other.dimensions[0] == 0.7  # 未选中不动
+    assert "选中" in reports[0][1]
+
+
+def test_snap_operator_falls_back_to_whole_scene(ui):
+    obj = _obj("A", dims=(0.7, 1.0, 1.0))
+    scene = _scene([obj, _obj("Bone", otype='EMPTY')])
+    _result, reports = _run(ui.BlockBlendSnapOperator(), scene)
+    assert obj.dimensions[0] == pytest.approx(11.0 / 16.0)
+    assert "全场景" in reports[0][1]
+
+
+def test_snap_operator_never_collapses_a_dimension_to_zero(ui):
+    # 0.02m*16=0.32px → round 到 0：吸附成 0 会把对象压成一个面且吸不回来
+    obj = _obj("Thin", dims=(0.02, 1.0, 1.0))
+    _result, _reports = _run(ui.BlockBlendSnapOperator(), _scene([obj]))
+    assert obj.dimensions[0] == 0.02
+
+
+def test_snap_operator_rejects_non_positive_scale(ui, monkeypatch):
+    monkeypatch.setattr(ui, "_scale", lambda: 0.0)
+    obj = _obj("A", dims=(0.7, 1.0, 1.0))
+    result, reports = _run(ui.BlockBlendSnapOperator(), _scene([obj]))
+    assert result == {'CANCELLED'}
+    assert obj.dimensions[0] == 0.7
+    assert reports[0][0] == {'ERROR'}
+
+
+def test_snap_operator_is_registered(ui):
+    # 忘记进 _classes = 面板按钮点了报 "operator not found"
+    assert ui.BlockBlendSnapOperator in ui._classes
+
+
+# ── inflate 算子 ──────────────────────────────────────────────────
+
+
+class _CubeObj(dict):
+    """支持 obj["key"] 的最小 mesh 对象桩（真实 bpy 对象即 dict-like）。"""
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+        self.type = 'MESH'
+
+
+def test_inflate_operator_sets_property_on_selected(ui):
+    """inflate 写对象自定义属性（serializer 正向读它发给 BB）。
+
+    没有这个入口的话 inflate 字段用户根本改不到，正向同步等于摆设。
+    """
+    op = ui.BlockBlendInflateOperator()
+    op.value = 2.5
+    x, y = _CubeObj("A"), _CubeObj("B")
+    result, _ = _run(op, _scene([x, y]), selected=[x, y])
+    assert result == {'FINISHED'}
+    assert x["blockblend_inflate"] == 2.5
+    assert y["blockblend_inflate"] == 2.5
+
+
+def test_inflate_operator_requires_mesh_selection(ui):
+    """没有 mesh 可作用时明确报错，而不是静默什么都不做。"""
+    op = ui.BlockBlendInflateOperator()
+    op.value = 1.0
+    ctx = types.SimpleNamespace(scene=_scene([]), selected_objects=[], object=None)
+    reports = []
+    op.report = lambda level, msg: reports.append((set(level), msg))
+    assert op.execute(ctx) == {'CANCELLED'}
+    assert reports[0][0] == {'ERROR'}
+
+
+def test_inflate_operator_is_registered(ui):
+    assert ui.BlockBlendInflateOperator in ui._classes

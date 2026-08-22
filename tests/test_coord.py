@@ -1,9 +1,10 @@
 import math
+import pytest
 from blender_addon.coord import (
     to_bb_vec, pivot_from_translation, rotation_from_blender_euler,
     cube_origin_from_pivot_size, cube_origin_from_bbox, cube_size_from_dims,
     rotation_delta_near, to_bl_vec, rotation_to_blender_euler,
-    dims_from_bb_size,
+    dims_from_bb_size, snap_value,
 )
 
 
@@ -264,3 +265,50 @@ def test_rotation_delta_near_full_turn():
     """单圈以上缠绕:pose 370°、rest 10° → 0°。"""
     d = rotation_delta_near((370.0, 0.0, 0.0), (10.0, 0.0, 0.0))
     assert abs(d[0]) < 1e-9
+
+
+# ── snap_value（吸附像素网格算子核心；原 validate.py 迁入 2026-08-22）──────
+
+
+def test_snap_rounds_to_pixel_grid():
+    assert snap_value(0.7, 16.0) == pytest.approx(11.0 / 16.0)
+
+
+def test_snap_is_idempotent_on_aligned_value():
+    assert snap_value(0.25, 16.0) == pytest.approx(0.25)
+    assert snap_value(snap_value(0.7, 16.0), 16.0) == pytest.approx(11.0 / 16.0)
+
+
+def test_snap_handles_negative_values():
+    # 负坐标同样按 1/scale 步长吸附，不能只对正值生效
+    assert snap_value(-0.7, 16.0) == pytest.approx(-11.0 / 16.0)
+
+
+def test_snap_zero_stays_zero():
+    assert snap_value(0.0, 16.0) == 0.0
+
+
+def test_snap_small_negative_collapses_to_zero():
+    assert snap_value(-0.01, 16.0) == pytest.approx(0.0)
+
+
+def test_snap_scale_non_positive_returns_original():
+    # scale<=0：无网格，原值返回而不是除零崩溃
+    assert snap_value(0.7, 0.0) == 0.7
+    assert snap_value(0.7, -16.0) == 0.7
+
+
+def test_snap_non_finite_inputs_survive():
+    assert math.isnan(snap_value(float("nan"), 16.0))
+    assert math.isinf(snap_value(float("inf"), 16.0))
+    assert snap_value(0.7, float("inf")) == 0.7
+    assert snap_value(0.7, float("nan")) == 0.7
+
+
+def test_snap_non_numeric_returns_input():
+    assert snap_value(None, 16.0) is None
+
+
+def test_snap_with_scale_one_rounds_to_meters():
+    assert snap_value(1.4, 1.0) == pytest.approx(1.0)
+    assert snap_value(1.6, 1.0) == pytest.approx(2.0)

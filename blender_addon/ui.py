@@ -1,12 +1,12 @@
 """N 面板「BlockBlend」。
 
-布局：控制按钮（开启/停止，同行紧凑）→ 状态框 → 建模校验框。控件量小，不做折叠。端口/缩放/防抖在偏好设置（Preferences > Add-ons > BlockBlend）。
+布局：控制按钮（开启/停止，同行紧凑）→ 状态框 → 工具行。控件量小，不做折叠。端口/缩放/防抖在偏好设置（Preferences > Add-ons > BlockBlend）。
 """
 import threading
 
 import bpy
 
-from . import validate  # 纯函数模块，不拉 bpy，可在 draw() 里安全调用
+from . import coord  # 纯函数模块，不拉 bpy，可在 draw() 里安全调用
 
 # modal 分块导入参数：每个 timer tick 处理的工作项数与 tick 间隔。工作项 =
 # 单个对象/关系（bone/cube/parent/rotation/edit_bone/keep_transform），最坏
@@ -179,93 +179,6 @@ def _mesh_objects(scene):
             yield obj
 
 
-def _has_action(obj) -> bool:
-    ad = getattr(obj, "animation_data", None)
-    return ad is not None and getattr(ad, "action", None) is not None
-
-
-def _loose_parts(obj) -> int:
-    """mesh 里互不相连的部分数。贵（要遍历全部边），只在算子里调。
-
-    编辑模式下 `mesh.vertices` 是过期副本（真数据在编辑用 bmesh 里），
-    所以按 mode 分流取 bmesh，否则刚挤出来的岛在校验里看不见。
-    """
-    mesh = getattr(obj, "data", None)
-    if mesh is None:
-        return 1
-    bm = None
-    owned = False
-    try:
-        import bmesh  # 只在算子路径需要；import 失败也走下面的降级分支
-        if getattr(obj, "mode", '') == 'EDIT':
-            bm = bmesh.from_edit_mesh(mesh)
-        else:
-            bm = bmesh.new()
-            owned = True
-            bm.from_mesh(mesh)
-        bm.verts.index_update()  # 未 update 时 v.index 可能是 -1
-        seen = set()
-        parts = 0
-        for start in bm.verts:
-            if start.index in seen:
-                continue
-            parts += 1
-            seen.add(start.index)
-            stack = [start]
-            while stack:
-                cur = stack.pop()
-                for edge in cur.link_edges:
-                    nxt = edge.other_vert(cur)
-                    if nxt.index not in seen:
-                        seen.add(nxt.index)
-                        stack.append(nxt)
-        return parts
-    except Exception:
-        # 连通分量算不出来不该阻断整次校验，退化成「单块」少报不误报
-        return 1
-    finally:
-        if owned and bm is not None:
-            bm.free()
-
-
-def _check_obj(obj, scale, loose_parts=1):
-    """单个 MESH → [(kind, message)]。loose_parts 由调用方决定要不要花钱算。"""
-    mesh = getattr(obj, "data", None)
-    if mesh is None:
-        return []
-    dims = getattr(obj, "dimensions", None)
-    return validate.check_cube_object_kinds(
-        name=getattr(obj, "name", ""),
-        vert_count=len(getattr(mesh, "vertices", ()) or ()),
-        poly_count=len(getattr(mesh, "polygons", ()) or ()),
-        dims=tuple(dims) if dims is not None else None,
-        scale=scale,
-        has_action=_has_action(obj),
-        loose_parts=loose_parts,
-    )
-
-
-# draw() 每次重绘都会跑便宜扫描；场景对象极多时也要有上界，否则 N 面板拖慢视口
-_DRAW_SCAN_LIMIT = 200
-# 面板最多列几条问题，其余折成「共 N 条」
-_PANEL_ISSUE_LINES = 3
-
-
-def _scan_cheap(scene, scale, limit=_DRAW_SCAN_LIMIT):
-    """便宜扫描（顶点/面数 + dimensions + animation_data），返回问题消息列表。
-
-    不含 loose_parts（要遍历边，见 `_loose_parts`），一律按 1 传入。
-    """
-    msgs = []
-    scanned = 0
-    for obj in _mesh_objects(scene):
-        if scanned >= limit:
-            break
-        scanned += 1
-        msgs.extend(m for _kind, m in _check_obj(obj, scale))
-    return msgs
-
-
 class BlockBlendPanel(bpy.types.Panel):
     bl_label = "BlockBlend"
     bl_idname = "VIEW3D_PT_blockblend"
@@ -314,23 +227,10 @@ class BlockBlendPanel(bpy.types.Panel):
         if scene.blockblend_last_sync:
             box.label(text=f"上次同步: {scene.blockblend_last_sync}")
 
-        # 建模校验框：正向序列化把 cube 当轴对齐包围盒（size=dimensions、
-        # origin 从 bound_box 反推），不看拓扑。球/雕刻网格、多岛 mesh、mesh
-        # 动画都会静默变形/丢失，所以在 Blender 侧就说清楚。
-        box = layout.box()
-        row = box.row(align=True)
-        row.operator("blockblend.validate", text="检查模型", icon='CHECKMARK')
+        # 工具行：吸附像素网格（把位置/尺寸对齐到 Bedrock 像素，消除小数尺寸）。
+        # 2026-08-22 移除「检查模型」（像素不对齐是正常现象，其余提示价值低）。
+        row = layout.row(align=True)
         row.operator("blockblend.snap_grid", text="吸附像素网格", icon='SNAP_GRID')
-        # draw() 高频重绘：只跑便宜检查，loose_parts 那种要遍历边的留给算子
-        msgs = _scan_cheap(scene, _scale())
-        for msg in msgs[:_PANEL_ISSUE_LINES]:
-            box.label(text=msg, icon='ERROR')
-        if len(msgs) > _PANEL_ISSUE_LINES:
-            box.label(text=f"…共 {len(msgs)} 条，点「检查模型」看完整结果")
-        # 算子写入的完整扫描结果（含连通分量等便宜检查看不见的问题）
-        for line in (scene.blockblend_validation or "").split("\n"):
-            if line:
-                box.label(text=line, icon='INFO')
 
         # 活动 cube 的 Bedrock 专属属性：inflate 在 Blender 里没有原生载体，
         # 存对象自定义属性并在这里给入口——否则用户根本改不到，正向同步等于
@@ -509,42 +409,6 @@ class BlockBlendImportJsonOperator(_ChunkedImportMixin, bpy.types.Operator):
             self._fail(context, f"导入失败: {e}")
 
 
-class BlockBlendValidateOperator(bpy.types.Operator):
-    bl_idname = "blockblend.validate"
-    bl_label = "检查模型"
-    bl_description = ("完整扫描场景 mesh：非盒子网格、含多个分离部分、mesh 动画、"
-                      "非整数像素尺寸——这些在导出到 Blockbench 时会静默变形或丢失")
-
-    def execute(self, context):
-        scene = context.scene
-        scale = _scale()
-        # 便宜检查 + 连通分量（贵，所以只在算子里做，不进 draw()）
-        objs = list(_mesh_objects(scene))
-        flagged = []
-        lines = []
-        real_problem = False
-        for obj in objs:
-            kinds = _check_obj(obj, scale, loose_parts=_loose_parts(obj))
-            if not kinds:
-                continue
-            flagged.append(obj)
-            real_problem = real_problem or validate.has_real_problem(kinds)
-            lines.extend(msg for _kind, msg in kinds)
-
-        total = len(lines)
-        if total:
-            head = f"检查模型: {len(flagged)}/{len(objs)} 个 mesh 共 {total} 条问题"
-            # StringProperty 存全量（面板逐行展示）；条数封顶避免面板被刷爆
-            scene.blockblend_validation = "\n".join(
-                [head] + lines[:_PANEL_ISSUE_LINES])
-            self.report({'WARNING'} if real_problem else {'INFO'},
-                        f"{head}；{lines[0]}")
-        else:
-            scene.blockblend_validation = f"检查模型: {len(objs)} 个 mesh 均正常"
-            self.report({'INFO'}, scene.blockblend_validation)
-        return {'FINISHED'}
-
-
 class BlockBlendSnapOperator(bpy.types.Operator):
     bl_idname = "blockblend.snap_grid"
     bl_label = "吸附像素网格"
@@ -566,9 +430,9 @@ class BlockBlendSnapOperator(bpy.types.Operator):
         changed = 0
         for obj in targets:
             before = (tuple(obj.location), tuple(obj.dimensions))
-            obj.location = [validate.snap_value(v, scale) for v in obj.location]
+            obj.location = [coord.snap_value(v, scale) for v in obj.location]
             dims = list(obj.dimensions)
-            snapped = [validate.snap_value(d, scale) for d in dims]
+            snapped = [coord.snap_value(d, scale) for d in dims]
             for i in range(3):
                 # 吸附到 0 会把对象压成一个面（scale 归零后再也吸不回来），
                 # 这类分量保持原值——用户要的是对齐不是销毁
@@ -623,7 +487,6 @@ class BlockBlendInflateOperator(bpy.types.Operator):
 
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendImportJsonOperator,
-            BlockBlendValidateOperator,
             BlockBlendSnapOperator,
             BlockBlendInflateOperator, BlockBlendPanel)
 

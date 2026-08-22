@@ -314,6 +314,23 @@ swizzle_xzy = to_bb_vec
 rotation_from_xzy_euler = rotation_from_blender_euler
 
 
+def snap_value(v: float, scale: float) -> float:
+    """把 Blender 长度吸附到 Bedrock 像素网格（步长 1/scale）。
+
+    吸附像素网格算子的核心（原 validate.py 迁入，2026-08-22 检查模型
+    功能移除后坐标工具仍需要）。scale<=0 或非有限值时没有网格可言，
+    原值返回（不崩、不产生 inf/nan）。
+    """
+    try:
+        v = float(v)
+        scale = float(scale)
+    except (TypeError, ValueError):
+        return v
+    if not math.isfinite(v) or not math.isfinite(scale) or scale <= 0.0:
+        return v
+    return round(v * scale) / scale
+
+
 def payload_fingerprint(payload: Dict) -> str:
     """序列化产物的内容指纹（json 稳定 hash）。纯函数，可单测。
 
