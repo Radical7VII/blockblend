@@ -242,6 +242,29 @@ async function pushSnapshot() {
 let lastWarningAt = 0;
 const WARNING_THROTTLE_MS = 3000;
 
+// BB 端模式切换（2026-08-22）：BL 进 Pose Mode → BB 动画模式（animate），
+// 切回 Object/其它 → BB 编辑模式（edit）。走 Modes.options[id].select()
+// （Blockbench modes.ts 权威：select 处理 unselect/UI/outliner 更新，
+// 直接置 Modes.selected 是脏切换）。模式切换不触发 finished_edit 推送
+// （BB→BL 自动推送已禁用），无回环。options 参数化便于离线测试
+// （不依赖全局 Modes）；缺省 = 运行时全局。
+export function switchBlockbenchMode(
+  mode: 'edit' | 'animate',
+  options: Record<string, { select(): void } | undefined> = Modes.options,
+): { ok: boolean; error?: string } {
+  try {
+    const target = options[mode === 'animate' ? 'animate' : 'edit'];
+    if (target && typeof target.select === 'function') {
+      target.select();
+      return { ok: true };
+    }
+    return { ok: false, error: `Blockbench 无 ${mode} 模式` };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { ok: false, error: msg };
+  }
+}
+
 BBPlugin.register('blockblend', {
   title: 'BlockBlend',
   author: 'blockblend',
@@ -308,6 +331,10 @@ BBPlugin.register('blockblend', {
       },
       onHealth: () => true,
       onSnapshot: () => serializeProject(),
+      // BL→BB 模式切换（2026-08-22）：见 switchBlockbenchMode。mode 已由
+      // server 路由校验为 'edit' | 'animate'。旧插件无此回调/BB 无对应
+      // 模式时返回错误（BL 端只记日志，不重试）。
+      onMode: (mode) => switchBlockbenchMode(mode),
     });
     server.start(port).then(() => {
       Blockbench.showQuickMessage(`BlockBlend 监听 :${port}`, 2000);

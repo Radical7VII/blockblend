@@ -1061,3 +1061,97 @@ def test_timer_callback_suspended_skips_send(fake_bpy):
         watcher._suspend_depth = 0
         watcher._dirty = False
         watcher._timer = None
+
+
+# ── 模式轮询（2026-08-22）───────────────────────────────────────────
+# BL 进入 Pose Mode → BB 动画模式；切回 Object/其它 → BB 编辑模式。
+# 模式变化不产生 depsgraph 更新（无数据变更），只能靠常驻轮询补盲区。
+
+
+def _mode_scene(enabled=True):
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = enabled
+    return scene
+
+
+def test_current_bb_mode_maps_pose_to_animate(fake_bpy):
+    """POSE → animate；OBJECT/EDIT 等 → edit。"""
+    from blender_addon import watcher
+    watcher.bpy.context.mode = 'POSE'
+    assert watcher._current_bb_mode() == 'animate'
+    watcher.bpy.context.mode = 'OBJECT'
+    assert watcher._current_bb_mode() == 'edit'
+    watcher.bpy.context.mode = 'EDIT_MESH'
+    assert watcher._current_bb_mode() == 'edit'
+    watcher.bpy.context.mode = 'EDIT_ARMATURE'
+    assert watcher._current_bb_mode() == 'edit'
+    # 取不到 context/mode：回退 edit，不崩（scoped patch，不污染共享 fake）
+    with mock.patch.object(watcher.bpy, "context", None):
+        assert watcher._current_bb_mode() == 'edit'
+
+
+def test_mode_poll_sends_on_change_only(fake_bpy):
+    """模式变化 → 发送一次；无变化不重发（基线推进）。"""
+    from blender_addon import watcher
+    scene = _mode_scene(enabled=True)
+    watcher.bpy.context.scene = scene
+    watcher.bpy.context.mode = 'OBJECT'
+    watcher._last_mode = 'edit'  # 基线 = 当前
+    sent = []
+    with mock.patch.object(watcher, "_send_mode", side_effect=sent.append):
+        assert watcher._on_mode_poll() == watcher._MODE_POLL_INTERVAL
+        assert sent == [], "基线一致不发送"
+        watcher.bpy.context.mode = 'POSE'
+        assert watcher._on_mode_poll() == watcher._MODE_POLL_INTERVAL
+        assert sent == ['animate'], "进 Pose 必须发 animate"
+        assert watcher._last_mode == 'animate', "基线推进"
+        assert watcher._on_mode_poll() == watcher._MODE_POLL_INTERVAL
+        assert sent == ['animate'], "同模式不重发"
+        watcher.bpy.context.mode = 'OBJECT'
+        assert watcher._on_mode_poll() == watcher._MODE_POLL_INTERVAL
+        assert sent == ['animate', 'edit'], "回 Object 发 edit"
+
+
+def test_mode_poll_idles_when_disabled_or_suspended(fake_bpy):
+    """停止/导入挂起时轮询空转：不发送、不更新基线。"""
+    from blender_addon import watcher
+    scene = _mode_scene(enabled=False)
+    watcher.bpy.context.scene = scene
+    watcher.bpy.context.mode = 'POSE'
+    watcher._last_mode = 'edit'
+    sent = []
+    with mock.patch.object(watcher, "_send_mode", side_effect=sent.append):
+        assert watcher._on_mode_poll() == watcher._MODE_POLL_INTERVAL
+        assert sent == [] and watcher._last_mode == 'edit', \
+            "停止时空转，不把 BB 的模式拽来拽去"
+        scene.blockblend_enabled = True
+        watcher._suspend_depth = 1
+        assert watcher._on_mode_poll() == watcher._MODE_POLL_INTERVAL
+        assert sent == [] and watcher._last_mode == 'edit', "挂起中不发送"
+    watcher._suspend_depth = 0
+
+
+def test_send_mode_posts_via_client_thread(fake_bpy):
+    """_send_mode：后台线程 fire-and-forget，POST /mode。"""
+    from blender_addon import watcher
+    started = []
+
+    class FakeThread:
+        def __init__(self, target=None, daemon=None, args=()):
+            started.append((target, args))
+
+        def start(self):
+            pass
+
+    with mock.patch.object(watcher.threading, "Thread", FakeThread):
+        watcher._send_mode("animate")
+    assert len(started) == 1
+    target = started[0][0]
+    calls = []
+    fake_client = mock.MagicMock()
+    fake_client.post_mode = lambda m: calls.append(m) or (True, "")
+    from blender_addon.client import SyncClient
+    with mock.patch.object(SyncClient, "shared", return_value=fake_client), \
+            mock.patch.object(watcher, "_port", return_value=1234):
+        target()  # 手动执行线程体（离线不真开线程；_port 保持 patch）
+    assert calls == ["animate"]

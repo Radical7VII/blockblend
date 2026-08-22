@@ -184,3 +184,21 @@ test('禁用自动推送：BB 编辑不再触发 BB→BL 推送（2026-08-18 手
     assert.equal(fetchCalls.length, 0, '切工程也不触发自动推送');
   });
 });
+
+test('switchBlockbenchMode：切动画/编辑模式，缺模式报错（2026-08-22）', async () => {
+  const calls: string[] = [];
+  const options = {
+    edit: { select() { calls.push('edit'); } },
+    animate: { select() { calls.push('animate'); } },
+  };
+  const mod = await import(`./index.ts?case=${++caseNo}`);
+  const r1 = mod.switchBlockbenchMode('animate', options);
+  assert.deepEqual(r1, { ok: true });
+  const r2 = mod.switchBlockbenchMode('edit', options);
+  assert.deepEqual(r2, { ok: true });
+  assert.deepEqual(calls, ['animate', 'edit'], '按 mode 选对应 Mode.select()');
+  // BB 无该模式（condition 未满足时 options 里缺项）：明确报错不静默
+  const r3 = mod.switchBlockbenchMode('edit', {});
+  assert.equal(r3.ok, false);
+  assert.ok(r3.error && r3.error.includes('edit'), r3.error);
+});

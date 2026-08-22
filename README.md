@@ -67,6 +67,7 @@ BL (add-on)                    BB (plugin)
 - **同步到 Blender / 推送到 Blockbench**：手动同步方向对。**同步到 Blender**：从 Blockbench 拉取整个工程导入进当前场景（每次新建一套对象，不查重；这是 BB→BL 的唯一通道，Blockbench 为权威源）。**与导入 JSON 共用同一套构建算法**（mcblend 原版：armature 骨骼 + keep-transform parenting、SPHERE bone、UV/材质）。**modal 分块导入（2026-08-21）**：网络拉取在后台线程、bpy 构建在主线程分块执行（每 tick 一块），导入期间视口/面板照常响应、状态栏显示进度、ESC 可取消（已建对象清理干净）、完成后整个导入为单步撤销。导入期间自动挂起 BL→BB 推送，不会把半成品场景推给 Blockbench。**推送到 Blockbench**：手动全量推送一次（2026-08-22 新增）——序列化当前场景全部 bone/cube 整包发送，BB 端按全量对账；**不等防抖、不依赖实时同步开关**（关闭状态也能推，结果见状态框）。
 - **导入 JSON 模型**：从 .bbmodel / Bedrock geometry json 离线导入（不连 BB，不开启实时同步；若已开启先停止）。与「同步到 Blender」同为 modal 分块执行（UI 不卡死、ESC 取消、单步撤销）。
 - **时间模式**：动画 keyframe 时间映射——「帧号」= 相对 Blender 播放范围起点偏移（frame_start 映射到 Blockbench 帧 0，默认）；「时间换算」= 动画首帧归一化到 0。
+- **模式跟随（2026-08-22）**：Blender 进入 **Pose Mode** → Blockbench 自动切到**动画模式**；切回 Object/其它 → 切回**编辑模式**。常驻轻量轮询（每 0.25s），只在同步开启时生效；模式切换是控制消息（`POST /mode`），失败只记日志不重试（下次切换自动重发）。依赖新版 Blockbench 插件（含 `/mode` 路由；旧插件忽略）。
 - **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **对象 ID 自动管理**：无需手动指定。mcblend 体系下每个对象按**名字哈希**生成稳定 id（`serialize_mc._stable_id`）；从 BB 拉取导入的对象沿用 payload 里的原始 id（存在 `blockblend_bb.id`），推回 BB 时 BB 端按 id 反查命中、不会复制。两端按 id 增删改，不会因重开文件产生重复节点。
 - **吸附像素网格**：把选中对象（未选中则全场景 mesh）的位置与尺寸吸附到 Bedrock 像素网格（步长 1/缩放系数），消除 0.37 这类小数尺寸。会把某个分量吸附成 0 的情况保留原值，不会把对象压成平面。小数尺寸在 Bedrock 里是合法的（不强制取整），这个按钮只在你想要整数像素时用。

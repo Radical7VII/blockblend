@@ -30,6 +30,8 @@ export interface ServerCallbacks {
   onSync: (payload: SyncPayload) => { ok: boolean; error?: string; applied?: { bones: number; cubes: number }; warnings?: string[] };
   onHealth: () => boolean;
   onSnapshot: () => SnapshotResult;
+  /** BL→BB 模式切换（2026-08-22）：'edit' | 'animate'。 */
+  onMode?: (mode: 'edit' | 'animate') => { ok: boolean; error?: string };
 }
 
 
@@ -138,6 +140,26 @@ export class BlockBlendServer {
         } else {
           const r = this.cb.onSync(p);
           resp = respond(r.ok ? OK : ERR, r);
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        resp = respond(ERR, { ok: false, error: msg });
+      }
+    } else if (method === 'POST' && pathOnly === '/mode') {
+      // BL→BB 模式切换（2026-08-22）：BL Pose Mode → animate，Object/其它 → edit。
+      // 控制消息，不走 SyncPayload（协议不变，旧端不调用、旧插件返回 404）。
+      try {
+        const req = JSON.parse(body) as { mode?: unknown };
+        const mode = req?.mode;
+        if (mode === 'edit' || mode === 'animate') {
+          if (!this.cb.onMode) {
+            resp = respond(ERR, { ok: false, error: 'onMode not configured' });
+          } else {
+            const r = this.cb.onMode(mode);
+            resp = respond(r.ok ? OK : ERR, r);
+          }
+        } else {
+          resp = respond(BAD, { ok: false, error: 'invalid mode' });
         }
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);

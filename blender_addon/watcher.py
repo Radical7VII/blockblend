@@ -70,6 +70,15 @@ _last_frame_range: tuple = None
 _VIS_POLL_INTERVAL = 0.25
 _vis_timer = None
 _last_vis_sig: tuple = ()
+
+# 模式轮询（2026-08-22）：BL 进入 Pose Mode → BB 切动画模式（animate），
+# 切回 Object/其它 → BB 编辑模式（edit）。模式变化不产生 depsgraph 更新
+#（无数据变更），只能靠常驻轻量轮询补盲区（与可见性轮询同构）。enabled 时
+# 每 _MODE_POLL_INTERVAL 秒对比一次 bpy.context.mode，变化 → 后台 POST /mode
+# （fire-and-forget：控制消息可丢失，下次变化重发）。enabled=False 空转。
+_MODE_POLL_INTERVAL = 0.25
+_mode_timer = None
+_last_mode: str | None = None
 # 动画脏标记(2026-08-16)：True = 动画输出可能变了，serialize 必须重算动画
 # 指纹(_anim_fingerprint 遍历 fcurve)；False = 动画一定没变，serializer 懒算
 # 直接复用缓存。仅当 depsgraph 含 Action 事件(增删/编辑 keyframe)或播放范围
@@ -351,6 +360,78 @@ def _start_vis_poll():
             pass
     _vis_timer = bpy.app.timers.register(_on_vis_poll,
                                          first_interval=_VIS_POLL_INTERVAL)
+
+
+# ── 模式轮询（2026-08-22）────────────────────────────────────────────
+
+
+def _current_bb_mode() -> str:
+    """Blender 当前模式 → Blockbench 模式：POSE → 'animate'，其余 → 'edit'。
+
+    bpy.context.mode 取值：'OBJECT'/'EDIT_MESH'/'EDIT_ARMATURE'/'POSE'/
+    'SCULPT'/'WEIGHT_PAINT' 等。用户只要求 Pose ↔ 动画、Object ↔ 编辑；
+    EDIT/SCULPT 等建模模式归到 'edit'（BB 编辑模式，语义一致）。取不到
+    context/mode（离线 fake/异常环境）→ 'edit'，不崩。
+    """
+    ctx = getattr(bpy, "context", None)
+    if ctx is None:
+        return "edit"
+    try:
+        m = getattr(ctx, "mode", "OBJECT") or "OBJECT"
+    except Exception:
+        return "edit"
+    return "animate" if str(m).startswith("POSE") else "edit"
+
+
+def _send_mode(mode: str) -> None:
+    """BL→BB 模式切换（后台线程 fire-and-forget）。失败只记日志不重试。"""
+    def _do():
+        try:
+            from .client import SyncClient
+            ok, err = SyncClient.shared(_port()).post_mode(mode)
+            if not ok:
+                debuglog.log(f"[BL→BB] 模式切换失败({mode}): {err}")
+        except Exception as e:
+            debuglog.log(f"[BL→BB] 模式切换异常: {e}")
+    threading.Thread(target=_do, daemon=True).start()
+
+
+def _on_mode_poll():
+    """模式轮询回调（常驻 timer，register 启动 / unregister 停止）。
+
+    enabled=False / 导入挂起时空转（不更新基线也不发送——停止后不应再把
+    BB 的模式拽来拽去，导入期间模式切换是噪音）。
+    """
+    global _mode_timer, _last_mode
+    scene = bpy.context.scene
+    if scene is None:
+        _mode_timer = None
+        return None
+    if not scene.blockblend_enabled:
+        return _MODE_POLL_INTERVAL
+    if _suspend_depth:
+        return _MODE_POLL_INTERVAL
+    mode = _current_bb_mode()
+    if mode != _last_mode:
+        _last_mode = mode
+        _send_mode(mode)
+    return _MODE_POLL_INTERVAL
+
+
+def _start_mode_poll():
+    """register 时启动模式轮询（防重复注册：先清旧的 timer 再注册新的）。
+
+    基线初始化为当前模式：首次轮询不发送（对齐现状），只响应之后的切换。
+    """
+    global _mode_timer, _last_mode
+    _last_mode = _current_bb_mode()
+    if _mode_timer is not None:
+        try:
+            bpy.app.timers.unregister(_mode_timer)
+        except ValueError:
+            pass
+    _mode_timer = bpy.app.timers.register(_on_mode_poll,
+                                          first_interval=_MODE_POLL_INTERVAL)
 
 
 def _serialize(scene):
@@ -684,6 +765,7 @@ def register():
             pass
     bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
     _start_vis_poll()
+    _start_mode_poll()
 
 
 def unregister():
@@ -695,6 +777,7 @@ def unregister():
         except ValueError:
             pass
     global _timer, _retry_timer, _sending, _active_send_id, _vis_timer, _last_vis_sig
+    global _mode_timer, _last_mode
     global _anim_dirty, _serialized_scene_id
     _anim_dirty = True
     _serialized_scene_id = None
@@ -705,13 +788,16 @@ def unregister():
                 bpy.app.timers.unregister(t)
             except ValueError:
                 pass
-    if _vis_timer is not None:
-        try:
-            bpy.app.timers.unregister(_vis_timer)
-        except ValueError:
-            pass
+    for t in (_vis_timer, _mode_timer):
+        if t is not None:
+            try:
+                bpy.app.timers.unregister(t)
+            except ValueError:
+                pass
     _vis_timer = None
     _last_vis_sig = ()
+    _mode_timer = None
+    _last_mode = None
     _timer = None
     _retry_timer = None
     _sending = False
