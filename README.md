@@ -15,7 +15,8 @@ Blender ↔ Blockbench 同步插件。
 BL (add-on)                    BB (plugin)
   depsgraph 监听                 HTTP server（:32456）
   ├─ 防抖（编辑中重置）           ├─ onSync：应用 BL 推送（实时方向）
-  ├─ serialize_mc_scene           └─ onSnapshot：响应手动拉取
+  ├─ serialize_mc_scene           ├─ onSnapshot：响应手动拉取
+  ├─ 模式轮询（Pose↔Object）      └─ onMode：切动画/编辑模式
   └─ POST /sync → BB :32456            ▲
                                         │ GET /snapshot（「同步到 Blender」按钮）
                                    手动拉取 → payload_to_geometry → jsonimport（mcblend 构建）
@@ -57,7 +58,7 @@ BL (add-on)                    BB (plugin)
 *2. Blender N 面板 BlockBlend：点「开启」（端口/缩放/防抖在 偏好设置 > Add-ons > BlockBlend；默认端口 32456 需与 Blockbench 一致）。
 3. 在 Blender 中建模：Add > Mesh > Cube（同步为 Blockbench cube），Add > Empty（同步为 bone/Group）。把 Cube parent 到 Empty 可建立 bone 层级。
 4. 拖动、旋转、缩放、增删、重命名——操作完成后（松手静默 80ms，偏好可调）自动同步到 Blockbench。
-5. **Blender 原生功能同步（旧 Empty 体系）**：在 Blender 里给 cube 展 UV（UV 编辑器）或指定材质（材质属性面板）→ 同步后 Blockbench 对应面的 UV 与纹理名跟随；按 H 隐藏对象 → Blockbench 里该 cube 变为不可见；选中 mesh 在 N 面板设 inflate（外扩像素数，做盔甲层/外套层）→ Blockbench 生效。**这些基于旧 serializer 的编辑检测；mcblend/armature 场景（拉取导入的模型）下 UV/材质/可见性编辑检测待迁移**——serialize_mc 读 jsonimport 存的原始值（uv/texture 透传、`visibility` 恒 True），Blender 里改 UV/换材质/按 H 隐藏暂不同步。非盒子网格（球/圆柱/细分过的）会按包围盒近似，N 面板「检查模型」会列出这类问题；「吸附像素网格」可一键消除小数尺寸。
+5. **Blender 原生功能同步（旧 Empty 体系）**：在 Blender 里给 cube 展 UV（UV 编辑器）或指定材质（材质属性面板）→ 同步后 Blockbench 对应面的 UV 与纹理名跟随；按 H 隐藏对象 → Blockbench 里该 cube 变为不可见；选中 mesh 在 N 面板设 inflate（外扩像素数，做盔甲层/外套层）→ Blockbench 生效。**这些基于旧 serializer 的编辑检测；mcblend/armature 场景（拉取导入的模型）下 UV/材质/可见性编辑检测待迁移**——serialize_mc 读 jsonimport 存的原始值（uv/texture 透传、`visibility` 恒 True），Blender 里改 UV/换材质/按 H 隐藏暂不同步。非盒子网格（球/圆柱/细分过的）会按包围盒近似；「吸附像素网格」可一键消除小数尺寸。
 6. **动画同步（BL → BB，旧 Empty 体系）**：给 Empty 添加关键帧动画（选中 Empty → 按 I 插入 location/rotation/scale keyframe），开启同步后 Blockbench 出现同名 Animation。**mcblend/armature 场景下动画迁移待做**（拉取导入的 armature 模型暂不推动画）。
 7. **BB → Blender（手动）**：在 Blockbench 中建好/改好工程（增删 cube/bone、改 pivot/UV），**到 Blender 点「同步到 Blender」**拉取导入进当前场景（BB→BL 唯一通道，不再是自动推送）。**语义 = mcblend 式导入**：bone → armature 骨骼、cube → Mesh（armature 骨骼 + keep-transform parenting、SPHERE bone 表示、带纹理的 cube 还原每面 UV 层与材质名，enabled=false 的面跳过，负尺寸面翻转）；**每次拉取新建一套对象，不合并既有对象、不删除**（旧 apply_snapshot 的「按 id 合并、BB 删除的内容同步后删除、只动带 BlockBlend ID 的对象」语义已不用于拉取）。拉取后自动保持在线，Blender 编辑实时同步回 BB（bone/cube id 沿 payload 透传，serialize_mc 输出与拉取一致的 id，BB 端反查不复制）。
 
@@ -110,6 +111,8 @@ Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-b
 导入不卡主进程（2026-08-21）：**拉取/JSON 导入改 modal 分块**——网络拉取与文件解析放后台线程（纯 IO），bpy 构建在主线程按 `GeometryImport.step()` 分块执行（每块 ≤ 数十 ms，timer 驱动），导入期间事件循环持续运转（GUI 探针实测 40+ 次 tick）、视口/面板照常响应、ESC 取消（清理已建对象）、整个导入单步撤销。同日内核优化：`view_layer.update()` 从每对象一次降为阶段级 3 次（keep-transform 下 parenting 不改父矩阵，单次 flush 与逐对象 flush 读到相同值）——**937 cube / 240 bone 导入 53.7s → 1.06s（50×）**。headless 真机逐对象对比：旧实现 / 新同步包装 / 新分块三路输出（world 矩阵、parent、parentinv、顶点、骨骼层级、材质）完全一致。导入期间 `watcher.suspend()` 挂起推送，防半成品同步。自动化测试：Python 332 通过/3 跳过（+26：plan 分块计划、pull modal 流程、suspend 守卫、test_validate 桩修复） + TypeScript 87 全过。
 
 同步错位三根因修复（2026-08-18 同日，用户真机验证）：**cube 的 origin/pivot/size 都是模型坐标**（snapshot.ts 无烘焙发 BB 内部值，实测含 bone 位置）——02fac80「cube 局部坐标」方案用户实测 BB 错位已两次回退（性能优化不得改坐标语义）；importer pivots 直接映射 payload pivot、**不加 bone 偏移**（加了双重 → BL cube 错位、empty 对）；镜像 cube（cat 24 个）Blender dimensions 恒正丢负号 → 记 `blockblend_mirror` 恢复 + bbox 负轴取 max 角；Pull 后 apply 触发防抖回声推全量 → `ack_fingerprint(force=True)` 清 dirty + BL serialize 基线（拉取后静默）。验证（937 cube/240 bone headless）：BL cube location 全局部（0/937 超阈值）、BL serialize vs BB payload origin/size/pivot 数值 0 失配、BB 渲染 0/937 错位、移动 bone serialize 11ms（UV 缓存上限 256→8192，937 cube 全命中）。自动化测试：Python 299 通过/3 跳过 + TypeScript 83 全过。
+
+收尾与手动同步（2026-08-22）：① **cube 反推偏移修复**——jsonimport 的 keep-transform + head−tail 校正会在 cube 的 BONE 空间 location 残留 −tail（恒 0.3，与骨旋转轴无关），serialize_mc 反推 pivot 前补回 `BONE_TAIL_LENGTH`（否则推回 BB 的 pivot/origin 整体偏 −4.8px；真实 Blender 五种旋转 + 嵌套 + 镜像 + inflate 实测全等）。② **移除「检查模型」**（像素不对齐是正常现象非错误，其余提示价值低；`snap_value` 迁入 coord.py，「吸附像素网格」保留）。③ **「推送到 Blockbench」手动按钮**——`watcher.sync_now(manual=True)` 全量整包推送，不等防抖、不依赖同步开关（`_update_ui` 的 enabled 门对 manual 放行，失败不静默）。④ **模式跟随**——BL 进 Pose Mode → BB 切动画模式、回 Object 切编辑模式（0.25s 轮询 + `POST /mode` 控制消息，BB 端 `Modes.options[id].select()`）。自动化测试：Python 310 通过/3 跳过 + TypeScript 89 全过；headless 真机 round-trip 0 差异、手动推送与模式切换端到端通过。
 
 ## 已知限制
 
@@ -180,8 +183,18 @@ node --test --experimental-strip-types *.test.ts
 # 终端 1：起 Node server（mock Blockbench 全局）
 node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 
-# 终端 2：用 Python 序列化器 + client 打它
-.venv/bin/python -c "..."   # 见 blockbench_plugin/e2e_harness.mjs 顶部注释
+# 终端 2：用 Python client 打它。需 Python ≥ 3.10（serializer 用 `X | None`；
+# 仓库 .venv 是 3.9 跑不了，用 Blender 自带解释器）。构造 payload 的参考
+# 见 tests/test_client.py::test_post_payload_reaches_server。
+/Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13 - <<'PY'
+import json, urllib.request
+body = json.dumps({"protocol": "blockblend", "version": 3, "source": "blender",
+                   "scene_id": "m", "scale": 16.0, "bones": [], "cubes": [],
+                   "animations": []}).encode()
+req = urllib.request.Request("http://127.0.0.1:32456/sync", data=body,
+                             headers={"Content-Type": "application/json"})
+print(urllib.request.urlopen(req).read().decode())
+PY
 ```
 
 ## 设计文档

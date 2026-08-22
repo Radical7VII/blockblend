@@ -16,6 +16,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **坐标映射翻 X**（用户 2026-08-04 决策，保定向预览一致）：位置/向量 `[-x, z, y]`；旋转 `(-rad(rx), rad(rz), rad(ry))`，`rotation_mode='XZY'`；size 不翻号。**写 `rotation_euler` 前必须先设 `rotation_mode='XZY'`**（复用路径漏设 → 分量数值对但视觉错乱）。推导见 reverse-sync spec §5、§10.12。
 - **pivot 恒为模型坐标（未旋转绝对，相对模型根）**。Blender 端用**标准 parent**（非 keep-transform）：location = 模型坐标差，子随父移动/旋转（与 BB 一致）。序列化发模型坐标（`_model_position` 递归），**不发世界位置**（父旋转下 BB 沿局部轴移）。见 `serializer._model_position` / reverse-sync spec §10.11。
 - **serialize_mc 编辑检测（2026-08-21，mcblend 体系）**：mcblend 场景 BL→BB 从 Blender 当前状态反推 BB 值（不再只读 jsonimport 存值）——`obj.location`（BONE 空间，相对 bone head）→ cube pivot（`(−x·16, z·16, y·16)`，**相对 bone** 的局部坐标，与 jsonimport `_mc_vec` 互逆）；`obj.rotation_euler` → cube rotation（`(−deg X, deg Z, deg Y)`，**依赖 jsonimport 建的 cube `rotation_mode='XZY'`**——非 XZY 回退存值）；8 顶点 × obj.scale → size/origin（范围每轴 −2·inflate 扣除，负号沿用存值）；`bone.head_local` → bone pivot（绝对模型坐标）；**bone rotation = 父矩阵逆左乘自身（`M_parent⁻¹ @ M_self`）的 'XZY' 欧拉**——BB 端 bone rotation 是**相对父的局部**，直接用 `matrix_local`（世界）反推会让父转 θ、子继承 θ 又被写 θ → 父子叠加持续弯曲（2026-08-21 用户实测「left arm z-18，left fore arm 也被设 z-18」）。**bone/cube id 沿拉取 payload 透传**（loader→jsonimport 存 `id`，serialize_mc 优先读存值 id，缺省按名 hash）。**payload 里所有引用字段都用 id：`bone.parent` 和 `cube.bone` 都是父 bone id**（用名字会让 BB 端 `resolveBone` miss → 全挂 outliner 根，bone 层级平、cube 摘挂 root——`bone.parent` 漏修 2026-08-21 用户实测「所有 bone 到最顶层」）。改 jsonimport 构建数学/坐标翻转必须同步反推公式（`tests/test_serialize_mc.py` round-trip 全等兜底）。
+- **serialize_mc 反推 cube pivot 必须补偿 jsonimport 校正残留（2026-08-22 修）**：jsonimport 的 keep-transform + `correction = Translation(head−tail)` 会在 cube 的 BONE 空间 location 里残留 −tail（bone-local Y，实测恒 −`jsonimport.BONE_TAIL_LENGTH`=0.3，与骨旋转轴无关，五种旋转真机验证）。直接 `_pivot_from_bl(o.location)` 会把 pivot/origin 整体带偏 −0.3×16 = −4.8px（BB 内部 Z）——拉取进 Blender 视觉正常（world 被校正回正确位），只有 BL→BB 反推暴露。反推前必须 `loc[1] + BONE_TAIL_LENGTH`。**改 `nb.tail`/骨骼长度必须同步 jsonimport 常量与 serialize_mc 补偿两处**；`tests/test_serialize_mc.py` 的 `_build_cube` 已模拟该残留（去掉会掩盖真机 bug）。
 - **cube 的 origin/pivot/size 同样是模型坐标（2026-08-18 用户实测定论）**：snapshot.ts 发 `c.from/to/c.origin` 无烘焙（BB 内部值，实测含 bone 位置）。02fac80「cube 局部坐标序列化」方案用户实测 BB 错位已两次回退——**性能优化不得改坐标语义**（局部方案省 cube 重算，但 BB 端把局部当模型 → 双重偏移）。importer `pivots[c] = payload pivot` 直接映射（parenting 转父局部），**绝不加 bone 偏移**（加了双重 → BL cube 错位、empty 对）。测试 `test_child_cube_pivot_is_world_absolute`。
 - **镜像 cube 负号丢失（2026-08-18 修）**：Blender dimensions 恒正，负 size（BB 镜像）重建后符号丢失 → 推回 BB 盒子翻转（cat 24 cube 渲染错位 2.8-3.8px）。importer 记 `blockblend_mirror`（每轴 ±1）→ 序列化恢复 size 负号 + `cube_origin_from_bbox` 负轴取 max 角（from 角在最大端，非镜像取 min）+ `_obj_sig` 含 mirror（防 cube 输出缓存复用旧值）。用户自建对象无属性 → 默认全 +1 不翻转，安全。
 - **父 Empty scale 必须烘进子几何（BB bone 无 scale 字段）**：`_apply_rot_inv` 只反旋转**不除缩放**（`matrix.decompose()` 取旋转四元数逆）。BL 标准 parent 下子世界位置 = 父世界 + S_parent·R·p_local，缩放 empty 时子**位置**随缩放移动；旧实现用完整逆矩阵左上 3x3（S⁻¹·R⁻¹）把父缩放消掉 → pivot 停在原地、只剩尺寸缩放，BB 里 cube 各自沿自己中心缩放（用户实测 2026-08-16 修）。size 走 `obj.dimensions`（已含父缩放），位置必须同口径。改 `_apply_rot_inv` 回退路径等于把 bug 请回来。
@@ -98,13 +99,14 @@ Blender 右手系 Z-up → Blockbench 右手系 Y-up。翻 X（用户 2026-08-04
 ## 常用命令
 
 ```bash
-# Python 测试（335 个：332 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
+# Python 测试（当前 310 通过 / 3 跳过——importer 用例需 bpy，离线跳过；
+# 检查模型移除后计数下降属正常）。
 # 需要 Python ≥ 3.10（代码用 `X | None` 语法；仓库自带 .venv 若是 3.9 会 TypeError）。
 # 本机 macOS 无独立新版 Python 时，用 Blender 自带解释器实测可用：
 #   /Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13 -m pytest tests/
 .venv/bin/python -m pytest tests/
 
-# TS 测试（87 个，无需 Blockbench；index.test 已改为验证「禁用自动推送」）
+# TS 测试（89 个，无需 Blockbench；index.test 已改为验证「禁用自动推送」）
 cd blockbench_plugin && node --test --experimental-strip-types *.test.ts
 
 # 构建 Blockbench 插件 → dist/blockblend.js
@@ -122,6 +124,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 - `POST /sync` — 快照（bones + cubes + animations），Blender 推送，Blockbench 按 id diff。**增量/全量语义 = `deleted` 字段**：存在 = 增量（只 upsert + 删 deleted，不做差集）；缺失 = 全量。BL→BB 自动同步走增量（`to_incremental`，首推/场景切换全量）；payload 可带 `domains` 声明数据域（旧客户端兼容，新客户端恒全量）
 - `POST /sync-reverse` — 增量/全量快照，Blockbench 推送，Blender 本地接收端（receiver.py :32457）按 id 合并；payload 可带 `seq`（单调序号，防乱序/重复）——带 seq 的推送回 200 表示**已应用**（确认语义），500 = 失败/禁用/超时（发送端退避重试）。**2026-08-18 起 BB 不再自动推回，receiver.py 不再启动（代码保留潜在复用）**——该路由/接收端当前不可达
 - `GET /snapshot` — BB 全量快照（手动「同步到 Blender」）；`GET /snapshot?domains=model` 兼容旧客户端
+- `POST /mode` — 模式切换控制消息（2026-08-22，非 SyncPayload、协议版本不变）：body `{"mode": "edit"|"animate"}`，Blender 模式轮询发送；BB 端校验非法 mode 400，旧插件 404（BL 端只记日志不重试）
 - `GET /health` — 健康检查
 - 端口：BB server 32456（可配）；BL receiver 32457（固定）
 - 协议 schema：`protocol/schema.json`
