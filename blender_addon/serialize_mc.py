@@ -28,6 +28,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .jsonimport import BONE_TAIL_LENGTH
+
 BB_ROOT = "bb_root"
 
 
@@ -77,6 +79,9 @@ def _pivot_from_bl(loc: Any) -> List[float]:
 
     导入时 obj.location = _mc_vec(pivot_geo)，pivot_geo = 内部 pivot 翻 X；
     故内部 pivot = (−loc.x·16, loc.z·16, loc.y·16)。
+
+    **注意**：cube 的 loc 含 jsonimport 校正残留（bone-local Y −0.3），调用
+    方（cube 反推）必须先补回 BONE_TAIL_LENGTH；bone 用 head_local 无残留。
     """
     return [-float(loc[0]) * 16.0, float(loc[2]) * 16.0, float(loc[1]) * 16.0]
 
@@ -236,8 +241,16 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
         sv = _as_dict(o.get("blockblend_bb"))
         if not sv:
             continue
-        # 编辑检测：pivot 从 obj.location 反推（BONE 空间，相对 bone head）
-        pivot = _pivot_from_bl(o.location)
+        # 编辑检测：pivot 从 obj.location 反推（BONE 空间，相对 bone head）。
+        # jsonimport 的 keep-transform + head−tail 校正会在 location 残留
+        # −tail（bone-local Y 分量，实测恒 −BONE_TAIL_LENGTH，与骨旋转轴
+        # 无关，2026-08-22 真实 Blender 五种旋转实测）。不补回的话推回 BB
+        # 的 pivot/origin 整体偏移 −0.3×16 = −4.8px（BB Z），cube 在 BB 里
+        # 错位——拉取进 Blender 视觉正常（world 被校正回正确位），只有
+        # BL→BB 反推暴露。与 jsonimport.BONE_TAIL_LENGTH 同源。
+        loc = tuple(float(x) for x in o.location)
+        pivot = _pivot_from_bl(
+            (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2]))
         size_sign = [1 if float(x) >= 0 else -1
                      for x in (sv.get("size") or [0.0, 0.0, 0.0])]
         inflate = float(sv.get("inflate") or 0.0)

@@ -18,7 +18,8 @@ from blender_addon.serialize_mc import (serialize_mc_scene, _pivot_from_bl,
                                         _mat_to_euler_xzy)
 from blender_addon.loader import _flip_origin, _flip_pivot, _flip_rotation
 from blender_addon.jsonimport import (_mc_vec, _mc_set_size_positions,
-                                       _mc_translate_delta)
+                                       _mc_translate_delta,
+                                       BONE_TAIL_LENGTH)
 
 
 # ── fake（模拟 jsonimport 构建后的 Blender 对象）───────────────────
@@ -100,7 +101,13 @@ class _FakeCube:
 
 
 def _build_cube(payload_cube):
-    """payload cube（内部）→ (loc, rotation_euler, verts)（jsonimport 构建）。"""
+    """payload cube（内部）→ (loc, rotation_euler, verts)（jsonimport 构建）。
+
+    loc 模拟真实 Blender 的 BONE-space location：jsonimport 的 keep-transform
+    + head−tail 校正会在 location 残留 −tail（bone-local Y，实测恒 −0.3，
+    与骨旋转轴无关，2026-08-22 真机验证）。serialize_mc 反推 pivot 前补回
+    （BONE_TAIL_LENGTH），round-trip 全等依赖此补偿。
+    """
     origin, size = payload_cube['origin'], payload_cube['size']
     pivot, rot = payload_cube['pivot'], payload_cube['rotation']
     inflate = payload_cube.get('inflate', 0.0)
@@ -108,6 +115,9 @@ def _build_cube(payload_cube):
     pivot_geo = _flip_pivot(pivot)
     rot_geo = _flip_rotation(rot)
     loc = _mc_vec(pivot_geo)
+    # jsonimport _P_CORRECT（T(head−tail)）残留：bone-local Y −0.3
+    from blender_addon.jsonimport import BONE_TAIL_LENGTH
+    loc = (loc[0], loc[1] - BONE_TAIL_LENGTH, loc[2])
     delta = _mc_translate_delta(origin_geo, size, pivot_geo)
     verts = [(np.array(p) + np.array(delta)).tolist()
              for p in _mc_set_size_positions(size, inflate)]
@@ -173,7 +183,10 @@ def test_size_origin_from_verts_roundtrip():
          "rotation": [0, 0, 0], "inflate": 0.0},
     ):
         loc, _e, verts = _build_cube(c)
-        pivot = _pivot_from_bl(loc)
+        # 与 serialize_mc 相同的补偿：location 含 jsonimport 校正残留
+        # （bone-local Y −BONE_TAIL_LENGTH），反推前补回
+        pivot = _pivot_from_bl(
+            (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2]))
         sign = [1 if x >= 0 else -1 for x in c["size"]]
         size, origin = _size_origin_from_verts(verts, (1, 1, 1), pivot,
                                                sign, c["inflate"])

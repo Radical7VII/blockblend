@@ -29,6 +29,13 @@ import numpy as np
 
 MINECRAFT_SCALE_FACTOR = 16.0
 
+# armature 骨骼长度（edit_bone.head/tail 间隔）。**同步契约**：BONE parent 的
+# cube 经 keep-transform + head−tail 校正后，obj.location 会残留 −tail
+# （bone-local Y，实测恒 −0.3，与骨旋转轴无关）——serialize_mc 反推 pivot 时
+# 必须补回同一长度，否则推回 BB 的 pivot/origin 整体偏移 −0.3×16 = −4.8px
+# （2026-08-22 真实 Blender 实测）。改此值必须同步 serialize_mc。
+BONE_TAIL_LENGTH = 0.3
+
 
 # ── 纯函数（mcblend 原版数学，离线可测）────────────────────────────
 
@@ -405,7 +412,7 @@ class GeometryImport:
             name, empty = item
             nb = self._arm_data.edit_bones.new(name)
             nb.head = (0.0, 0.0, 0.0)
-            nb.tail = (0.0, 0.3, 0.0)
+            nb.tail = (0.0, BONE_TAIL_LENGTH, 0.0)
             nb.matrix = empty.matrix_world
         elif p == self._P_EDIT_PARENTS:
             bname, pname = item
