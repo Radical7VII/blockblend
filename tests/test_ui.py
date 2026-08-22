@@ -188,3 +188,41 @@ def test_inflate_operator_requires_mesh_selection(ui):
 
 def test_inflate_operator_is_registered(ui):
     assert ui.BlockBlendInflateOperator in ui._classes
+
+
+# ── File > Import 菜单（2026-08-23：离线导入不再占 N 面板按钮）────────
+
+
+def test_import_operator_is_registered(ui):
+    """菜单引用的算子必须在 _classes 里（漏注册 → 菜单项点了报
+    "operator not found"）。"""
+    assert ui.BlockBlendImportJsonOperator in ui._classes
+
+
+def test_panel_is_registered(ui):
+    """N 面板必须注册（回归 2026-08-23：改动 _classes 时 fuzzy 匹配把
+    BlockBlendPanel 吞掉 → 整个面板消失）。"""
+    assert ui.BlockBlendPanel in ui._classes
+
+
+def test_menu_func_import_adds_operator(ui):
+    """File > Import 菜单回调：只注册 blockblend.import_json 一个项。"""
+    layout = mock.MagicMock()
+    ui.menu_func_import(types.SimpleNamespace(layout=layout), None)
+    layout.operator.assert_called_once_with(
+        "blockblend.import_json", text="BlockBlend (.bbmodel / .json)",
+        icon='FILE_FOLDER')
+
+
+def test_register_attaches_file_import_menu(ui):
+    """register() 挂菜单回调到 File > Import，unregister() 摘除（配对）。"""
+    appended, removed = [], []
+    menu_cls = mock.MagicMock()
+    menu_cls.append.side_effect = lambda f: appended.append(f)
+    menu_cls.remove.side_effect = lambda f: removed.append(f)
+    with mock.patch.object(ui.bpy.types, "TOPBAR_MT_file_import", menu_cls,
+                           create=True):
+        ui.register()
+        ui.unregister()
+    assert ui.menu_func_import in appended, "register 必须挂菜单回调"
+    assert ui.menu_func_import in removed, "unregister 必须摘除（防重复）"

@@ -203,9 +203,8 @@ class BlockBlendPanel(bpy.types.Panel):
         row.operator("blockblend.pull", text="同步到 Blender", icon='IMPORT')
         row.operator("blockblend.push", text="推送到 Blockbench", icon='EXPORT')
 
-        # 离线导入：选择 .bbmodel / Bedrock geometry json 文件导入（不连 BB）
-        row = layout.row(align=True)
-        row.operator("blockblend.import_json", text="导入 JSON 模型", icon='FILE_FOLDER')
+        # 离线导入（.bbmodel / Bedrock geometry json）在 File > Import 菜单
+        #（2026-08-23 起不再占面板按钮，见 menu_func_import）
 
         # 连接：端口在偏好设置
         # 动画时间映射：帧号直映（默认）/ 时间归一化
@@ -374,7 +373,9 @@ class BlockBlendImportJsonOperator(_ChunkedImportMixin, bpy.types.Operator):
     bl_label = "导入 JSON 模型"
     bl_description = ("从 .bbmodel / Bedrock geometry json 导入模型到 Blender"
                       "（离线纯导入，不开启实时同步；跟 mcblend 一致：keep-transform"
-                      " + armature 骨骼）。modal 分块导入：UI 不卡死，ESC 取消")
+                      " + armature 骨骼）。modal 分块导入：UI 不卡死，ESC 取消。"
+                      "入口：File > Import > BlockBlend（2026-08-23 起，不再在"
+                      " N 面板）")
     # UNDO：modal 算子完成时 Blender 自动推一个撤销步（整个导入一步撤回）
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -509,15 +510,36 @@ _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendPushOperator,
             BlockBlendImportJsonOperator,
             BlockBlendSnapOperator,
-            BlockBlendInflateOperator, BlockBlendPanel)
+            BlockBlendInflateOperator,
+            BlockBlendPanel)
+
+
+def menu_func_import(self, context):
+    """File > Import 菜单入口（2026-08-23 起：离线导入不占 N 面板按钮）。
+
+    与面板「同步到 Blender」共用同一构建路径（_ChunkedImportMixin +
+    jsonimport，modal 分块 + 单步撤销），仅入口不同。
+    """
+    self.layout.operator(
+        "blockblend.import_json",
+        text="BlockBlend (.bbmodel / .json)",
+        icon='FILE_FOLDER')
 
 
 def register():
     for c in _classes:
         bpy.utils.register_class(c)
+    # File > Import 菜单挂载。Blender 对同一回调重复 append 不判重，依赖
+    # register/unregister 配对（addon 启用/禁用/重载都成对调用）。
+    bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
 
 
 def unregister():
+    try:
+        bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+    except (ValueError, AttributeError):
+        # 未挂载过（异常禁用路径）/ 环境无该菜单类型：忽略
+        pass
     for c in reversed(_classes):
         try:
             bpy.utils.unregister_class(c)
