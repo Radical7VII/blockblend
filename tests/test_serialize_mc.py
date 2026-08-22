@@ -443,3 +443,77 @@ def test_serialize_mc_rotation_mode_not_xzy_falls_back():
             "Arm": {"pivot": [0, 0, 0], "rotation": [0, 0, 0]}}}),
         [cube]), 16.0)
     assert out["cubes"][0]["rotation"] == [0, 0, 0]
+
+
+def test_serialize_mc_cube_reparent_roundtrip():
+    """BB 重挂 cube 到另一 bone → 拉取 → 推回：bone 换新父 id、局部值原样。
+
+    BB 端拖拽重挂（moveOutlinerSelectionTo 的 adjust_position 补偿）后，
+    payload cube 的 pivot/origin/rotation 已是**新父 bone 空间**的值（世界
+    姿态不变，仅表示换父）。BL 端 jsonimport 按新父构建（parent_bone = 新父
+    名），serialize_mc 读 parent_bone 反推——必须原样回到新父空间
+    （bone = 新父 id、pivot 等与新父下构建互逆），BB 端 diff 才判定「无
+    变化」。否则「BB 重挂 → 拉取 → 推回」每轮都因换父表示被当更新重写，
+    重挂后任何 BL 编辑都会把 cube 在新旧父之间来回拖（D1 F1.3 对账）。
+    """
+    # BB 重挂后的 payload：cube 从 b1（Arm）换到 b2（Leg），值是 Leg 空间
+    reparented = {"id": "c1", "name": "Hand", "bone": "b2",
+                  "origin": [5, -3, 2], "size": [4, 4, 4],
+                  "pivot": [7, -1, 4], "rotation": [-5, 12, 3],
+                  "inflate": 0.0, "uv": None, "texture_size": None}
+    # jsonimport 构建：parent_bone 是 bone **名**（不是 payload id）
+    loc, e, verts = _build_cube(reparented)
+    cube = _FakeCube("Hand", "Leg", dict(reparented), loc, e, verts)
+    out = serialize_mc_scene(_scene(_FakeArm(
+        bones=[_FakeBone("Leg")],
+        stored={"blockblend_bb_bones": {
+            "Leg": {"id": "b2", "pivot": [0, 4, 0],
+                    "rotation": [0, 0, -10]}}}),
+        [cube]), 16.0)
+    oc = out["cubes"][0]
+    assert oc["bone"] == "b2", \
+        f"重挂后 cube.bone 必须是新父 id（resolveBone 按 id 解析）: {oc['bone']}"
+    for key in ("origin", "size", "pivot", "rotation"):
+        got, want = oc[key], reparented[key]
+        assert all(abs(got[i] - want[i]) < 1e-6 for i in range(3)), \
+            f"重挂后 {key} 必须原样（新父空间）: {got} != {want}"
+
+
+def test_serialize_mc_bone_reparent_roundtrip():
+    """BB 重挂 bone 到另一父 → 拉取 → 推回：parent 是新父 id、rotation 相对新父。
+
+    Leg 从 Arm 下重挂到 Torso 下（BB moveOutlinerSelectionTo 补偿：世界姿态
+    不变、rotation 改为相对 Torso）。BL 端 edit_bone.matrix = empty.matrix_world
+    （world 含新父旋转），反推必须用**新父**矩阵逆左乘（M_torso⁻¹ @ M_self）
+    恢复 Leg 自身局部旋转——用旧父/世界矩阵会把 Torso 的 −5° 当成 Leg 的
+    旋转写回，BB 端父子叠加持续弯曲（2026-08-21「left arm z-18」同源 bug 的
+    reparent 变体，D1 F1.3）。
+    """
+    arm_rot = [0, 15, 0]
+    torso_rot = [0, -5, 0]
+    leg_rot = [0, 0, 10]
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": arm_rot})
+    torso_head, torso_m = _build_bone({"pivot": [0, 12, 0],
+                                       "rotation": torso_rot})
+    leg_head, leg_m = _build_bone({"pivot": [0, 4, 0], "rotation": leg_rot})
+    # 真实 jsonimport：edit_bone.matrix = empty.matrix_world → world 含新父旋转
+    leg_world = torso_m @ leg_m
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m),
+               _FakeBone("Torso", None, head=torso_head, matrix=torso_m),
+               _FakeBone("Leg", _FakeBone("Torso"), head=leg_head,
+                         matrix=leg_world)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": arm_rot},
+            "Torso": {"id": "b3", "pivot": [0, 12, 0], "rotation": torso_rot},
+            "Leg": {"id": "b2", "pivot": [0, 4, 0], "rotation": leg_rot}}})
+    out = serialize_mc_scene({"objects": [arm], "name": "x"}, 16.0)
+    ob = {b["name"]: b for b in out["bones"]}
+    assert ob["Leg"]["parent"] == "b3", \
+        f"重挂后 bone parent 必须是新父 id: {ob['Leg']['parent']}"
+    got = ob["Leg"]["rotation"]
+    assert all(abs(got[i] - leg_rot[i]) < 1e-6 for i in range(3)), \
+        f"Leg rotation 必须相对新父 Torso（不被 −5° 污染）: {got}"
+    got_p = ob["Leg"]["pivot"]
+    assert all(abs(got_p[i] - [0, 4, 0][i]) < 1e-6 for i in range(3)), \
+        f"bone pivot 是绝对模型坐标，重挂不变: {got_p}"

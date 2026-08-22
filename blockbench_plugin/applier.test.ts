@@ -653,6 +653,36 @@ test('bone 换父（复用路径）→ BB Group 重挂新父，不留在旧父�
   assert.equal(b1.parent, b2, 'b1 应重挂到 b2 下');
 });
 
+test('cube 换父（更新路径）→ BB Cube 重挂新 bone，origin/pivot 应用新值', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const full = fullPayload(); full.scene_id = 'cube-reparent-test';
+  applier.apply(full);
+  assert.equal(cubes.size, 2);
+  const c1 = applier.cubeNodes['c1'];
+  const b1 = applier.boneNodes['b1'];
+  const b2 = applier.boneNodes['b2'];
+  assert.ok(c1 && b1 && b2, 'cube 与两个 bone 都应存在');
+  assert.equal(c1.parent, b1, '初始 c1 挂在 b1');
+
+  // 增量：c1 换父到 b2（b2 未变化不在 payload）——pivot/origin 已是 b2 空间
+  // 值（BL 端标准 parent 重挂后发新父空间局部坐标），BB 端直接应用不用补偿
+  const inc = fullPayload(); inc.scene_id = 'cube-reparent-test';
+  inc.cubes = [{
+    id: 'c1', name: 'C', bone: 'b2', origin: [5, 5, 5], size: [2, 2, 2],
+    pivot: [6, 6, 6], rotation: [10, 0, 0], inflate: 0,
+  }];
+  inc.bones = [{ id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] }];
+  inc.deleted = [];
+  const r = applier.apply(inc);
+  assert.equal(r.ok, true);
+  assert.equal(c1.parent, b2, 'c1 应重挂到 b2 下（不留在旧父）');
+  assert.deepEqual(c1.from, [5, 5, 5], 'from = 新 origin');
+  assert.deepEqual(c1.to, [7, 7, 7], 'to = origin + size');
+  assert.deepEqual(c1.origin, [6, 6, 6], 'pivot 应用新父空间值');
+  assert.deepEqual(c1.rotation, [10, 0, 0], 'rotation 应用新父空间值');
+  assert.equal(cubes.size, 2, '复用更新路径，不复制新 cube');
+});
+
 test('增量动画：只有 deleted 里的动画被删，未发送动画保留', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
   resetAnimMocks();

@@ -65,10 +65,13 @@
 - 依据：`OutlinerElement.fromSave` 按 `types[obj.type]` 查构造器、未知回退 Cube（01 §4.2、06 §8.8）；同步工具应跳过未知类型。
 - 设计决策：跳过是安全的——未知类型不参与几何，跳过不会破坏可同步子集；报错会阻塞整次拉取。
 
-#### F1.3 层级树同步 [已实现]
+#### F1.3 层级树同步与 reparent 对账 [已实现]
 
 - BL→BB：bone 树按 parent id 重建（`addTo(parent)` / `addTo('root')`）；BB→BL：outliner 树按 uuid 引用重挂（对应 06 §5.2 step 10 `Outliner.loadJSON`）。
-- **reparent 补偿（[待做] 完整复刻）**：BB 端拖拽重挂父子时 `moveOutlinerSelectionTo(adjust_position)` 用父 matrixWorld 逆 × 旧父 matrixWorld 反解 position/quaternion 补偿本地坐标（09 §6.2）；BL 端标准 parent 天然对应该语义（02 §3）。Blender 里 reparent 已有矩阵烘焙（`_apply_rot_inv` 左乘），但**跨端 reparent 补偿**（BB 重挂后 BL 侧对账）需在快照 diff 中按世界姿态对齐——现状 BL 端用局部坐标序列化，BB 重挂会改变局部值但世界姿态不变，diff 可能误判为「更新」→ 触发全量重推。设计：diff 时对 reparent 引起的局部坐标变化按「世界姿态不变」判定合并（利用 02 §3.1 世界矩阵链做姿态比较）。
+- **BL→BB reparent**：Blender 标准 parent（非 keep-transform）重挂后世界姿态不变、局部坐标变为新父空间值；BL 发新父空间的 pivot/origin/rotation + 新 parent，BB 端 `updateCube`/`applyBones` **无条件校正挂载**（`g.parent !== target` → `addTo(target)`），局部值已在目标空间故**无需 BB 侧补偿**（2026-08-13/08-23 已测：bone 换父复用路径、cube 换父更新路径）。
+- **BB→BL reparent（对账）**：BB 端拖拽重挂（`moveOutlinerSelectionTo(adjust_position)`，09 §6.2）补偿后，payload 局部值已是新父空间；BL 拉取（jsonimport 按新父构建）→ 编辑 → 推回（serialize_mc 从新父空间反推）必须**原样回到新父空间**，BB diff 才判定无变化。2026-08-23 补 cube/bone 换父 round-trip 测试锁定（`test_serialize_mc_cube_reparent_roundtrip` / `test_serialize_mc_bone_reparent_roundtrip`：bone rotation 用**新父**矩阵逆左乘 `M_parent⁻¹ @ M_self`，不被新父旋转污染）。
+- **拉取后基线**：`ack_fingerprint(payload, force=True)` 用拉取后 BL 序列化覆盖基线 → 拉取→编辑→推回静默（无 diff 噪声）。
+- **LWW 边界（明确不做世界姿态比较）**：BB 重挂后 BL 未拉取就推送 → BL 的旧父+旧局部值覆盖 BB 重挂（后改者赢，文档化行为）。设计阶段曾考虑「diff 按世界姿态不变判定合并」——**已否决**：BL 标准 parent 重挂同样世界姿态不变，payload 无法区分「BB 重挂、BL 陈旧」与「BL 合法重挂」，姿态比较会把 BL 端合法 reparent 一并吞掉。
 
 #### F1.4 Property 驱动序列化边界 [已实现]
 
