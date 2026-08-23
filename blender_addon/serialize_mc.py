@@ -168,6 +168,74 @@ def _size_origin_from_verts(verts: List[Any], scale: Any,
     return size, origin
 
 
+def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
+                       centered_grid: bool):
+    """已同步 bone 的几何反推 + 动画 rest 基准（2026-08-23 提取，共用）。
+
+    返回 (bones, bone_id_by_name, rest_pivot, rest_rot)：
+    - bones：含 bb_root 的全部已同步 bone payload（pivot/rotation 反推，
+      parent 引用由调用方补充）；
+    - bone_id_by_name：bone 名 → 稳定 id（拉取透传/名字哈希）；
+    - rest_pivot/rest_rot：动画 keyframe delta 与 pose 预览的静态基准
+      （matrix_local/head_local，与几何同源）。
+
+    rotation 反推是**相对父**的局部旋转（BB 端 bone rotation 局部语义）——
+    用父矩阵逆左乘自身（M_parent⁻¹ @ M_self）消掉父旋转；直接用世界旋转
+    会让父转 θ、子继承 θ 又被写 θ → BB 端叠成 2θ 持续弯曲（用户实测
+    「left arm z-18，left fore arm 也被设 z-18」2026-08-21）。
+    """
+    bones: List[Dict[str, Any]] = [{
+        "id": BB_ROOT, "name": BB_ROOT, "parent": None,
+        "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
+    }]
+    # bone 稳定 id：jsonimport 存的 payload id 优先（与 BB 端一致，增量
+    # 推送 cube.bone 引用才能命中），缺省（旧对象/bbmodel 导入）按名 hash。
+    bone_id_by_name: Dict[str, str] = {}
+    # 所有 bone 的 rest 矩阵（含用户自建——作为父引用参与局部旋转计算）
+    bone_matrices: Dict[str, Any] = {}
+    for b in arm.data.bones:
+        sv = _as_dict(stored_bones.get(b.name))
+        if sv:
+            bone_id_by_name[b.name] = (sv.get("id") or _stable_id(b.name, "b"))
+        try:
+            bone_matrices[b.name] = b.matrix_local
+        except Exception:
+            bone_matrices[b.name] = None
+    rest_pivot: Dict[str, List[float]] = {}
+    rest_rot: Dict[str, List[float]] = {}
+    for b in arm.data.bones:
+        sv = _as_dict(stored_bones.get(b.name))
+        if not sv:
+            continue  # 用户自建骨骼（无存值）不参与同步
+        pivot = [float(x) for x in (sv.get("pivot") or [0.0, 0.0, 0.0])]
+        rotation = [float(x) for x in (sv.get("rotation") or [0.0, 0.0, 0.0])]
+        # 编辑检测：rest bone 位置/方向（object mode 读 head_local/matrix_local）
+        try:
+            head = b.head_local
+            pivot = _pivot_from_bl(head, centered_grid)
+        except Exception:
+            pass
+        try:
+            m_self = bone_matrices.get(b.name)
+            if m_self is None:
+                raise ValueError("no bone matrix")
+            m_parent = (bone_matrices.get(b.parent.name)
+                        if b.parent is not None else None)
+            rel = m_self if m_parent is None else (
+                _mat_inv(m_parent) @ m_self)
+            if rel is None:
+                raise ValueError("no parent inverse")
+            e = _mat_to_euler_xzy(rel)
+            if e is not None:
+                rotation = _rotation_from_euler_xzy(e)
+        except Exception:
+            pass
+        # 动画 rest（阶段 3）与 pose 预览基准：最终 pivot/rotation
+        rest_pivot[b.name] = pivot
+        rest_rot[b.name] = rotation
+    return bones, bone_id_by_name, rest_pivot, rest_rot
+
+
 # ── 动画（阶段 3：pose bone，2026-08-23）────────────────────────────
 #
 # mcblend 场景的动画挂 armature：action 的 fcurve data_path 是
@@ -468,62 +536,16 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
     #（Bedrock 等），不偏移（旧行为）。
     centered_grid = bool(arm.get("blockblend_centered_grid", True))
 
-    bones: List[Dict[str, Any]] = [{
-        "id": BB_ROOT, "name": BB_ROOT, "parent": None,
-        "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
-    }]
-    # bone 稳定 id：jsonimport 存的 payload id 优先（与 BB 端一致，增量
-    # 推送 cube.bone 引用才能命中），缺省（旧对象/bbmodel 导入）按名 hash。
-    bone_id_by_name: Dict[str, str] = {}
-    # 所有 bone 的 rest 矩阵（含用户自建——作为父引用参与局部旋转计算）
-    bone_matrices: Dict[str, Any] = {}
-    # 动画 rest pose（阶段 3）：已同步 bone 的静态 pivot/rotation，供
-    # _serialize_pose_animations 算 keyframe delta（与几何同源）
-    rest_pivot: Dict[str, List[float]] = {}
-    rest_rot: Dict[str, List[float]] = {}
-    for b in arm.data.bones:
-        sv = _as_dict(stored_bones.get(b.name))
-        if sv:
-            bone_id_by_name[b.name] = (sv.get("id") or _stable_id(b.name, "b"))
-        try:
-            bone_matrices[b.name] = b.matrix_local
-        except Exception:
-            bone_matrices[b.name] = None
+    bones, bone_id_by_name, rest_pivot, rest_rot = _collect_bone_rest(
+        arm, stored_bones, centered_grid)
+    # 几何 bone 反推（_collect_bone_rest 已算 pivot/rotation 与动画 rest）
+    # 补充 parent 引用：parent 必须是 bone **id**（BB 端 resolveBone 按 id
+    # 解析）——用名字会让所有父引用 miss → 全挂到 outliner 根（用户实测
+    # 2026-08-21「所有 bone 到最顶层」）。与 cube.bone 同规则。
     for b in arm.data.bones:
         sv = _as_dict(stored_bones.get(b.name))
         if not sv:
             continue  # 用户自建骨骼（无存值）不参与同步
-        pivot = [float(x) for x in (sv.get("pivot") or [0.0, 0.0, 0.0])]
-        rotation = [float(x) for x in (sv.get("rotation") or [0.0, 0.0, 0.0])]
-        # 编辑检测：rest bone 位置/方向（object mode 读 head_local/matrix_local）。
-        # rotation 是**相对父**的局部旋转（BB 端 bone rotation 局部语义）——
-        # 用父矩阵逆左乘自身（M_parent⁻¹ @ M_self）消掉父旋转；直接用世界
-        # 旋转会让父转 θ、子继承 θ 又被写 θ → BB 端叠成 2θ 持续弯曲
-        # （用户实测「left arm z-18，left fore arm 也被设 z-18」2026-08-21）。
-        try:
-            head = b.head_local
-            pivot = _pivot_from_bl(head, centered_grid)
-        except Exception:
-            pass
-        try:
-            m_self = bone_matrices.get(b.name)
-            if m_self is None:
-                raise ValueError("no bone matrix")
-            m_parent = (bone_matrices.get(b.parent.name)
-                        if b.parent is not None else None)
-            rel = m_self if m_parent is None else (
-                _mat_inv(m_parent) @ m_self)
-            if rel is None:
-                raise ValueError("no parent inverse")
-            e = _mat_to_euler_xzy(rel)
-            if e is not None:
-                rotation = _rotation_from_euler_xzy(e)
-        except Exception:
-            pass
-        # 动画 rest pose（阶段 3）：最终 pivot/rotation 就是 keyframe delta
-        # 的基准（静态姿态，BB 端 fix 对应物）
-        rest_pivot[b.name] = pivot
-        rest_rot[b.name] = rotation
         bones.append({
             "id": bone_id_by_name[b.name],
             "name": b.name,
@@ -532,8 +554,8 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
             # 2026-08-21「所有 bone 到最顶层」）。与 cube.bone 同规则。
             "parent": (bone_id_by_name.get(b.parent.name, BB_ROOT)
                        if b.parent else BB_ROOT),
-            "pivot": pivot,
-            "rotation": rotation,
+            "pivot": rest_pivot[b.name],
+            "rotation": rest_rot[b.name],
         })
 
     cubes: List[Dict[str, Any]] = []
@@ -615,3 +637,50 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
     if return_ignored:
         return payload, ignored_mesh
     return payload
+
+
+def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str, Any]]:
+    """当前帧 pose delta（BL Pose Mode 操作同步，2026-08-23）。
+
+    所有已同步 bone 的当前 pose 相对 rest 的 delta（rotation/position/scale），
+    **不依赖 action/keyframe**——不插帧的摆动也能同步（BB 端纯预览不落
+    数据，见设计文档 D3 pose 预览）。返回 {frame, time, bones: {id: {...}}}；
+    无 armature / 无已同步 bone 时返回 None。
+
+    time 按 frame 模式换算（BL 当前帧驱动，用户决策 2026-08-23）：
+    time = max(frame − frame_start, 0)/fps，BB 端把播放头设到此时间。
+    """
+    if isinstance(scene, dict):
+        objects = scene["objects"]
+    else:
+        objects = getattr(scene, "objects", [])
+    armatures = [o for o in objects if getattr(o, "type", None) == 'ARMATURE']
+    if not armatures:
+        return None
+    arm = armatures[0]
+    stored_bones = _as_dict(arm.get("blockblend_bb_bones")) or {}
+    centered_grid = bool(arm.get("blockblend_centered_grid", True))
+    _, bone_id_by_name, rest_pivot, rest_rot = _collect_bone_rest(
+        arm, stored_bones, centered_grid)
+    bones_out: Dict[str, Any] = {}
+    for bname, bid in bone_id_by_name.items():
+        try:
+            pb = arm.pose.bones[bname]
+        except (KeyError, AttributeError):
+            continue
+        bones_out[bid] = {
+            "rotation": _pose_rotation_delta(pb, rest_rot, bname),
+            "position": _pose_position_delta(pb, rest_pivot, bname,
+                                             centered_grid),
+            "scale": _pose_scale_delta(pb),
+        }
+    if not bones_out:
+        return None
+    frame = float(getattr(scene, "frame_current", 1) or 1)
+    fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
+    frame_start = float(getattr(scene, "frame_start", 1) or 1)
+    return {
+        "frame": frame,
+        "time": round(max(frame - frame_start, 0.0) / fps, 4),
+        "bones": bones_out,
+    }

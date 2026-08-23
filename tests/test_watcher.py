@@ -969,6 +969,24 @@ def test_frame_range_change_marks_anim_dirty(fake_bpy):
     md.assert_called_once()
 
 
+def test_is_pose_event_detects_pose_movement(fake_bpy):
+    """_is_pose_event：Pose Mode 的 ARMATURE 事件 → True（pose 预览触发）。
+
+    2026-08-23（BL Pose 操作同步）：不插帧的骨骼移动发 ARMATURE 事件；
+    Edit Mode 改骨骼结构也是 ARMATURE 事件，但 mode 非 POSE → 不算 pose。
+    """
+    from blender_addon import watcher
+    dg = mock.MagicMock()
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'):
+        dg.updates = [mock.MagicMock(id=mock.MagicMock(type='ARMATURE'))]
+        assert watcher._is_pose_event(dg) is True, "Pose Mode 骨骼移动必须识别"
+        dg.updates = [mock.MagicMock(id=mock.MagicMock(type='MESH'))]
+        assert watcher._is_pose_event(dg) is False, "MESH 事件不算 pose"
+    with mock.patch.object(watcher.bpy.context, "mode", 'OBJECT'):
+        dg.updates = [mock.MagicMock(id=mock.MagicMock(type='ARMATURE'))]
+        assert watcher._is_pose_event(dg) is False, "非 Pose Mode 的 ARMATURE 不算"
+
+
 def test_serialize_passes_anim_dirty_and_clears(fake_bpy):
     """_serialize 走 mcblend 序列化器（serialize_mc_scene），成功后清脏。"""
     from blender_addon import watcher

@@ -1,6 +1,6 @@
 /// <reference types="three" />
 /// <reference types="blockbench-types" />
-import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, KeyframePayload, Diff } from './types.ts';
+import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, KeyframePayload, Diff, PosePayload, PoseBone } from './types.ts';
 import { computeDiff, snapshotIndex, type SnapshotIndex } from './diff.ts';
 import { dbg, fmt, maxCubes } from './log.ts';
 
@@ -37,6 +37,39 @@ class Applier {
   // localStorage 全表合并缓存(惰性)。getXxx 反查用:拉取序列化路径不经 apply,
   // 重启后首次拉取也必须能恢复绑定,故不依赖 scene 上下文,按 node.uuid 全表查。
   private persisted: IdMap | null = null;
+
+  // 外部 pose 预览（2026-08-23，BL Pose Mode 操作同步）：纯预览不写
+  // keyframe。键 = bone Group.uuid（渲染钩子按 animator.group 反查）。
+  private externalPose: Record<string, PoseBone> | null = null;
+
+  // 渲染钩子查询：bone Group → BL 外部 pose delta（无则 undefined）。
+  // 动画模式每帧 displayFrame 后调用（installPosePreviewHook 安装）。
+  externalPoseForGroup(group: Group): PoseBone | undefined {
+    return this.externalPose?.[group.uuid];
+  }
+
+  // BL Pose 预览应用（2026-08-23）：播放头跟随 BL 当前帧 + 存外部 pose。
+  // 控制消息语义（同 /mode）：失败只记日志不重试；BL 持续发 pose 才持续显示。
+  applyPose(pose: PosePayload): { ok: boolean; error?: string } {
+    try {
+      // 播放头跟随 BL 当前帧（用户决策 2026-08-23：BL 当前帧驱动）
+      if (typeof Timeline !== 'undefined' && typeof pose.time === 'number') {
+        Timeline.time = pose.time;
+      }
+      // 只保留已同步 bone 的通道（resolveBone 三级回退，与动画同链）
+      const resolved: Record<string, PoseBone> = {};
+      const uuidBones = this.indexUuidBones();
+      for (const id of Object.keys(pose.bones ?? {})) {
+        const g = this.resolveBone(id, uuidBones);
+        if (g) resolved[g.uuid] = pose.bones[id];
+      }
+      this.externalPose = resolved;
+      return { ok: true };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return { ok: false, error: msg };
+    }
+  }
 
   // 反向同步反查映射:BB 对象 → Blender 上次推送的 payload id(snapshot 序列化用)
   // 内存表会话内最新;miss 时回退 localStorage 持久化绑定(跨会话)
@@ -603,6 +636,51 @@ class Applier {
       });
     }
   }
+}
+
+// 动画模式渲染钩子（2026-08-23，BL Pose 操作同步）：BoneAnimator.displayFrame
+// 每帧把动画插值应用到 bone mesh 后，若存在 BL 外部 pose 预览 → 覆盖显示
+//（纯预览，**不写 keyframe 数据**）。被下一帧 Timeline.loop 的 showDefaultPose
+// 复位——预览是瞬时的，BL 持续发 pose 才持续显示；动画播放时覆盖的是当前
+// 播放帧的插值结果，播放头由 BL 帧驱动（applyPose 设 Timeline.time）。
+// 侵入式原型 patch：一次性安装（_blockblend_pose_hooked 防重复），插件重载
+// 时原型随模块重载重建，无需卸载。真机验证：animation 模式 preview 循环
+// 每帧调用 displayFrame，覆盖后 bone 显示 BL 姿势。
+export function installPosePreviewHook(): void {
+  if (typeof BoneAnimator === 'undefined'
+      || (BoneAnimator.prototype as any)._blockblend_pose_hooked) return;
+  const orig = BoneAnimator.prototype.displayFrame;
+  if (typeof orig !== 'function') return;
+  (BoneAnimator.prototype as any)._blockblend_pose_hooked = true;
+  const DEG = Math.PI / 180;
+  BoneAnimator.prototype.displayFrame = function (this: BoneAnimator, multiplier: number) {
+    orig.call(this, multiplier);
+    const group = (this as any).group as Group | undefined;
+    if (!group) return;
+    const ext = applier.externalPoseForGroup(group);
+    if (!ext) return;
+    const mesh = group.mesh;
+    if (!mesh) return;
+    if (ext.rotation) {
+      const fix = (mesh as any).fix_rotation;
+      mesh.rotation.set(
+        (fix ? fix.x : 0) + ext.rotation[0] * DEG,
+        (fix ? fix.y : 0) + ext.rotation[1] * DEG,
+        (fix ? fix.z : 0) + ext.rotation[2] * DEG,
+      );
+    }
+    if (ext.position) {
+      const fix = (mesh as any).fix_position;
+      mesh.position.set(
+        (fix ? fix.x : 0) + ext.position[0],
+        (fix ? fix.y : 0) + ext.position[1],
+        (fix ? fix.z : 0) + ext.position[2],
+      );
+    }
+    if (ext.scale) {
+      mesh.scale.set(ext.scale[0], ext.scale[1], ext.scale[2]);
+    }
+  };
 }
 
 export const applier = new Applier();

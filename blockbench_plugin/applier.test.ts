@@ -683,6 +683,53 @@ test('cube 换父（更新路径）→ BB Cube 重挂新 bone，origin/pivot 应
   assert.equal(cubes.size, 2, '复用更新路径，不复制新 cube');
 });
 
+test('applyPose：播放头跟随 BL 帧 + 存外部 pose（resolveBone 过滤）', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const full = fullPayload(); full.scene_id = 'pose-test';
+  applier.apply(full);
+  const savedTimeline = (globalThis as any).Timeline;
+  (globalThis as any).Timeline = { time: 0 };
+  try {
+    const r = applier.applyPose({
+      frame: 30, time: 1.25,
+      bones: {
+        b1: { rotation: [0, 10, 0], position: [0, 0, 0], scale: [1, 1, 1] },
+        no_such_bone: { rotation: [0, 0, 0], position: [0, 0, 0], scale: [1, 1, 1] },
+      },
+    });
+    assert.equal(r.ok, true);
+    assert.equal((globalThis as any).Timeline.time, 1.25,
+      '播放头跟随 BL 当前帧（用户决策 2026-08-23）');
+    const b1 = applier.boneNodes['b1'];
+    assert.ok(b1, 'b1 已建');
+    const ext = applier.externalPoseForGroup(b1);
+    assert.deepEqual(ext?.rotation, [0, 10, 0], '外部 pose 按 bone 存储');
+    // 不存在的 bone 被 resolveBone 过滤：externalPose 只含 b1
+    const b2 = applier.boneNodes['b2'];
+    assert.equal(applier.externalPoseForGroup(b2), undefined,
+      '未发送的 bone 无外部 pose');
+  } finally {
+    (globalThis as any).Timeline = savedTimeline;
+  }
+});
+
+test('applyPose 非法 bone 不报错（resolveBone 三级回退 miss 跳过）', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const savedTimeline = (globalThis as any).Timeline;
+  (globalThis as any).Timeline = { time: 0 };
+  try {
+    // 无工程：resolveBone 全部 miss → 空 externalPose，仍 ok（控制消息可丢）
+    const r = applier.applyPose({
+      frame: 1, time: 0,
+      bones: { x: { rotation: [0, 0, 0], position: [0, 0, 0], scale: [1, 1, 1] } },
+    });
+    assert.equal(r.ok, true);
+    assert.equal((globalThis as any).Timeline.time, 0);
+  } finally {
+    (globalThis as any).Timeline = savedTimeline;
+  }
+});
+
 test('增量动画：只有 deleted 里的动画被删，未发送动画保留', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
   resetAnimMocks();

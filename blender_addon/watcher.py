@@ -277,6 +277,84 @@ def resume() -> None:
         _suspend_depth -= 1
 
 
+# ── 动画模式操作同步（BL Pose 预览，2026-08-23）─────────────────────
+# BL Pose Mode 移动骨骼（**不插帧**）→ POST /pose → BB 动画模式纯预览
+# 当前帧姿势（不落 keyframe）。与动画同步（F3，插帧后 keyframe）互补：
+# 插帧走 /sync 的 fcurve 采样；不插帧的摆动走本通道。
+_POSE_DEBOUNCE_MS = 50
+_pose_timer = None
+_pose_dirty = False
+
+
+def _is_pose_event(depsgraph) -> bool:
+    """depsgraph 是否有 pose 变化（Pose Mode 的 ARMATURE 事件）。
+
+    Pose Mode 移动/旋转骨骼（含不插帧）产生 ARMATURE 对象事件；Edit Mode
+    改骨骼结构也是 ARMATURE 事件，但 mode 是 EDIT 而非 POSE → 不算 pose。
+    """
+    if _current_bb_mode() != 'animate':
+        return False
+    try:
+        for upd in depsgraph.updates:
+            if getattr(upd.id, "type", None) == 'ARMATURE':
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _mark_pose_dirty() -> None:
+    """pose 变化 → 重置 50ms 防抖（操作完成粒度，同几何）。"""
+    global _pose_timer, _pose_dirty
+    _pose_dirty = True
+    if _pose_timer is not None:
+        try:
+            bpy.app.timers.unregister(_pose_timer)
+        except ValueError:
+            pass
+    _pose_timer = bpy.app.timers.register(
+        _on_pose_timer, first_interval=_POSE_DEBOUNCE_MS / 1000.0)
+
+
+def _on_pose_timer():
+    """防抖到期：序列化当前帧 pose delta → POST /pose（fire-and-forget）。
+
+    控制消息语义（同 /mode）：失败只记日志不重试，下次 pose 变化重发。
+    enabled=False / 挂起 / 非 Pose Mode 时空转（停止后不拽 BB 姿势）。
+    """
+    global _pose_timer, _pose_dirty
+    _pose_timer = None
+    if not _pose_dirty:
+        return None
+    _pose_dirty = False
+    scene = bpy.context.scene
+    if scene is None:
+        return None
+    if not scene.blockblend_enabled or _suspend_depth:
+        return None
+    if _current_bb_mode() != 'animate':
+        return None
+    try:
+        from .serialize_mc import serialize_pose_preview
+        pose = serialize_pose_preview(scene, scale=_scale())
+    except Exception as e:
+        debuglog.log(f"[BL→BB] pose 预览序列化异常: {e}")
+        return None
+    if pose is None:
+        return None
+
+    def _do():
+        try:
+            from .client import SyncClient
+            ok, err = SyncClient.shared(_port()).post_pose(pose)
+            if not ok:
+                debuglog.log(f"[BL→BB] pose 预览发送失败: {err}")
+        except Exception as e:
+            debuglog.log(f"[BL→BB] pose 预览异常: {e}")
+    threading.Thread(target=_do, daemon=True).start()
+    return None
+
+
 def _on_depsgraph_update(scene, depsgraph):
     global _anim_dirty
     if _suspend_depth:
@@ -302,6 +380,11 @@ def _on_depsgraph_update(scene, depsgraph):
         return
     if not _has_relevant_change(depsgraph):
         return
+    # Pose 预览（2026-08-23）：Pose Mode 移动/旋转骨骼（不插帧）→
+    # POST /pose 动画模式操作同步；同时也会走几何/动画检测（rest 不变 →
+    # 几何输出不变，无害多算一次）。
+    if _is_pose_event(depsgraph):
+        _mark_pose_dirty()
     # 只有 Action 事件才可能改动画输出(keyframe/结构)；纯几何编辑(MESH/EMPTY)
     # 不动动画 → 动画指纹可懒算复用。绑定结构变化(增删挂动画对象)由
     # serializer._anim_binding_from 兜底，无 Action 事件也会触发重算。
@@ -718,11 +801,13 @@ def stop():
     global _timer, _dirty, _retry_timer, _retry_attempt, _sending, _active_send_id
     # stop 后动画可能变：重开时强制全算（懒算缓存不可信）
     global _anim_dirty
+    global _pose_timer, _pose_dirty
     _anim_dirty = True
+    _pose_dirty = False
     # 代际作废：在途线程的 _update_ui 与本代际不符 → 直接丢弃，不碰
     # _sending/基线。否则 stop→start 快速切换时旧线程结果污染新发送状态。
     _active_send_id += 1
-    for t in (_timer, _retry_timer):
+    for t in (_timer, _retry_timer, _pose_timer):
         if t is not None:
             try:
                 bpy.app.timers.unregister(t)
@@ -730,6 +815,7 @@ def stop():
                 pass
     _timer = None
     _retry_timer = None
+    _pose_timer = None
     _dirty = False
     _sending = False
     _retry_attempt = 0
@@ -786,6 +872,7 @@ def unregister():
             pass
     global _timer, _retry_timer, _sending, _active_send_id, _vis_timer, _last_vis_sig
     global _mode_timer, _last_mode
+    global _pose_timer, _pose_dirty
     global _anim_dirty, _serialized_scene_id
     _anim_dirty = True
     _serialized_scene_id = None
@@ -796,7 +883,7 @@ def unregister():
                 bpy.app.timers.unregister(t)
             except ValueError:
                 pass
-    for t in (_vis_timer, _mode_timer):
+    for t in (_vis_timer, _mode_timer, _pose_timer):
         if t is not None:
             try:
                 bpy.app.timers.unregister(t)
@@ -806,6 +893,8 @@ def unregister():
     _last_vis_sig = ()
     _mode_timer = None
     _last_mode = None
+    _pose_timer = None
+    _pose_dirty = False
     _timer = None
     _retry_timer = None
     _sending = False

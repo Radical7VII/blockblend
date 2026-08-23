@@ -131,6 +131,23 @@ class SyncClient:
             return True, ""
         return False, _error_from_body(status, body)
 
+    def post_pose(self, pose: Dict[str, Any]) -> Tuple[bool, str]:
+        """POST /pose（BL Pose Mode 操作同步，2026-08-23）。返回 (ok, error)。
+
+        控制消息（同 /mode 语义）：BL 移动骨骼（不插帧）→ BB 动画模式纯
+        预览当前帧姿势（不落 keyframe）。可丢失（下次 pose 变化重发），
+        失败只记日志不重试。
+        """
+        data = json.dumps(pose).encode("utf-8")
+        with self._lock:
+            try:
+                status, body = self._request("POST", "/pose", body=data)
+            except (http.client.HTTPException, OSError) as e:
+                return False, f"连接失败: {e}"
+        if 200 <= status < 300:
+            return True, ""
+        return False, _error_from_body(status, body)
+
     def get_snapshot(self) -> Tuple[Any, str]:
         """GET /snapshot，返回 (payload|None, error)。
 

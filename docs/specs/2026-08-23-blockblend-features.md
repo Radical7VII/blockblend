@@ -37,7 +37,7 @@
 |---|---|---|---|
 | D1 | 数据模型与身份（01） | 稳定 id ↔ uuid、类型覆盖、层级树、reparent 对账、Property 驱动序列化 | [已实现]（reparent round-trip 2026-08-23 测试锁定） |
 | D2 | 坐标与变换（02） | 坐标映射、枢轴、inflate/stretch、镜像、reparent 补偿、格式能力感知（centered_grid） | [已实现]（F2.6 2026-08-23） |
-| D3 | 动画（03） | keyframe rest delta、插值映射、时间模式、loop、Molang、uniform | 双体系 BL→BB [已实现]（F3.1-3.5 2026-08-23）；拉取动画导入 F3.1 反向 [待做] |
+| D3 | 动画（03） | keyframe rest delta、插值映射、时间模式、loop、Molang、uniform、pose 操作同步 | 双体系 BL→BB [已实现]（F3.1-3.5 + F3.10 pose 预览 2026-08-23）；拉取动画导入 F3.1 反向 [待做] |
 | D4 | UV（04） | per-face UV、box_uv 重建、v 翻转、rotation 规范化、纹理尺寸 | 旧体系 [已实现]；serialize_mc 编辑检测 [迁移中] |
 | D5 | 纹理（05） | 位图传输、flipbook、图层、材质组/PBR | 位图 [已实现]；flipbook/图层 [待做] |
 | D6 | 文件格式与 IO（06） | 快照投影、格式能力读取、离线 JSON 导入、版本迁移 | 快照/导入/格式能力读取 [已实现]（F6.3 2026-08-23）；版本迁移 F6.4 [待做] |
@@ -196,6 +196,16 @@
 
 - 源码：`quaternion_interpolation` 开启时 slerp（03 §2.1）；`rotation_global` 转全局（03 §2.2）。
 - 设计：BL 端 rotation_quaternion fcurve 存在时（Bone/Empty quaternion 通道），BB 侧对应 `quaternion_interpolation:true` + 欧拉采样（四元数 → BB 欧拉，注意 ZYX 顺序与 X 翻号）。低优先级。
+
+#### F3.10 动画模式操作同步（BL Pose 预览）[已实现]（2026-08-23）
+
+- 需求（用户决策 2026-08-23）：用 Blender Pose Mode 模拟 BB 动画模式的「摆动」——**旋转骨骼时 BB 也旋转（纯预览，不落 keyframe）**、**插帧时 BB 也插帧**（后者走 F3.1-3.5 的 fcurve → keyframe 同步）。
+- 实现（BL→BB 单向，`POST /pose` 控制消息，协议版本不变）：
+  - BL：watcher 识别 Pose Mode 的 ARMATURE 事件（`_is_pose_event`，mode==POSE 且 ARMATURE）→ 50ms 防抖 → `serialize_pose_preview`（当前帧全部已同步 bone 的 pose delta，**不依赖 action/keyframe**）→ `post_pose`（fire-and-forget，失败只记日志，同 /mode 语义）。
+  - 时间基准：**BL 当前帧驱动**（用户决策）——`time = max(frame − frame_start, 0)/fps`（frame 模式），BB 端 `Timeline.time = time` 播放头跟随。
+  - BB：`applier.applyPose`（校验 + 播放头 + 存 `externalPose`，resolveBone 过滤未同步 bone）+ 渲染钩子 `installPosePreviewHook`（patch `BoneAnimator.prototype.displayFrame`，每帧动画插值后覆盖 bone mesh 为 fix + 外部 delta；被下一帧 `showDefaultPose` 复位，预览瞬时、BL 持续发才持续显示）。
+- 边界：预览只在动画模式生效（BL POSE → BB animate 由 /mode 保证）；不插帧的 pose 移动不产生 keyframe 数据，从 BB 拉取不会带回垃圾关键帧；**渲染钩子需真机验证**（displayFrame patch 与 BB 内部动画循环的交互）。
+- 依赖：03 §2.2 `displayFrame`（fix 之上累加）、03 §2.3 `showDefaultPose`（每帧复位）——预览覆盖语义与源码对齐。
 
 #### F3.9 动画控制器（state machine）[不做]
 

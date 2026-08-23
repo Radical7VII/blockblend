@@ -59,7 +59,7 @@ BL (add-on)                    BB (plugin)
 3. 在 Blender 中建模：Add > Mesh > Cube（同步为 Blockbench cube），Add > Empty（同步为 bone/Group）。把 Cube parent 到 Empty 可建立 bone 层级。
 4. 拖动、旋转、缩放、增删、重命名——操作完成后（松手静默 80ms，偏好可调）自动同步到 Blockbench。
 5. **Blender 原生功能同步（旧 Empty 体系）**：在 Blender 里给 cube 展 UV（UV 编辑器）或指定材质（材质属性面板）→ 同步后 Blockbench 对应面的 UV 与纹理名跟随；按 H 隐藏对象 → Blockbench 里该 cube 变为不可见；选中 mesh 在 N 面板设 inflate（外扩像素数，做盔甲层/外套层）→ Blockbench 生效。**这些基于旧 serializer 的编辑检测；mcblend/armature 场景（拉取导入的模型）下 UV/材质/可见性编辑检测待迁移**——serialize_mc 读 jsonimport 存的原始值（uv/texture 透传、`visibility` 恒 True），Blender 里改 UV/换材质/按 H 隐藏暂不同步。非盒子网格（球/圆柱/细分过的）会按包围盒近似；「吸附像素网格」可一键消除小数尺寸。
-6. **动画同步（BL → BB，双体系）**：Empty 体系给 Empty 插关键帧；**mcblend 体系（2026-08-23）**：给 armature 骨骼（Pose Mode 选中 bone → 按 I 插 rotation/location/scale）→ Blockbench 出现同名 Animation（keyframe delta 相对骨骼 rest）。**BB→BL 拉取动画导入待做**（拉取的 armature 模型暂不带动画）。
+6. **动画同步（BL → BB，双体系）**：Empty 体系给 Empty 插关键帧；**mcblend 体系（2026-08-23）**：给 armature 骨骼（Pose Mode 选中 bone → 按 I 插 rotation/location/scale）→ Blockbench 出现同名 Animation（keyframe delta 相对骨骼 rest）。**动画模式操作同步（2026-08-23）**：Pose Mode 里**移动/旋转骨骼（不插帧）→ Blockbench 动画模式实时预览该姿势**（纯预览不落关键帧；播放头跟随 Blender 当前帧）；**按 I 插帧 → Blockbench 插入关键帧**。**BB→BL 拉取动画导入待做**（拉取的 armature 模型暂不带动画）。
 7. **BB → Blender（手动）**：在 Blockbench 中建好/改好工程（增删 cube/bone、改 pivot/UV），**到 Blender 点「同步到 Blender」**拉取导入进当前场景（BB→BL 唯一通道，不再是自动推送）。**语义 = mcblend 式导入**：bone → armature 骨骼、cube → Mesh（armature 骨骼 + keep-transform parenting、SPHERE bone 表示、带纹理的 cube 还原每面 UV 层与材质名，enabled=false 的面跳过，负尺寸面翻转）；**每次拉取新建一套对象，不合并既有对象、不删除**（旧 apply_snapshot 的「按 id 合并、BB 删除的内容同步后删除、只动带 BlockBlend ID 的对象」语义已不用于拉取）。拉取后自动保持在线，Blender 编辑实时同步回 BB（bone/cube id 沿 payload 透传，serialize_mc 输出与拉取一致的 id，BB 端反查不复制）。
 
 ### 面板控件

@@ -72,6 +72,24 @@ export interface SyncPayload {
   centered_grid?: boolean;
 }
 
+export interface PoseBone {
+  /** 相对 rest 的旋转 delta（度，BB 内部） */
+  rotation: [number, number, number];
+  /** 相对 rest 的位移 delta（BB 内部，相对 bone） */
+  position: [number, number, number];
+  /** 相对 rest(=1) 的缩放（BB 内部序） */
+  scale: [number, number, number];
+}
+
+export interface PosePayload {
+  /** BL 当前帧号（诊断/调试） */
+  frame: number;
+  /** BL 当前帧映射的时间（秒，frame 模式换算）——BB 播放头跟随 */
+  time: number;
+  /** bone id → pose delta（BL Pose Mode 当前帧，纯预览不落 keyframe） */
+  bones: Record<string, PoseBone>;
+}
+
 export interface BoneDiff {
   added: BonePayload[];
   removed: string[];

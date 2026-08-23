@@ -16,7 +16,8 @@ import numpy as np
 from blender_addon.serialize_mc import (serialize_mc_scene, _pivot_from_bl,
                                         _rotation_from_euler_xzy,
                                         _size_origin_from_verts,
-                                        _mat_to_euler_xzy)
+                                        _mat_to_euler_xzy,
+                                        serialize_pose_preview)
 from blender_addon.loader import _flip_origin, _flip_pivot, _flip_rotation
 from blender_addon.jsonimport import (_mc_vec, _mc_set_size_positions,
                                        _mc_translate_delta,
@@ -756,6 +757,55 @@ def test_serialize_mc_pose_animation_no_action():
         pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)])
     out = serialize_mc_scene(_anim_scene(arm), 16.0)
     assert out["animations"] == []
+
+
+def test_serialize_pose_preview_delta():
+    """不插帧的 pose 移动 → 当前帧 delta（无 action 也能同步，纯预览）。
+
+    2026-08-23（BL Pose 操作同步）：serialize_pose_preview 不依赖
+    action/keyframe——Pose Mode 摆动骨骼（不插帧）→ BB 动画模式纯预览。
+    """
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 15, 0]})
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 15, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)])
+    # 无 animation_data/action：预览与 keyframe 无关
+    scene = _anim_scene(arm)
+    scene.set_pose(30, "Arm", _pose_world([0, 25, 0], arm_head, np.eye(4)))
+    scene.frame_set(30)
+    out = serialize_pose_preview(scene, 16.0)
+    assert out is not None
+    assert out["frame"] == 30
+    assert out["time"] == round(29 / 24, 4), "BL 当前帧驱动（frame 模式）"
+    d = out["bones"]["b1"]["rotation"]
+    assert abs(d[1] - 10.0) < 1e-6, f"rotation delta（25−15）: {d}"
+    assert all(abs(d[i]) < 1e-6 for i in (0, 2))
+    assert "position" in out["bones"]["b1"]
+    assert "scale" in out["bones"]["b1"]
+    assert out["bones"]["b1"]["scale"] == [1.0, 1.0, 1.0]
+
+
+def test_serialize_pose_preview_no_armature():
+    """无 armature → None（不发送）。"""
+    assert serialize_pose_preview({"objects": [], "name": "x"}, 16.0) is None
+
+
+def test_serialize_pose_preview_skips_unknown_bone():
+    """未同步 bone 不进 pose 预览（bone_id_by_name 过滤）。"""
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m),
+               _FakeBone("Custom", None)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m),
+                    _FakePoseBone("Custom", None, matrix=np.eye(4))])
+    out = serialize_pose_preview(_anim_scene(arm), 16.0)
+    assert out is not None
+    assert set(out["bones"].keys()) == {"b1"}, \
+        f"未同步 bone（Custom）必须跳过: {list(out['bones'].keys())}"
 
 
 def test_serialize_mc_rotation_mode_not_xzy_falls_back():

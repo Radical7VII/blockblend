@@ -1,6 +1,6 @@
 /// <reference types="blockbench-types" />
 import { BlockBlendServer } from './server.ts';
-import { applier } from './applier.ts';
+import { applier, installPosePreviewHook } from './applier.ts';
 import { serializeProject, objectFingerprints, serializeIncremental, projectFingerprint, decidePush } from './snapshot.ts';
 import { fnv1a } from './diff.ts';
 import type { SyncPayload } from './types.ts';
@@ -335,7 +335,16 @@ BBPlugin.register('blockblend', {
       // server 路由校验为 'edit' | 'animate'。旧插件无此回调/BB 无对应
       // 模式时返回错误（BL 端只记日志，不重试）。
       onMode: (mode) => switchBlockbenchMode(mode),
+      // BL Pose 预览（2026-08-23）：动画模式操作同步。控制消息（同 /mode）
+      // 非 SyncPayload：BL Pose Mode 移动/旋转骨骼（不插帧）→ 纯预览当前帧
+      // 姿势（不落 keyframe）。旧插件 404（BL 端只记日志不重试）。
+      onPose: (pose) => {
+        dbg(`[BL→BB] 收到 pose 帧=${pose.frame} time=${pose.time} bones=${Object.keys(pose.bones ?? {}).length}`);
+        return applier.applyPose(pose);
+      },
     });
+    // 动画模式渲染钩子：displayFrame 后覆盖 BL 外部 pose（纯预览）
+    installPosePreviewHook();
     server.start(port).then(() => {
       Blockbench.showQuickMessage(`BlockBlend 监听 :${port}`, 2000);
     }).catch((e) => {
