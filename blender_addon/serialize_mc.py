@@ -168,6 +168,25 @@ def _size_origin_from_verts(verts: List[Any], scale: Any,
     return size, origin
 
 
+def _bones_of(arm: Any):
+    """bone 数据源：Edit Mode 用 edit_bones（未提交编辑），否则 data bones。
+
+    Edit Mode（2026-08-23 用户实测「编辑模式操作无效」）：移动/旋转
+    edit_bone 在 edit_bones 层，未提交到 data bones——读 data bones 拿旧值
+    → 序列化输出不变 → 指纹不变 → 跳过推送。edit_bone 的 head/matrix 与
+    data bone 的 head_local/matrix_local 同构（均 armature 空间）。
+    """
+    try:
+        import bpy  # 延迟 import：离线测试无 bpy
+        if bpy.context.mode == 'EDIT_ARMATURE':
+            eb = arm.data.edit_bones
+            if eb is not None and len(eb) > 0:
+                return eb
+    except Exception:
+        pass
+    return arm.data.bones
+
+
 def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
                        centered_grid: bool):
     """已同步 bone 的几何反推 + 动画 rest 基准（2026-08-23 提取，共用）。
@@ -183,7 +202,22 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
     用父矩阵逆左乘自身（M_parent⁻¹ @ M_self）消掉父旋转；直接用世界旋转
     会让父转 θ、子继承 θ 又被写 θ → BB 端叠成 2θ 持续弯曲（用户实测
     「left arm z-18，left fore arm 也被设 z-18」2026-08-21）。
+
+    Edit Mode（2026-08-23）：编辑骨骼结构（移动/旋转 edit_bone）在
+    edit_bones 层，**未提交到 data bones**——读 data bones 拿旧值 → 编辑
+    无效（用户实测）。Edit Mode 下用 edit_bones 作为数据源（head/matrix
+    与 data bone 的 head_local/matrix_local 同构，均 armature 空间）。
     """
+    bones_source = _bones_of(arm)
+
+    def _head(b: Any):
+        h = getattr(b, "head_local", None)
+        return h if h is not None else getattr(b, "head", None)
+
+    def _matrix(b: Any):
+        m = getattr(b, "matrix_local", None)
+        return m if m is not None else getattr(b, "matrix", None)
+
     bones: List[Dict[str, Any]] = [{
         "id": BB_ROOT, "name": BB_ROOT, "parent": None,
         "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
@@ -193,12 +227,12 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
     bone_id_by_name: Dict[str, str] = {}
     # 所有 bone 的 rest 矩阵（含用户自建——作为父引用参与局部旋转计算）
     bone_matrices: Dict[str, Any] = {}
-    for b in arm.data.bones:
+    for b in bones_source:
         sv = _as_dict(stored_bones.get(b.name))
         if sv:
             bone_id_by_name[b.name] = (sv.get("id") or _stable_id(b.name, "b"))
         try:
-            bone_matrices[b.name] = b.matrix_local
+            bone_matrices[b.name] = _matrix(b)
         except Exception:
             bone_matrices[b.name] = None
     rest_pivot: Dict[str, List[float]] = {}
@@ -208,15 +242,16 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
     # 是父空间位移（见 _pose_position_delta，2026-08-23 修：绝对差在父旋转时
     # 把父旋转造成的世界位移当子自身移动 → 子 cube 飘移）。
     rest_pivot_local: Dict[str, List[float]] = {}
-    for b in arm.data.bones:
+    for b in bones_source:
         sv = _as_dict(stored_bones.get(b.name))
         if not sv:
             continue  # 用户自建骨骼（无存值）不参与同步
         pivot = [float(x) for x in (sv.get("pivot") or [0.0, 0.0, 0.0])]
         rotation = [float(x) for x in (sv.get("rotation") or [0.0, 0.0, 0.0])]
-        # 编辑检测：rest bone 位置/方向（object mode 读 head_local/matrix_local）
+        # 编辑检测：rest bone 位置/方向（object mode 读 head_local/matrix_local；
+        # Edit Mode 读 edit_bone.head/matrix）
         try:
-            head = b.head_local
+            head = _head(b)
             pivot = _pivot_from_bl(head, centered_grid)
         except Exception:
             pass
@@ -568,7 +603,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
     # 补充 parent 引用：parent 必须是 bone **id**（BB 端 resolveBone 按 id
     # 解析）——用名字会让所有父引用 miss → 全挂到 outliner 根（用户实测
     # 2026-08-21「所有 bone 到最顶层」）。与 cube.bone 同规则。
-    for b in arm.data.bones:
+    for b in _bones_of(arm):
         sv = _as_dict(stored_bones.get(b.name))
         if not sv:
             continue  # 用户自建骨骼（无存值）不参与同步
@@ -708,7 +743,10 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
     try:
         import bpy  # 延迟 import：离线测试无 bpy
         dg = bpy.context.evaluated_depsgraph_get()
-        eval_arm = dg.objects.get(arm.name) if dg is not None else None
+        # Depsgraph.id_eval_get(id) 返回数据块的求值版本（标准 API）。
+        # dg.objects.get(name) 在 Depsgraph 上不可靠（可能返回 None）→
+        # 回退未求值 pose → 操作全 0（2026-08-23 实测）。
+        eval_arm = dg.id_eval_get(arm) if dg is not None else None
         if eval_arm is not None and hasattr(eval_arm, "pose") \
                 and getattr(eval_arm.pose, "bones", None):
             pose_bones = eval_arm.pose.bones
