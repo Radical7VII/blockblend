@@ -40,7 +40,7 @@
 | D3 | 动画（03） | keyframe rest delta、插值映射、时间模式、loop、Molang、uniform | 旧 Empty 体系 [已实现]；mcblend 迁移 [迁移中] |
 | D4 | UV（04） | per-face UV、box_uv 重建、v 翻转、rotation 规范化、纹理尺寸 | 旧体系 [已实现]；serialize_mc 编辑检测 [迁移中] |
 | D5 | 纹理（05） | 位图传输、flipbook、图层、材质组/PBR | 位图 [已实现]；flipbook/图层 [待做] |
-| D6 | 文件格式与 IO（06） | 快照投影、格式能力读取、离线 JSON 导入、版本迁移 | 快照/导入 [已实现]；格式能力读取 [待做] |
+| D6 | 文件格式与 IO（06） | 快照投影、格式能力读取、离线 JSON 导入、版本迁移 | 快照/导入/格式能力读取 [已实现]（F6.3 2026-08-23）；版本迁移 F6.4 [待做] |
 | D7 | 预览与显示（07） | DisplaySlot、display 槽位预设 | [不做]（见 D7 理由） |
 | D8 | 网格建模（08） | Mesh 对象、顶点 key 重映射、seams、权重、shading | [待做]（新一期） |
 | D9 | 编辑基础设施（09） | 触发、基线/回声、Undo 整合、冲突提示 | 触发/基线 [已实现]；冲突提示 [待做] |
@@ -117,11 +117,11 @@
 - Blender `dimensions` 恒正 → 负号丢失：importer 记 `blockblend_mirror`（每轴 ±1），序列化恢复 size 负号 + `cube_origin_from_bbox` 负轴取 max 角（CLAUDE.md 硬边界）。
 - **round-trip 保证**：非镜像 cube 全 +1 不翻转；镜像 cube 8 角点匹配。
 
-#### F2.5 reparent 补偿 [已实现（BL 侧）/ 待做（跨端判定）]
+#### F2.5 reparent 补偿 [已实现]
 
 - 源码三处烘焙：`transferOrigin`（枢轴转移）、`resolve`（打散分组）、`moveOutlinerSelectionTo`（重挂父子），全部用四元数/矩阵换算补偿本地坐标保持世界姿态（01 §9.4、02 §8.7）。
 - BL 侧：`_apply_rot_inv` 左乘父逆矩阵（只反旋转不除缩放——父 Empty scale 必须烘进子几何，CLAUDE.md 硬边界）。
-- 跨端：见 F1.3 的姿态比较判定。
+- 跨端：随 F1.3（2026-08-23 测试锁定：BL→BB 换父直接应用、BB→BL 换父 round-trip 原样；LWW 边界下不做世界姿态比较）。
 
 #### F2.6 格式能力感知 [已实现]（2026-08-23）
 
