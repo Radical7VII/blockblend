@@ -365,7 +365,7 @@ def _on_pose_timer():
     return None
 
 
-def _pose_preview_sample(pose: Dict[str, Any]) -> str:
+def _pose_preview_sample(pose: dict) -> str:
     """pose 预览内容采样（诊断 2026-08-23：排查子 bone 连带旋转）。"""
     bones = pose.get("bones") or {}
     sample = list(bones.items())[:3]
