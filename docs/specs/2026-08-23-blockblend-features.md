@@ -155,7 +155,7 @@
 - 设计：Blender fcurve 值 = rest + 映射(delta)，逐轴（03 §10.1）。反向（BB→BL）：delta + rest 写 fcurve；rest 从对象静态姿态（`fix_rotation` 对应物）采集，**挂 action 的对象必须用记录值（`blockblend_rest_loc/rot`）不读属性**（求值驱动会把动画姿态当 rest → fcurve 累积漂移，CLAUDE.md 硬边界）。
 - mcblend（BL→BB，2026-08-23）：pose bone 的 fcurve 值**天然是相对 rest 的 delta**（与 BB keyframe 语义一致），采样 frame_set(f) 后：
   - rotation：局部旋转 = `M_parent⁻¹ @ M_self`（pose 矩阵链，父 pose 同时作用在 parent/self 上相消 → delta 只含 bone 自身变化），'XZY' 欧拉 → BB 内部度 → `rotation_delta_near`（就近消 ±360° 缠绕）；
-  - position：pose head（`pb.matrix` 平移）→ pivot，相对 rest pivot 的差；
+  - position：**父空间**位移——pose head 经 `M_parent⁻¹` 转父空间 → pivot，rest 用父空间 `rest_pivot_local`（rel 矩阵平移列）比差。**绝对 head 差在父旋转时把父造成的世界位移当子自身移动 → 子 cube 飘移（2026-08-23 用户实测修复）**；
   - scale：`pb.scale` 相对 rest(1)，swap 内部序。
   - rest 直接用静态值（matrix_local/head_local，与几何反推同源），**无需 frame_set 采样**。
 
@@ -203,8 +203,8 @@
 - 实现（BL→BB 单向，`POST /pose` 控制消息，协议版本不变）：
   - BL：watcher 识别 Pose Mode 的 ARMATURE 事件（`_is_pose_event`，mode==POSE 且 ARMATURE）→ 50ms 防抖 → `serialize_pose_preview`（当前帧全部已同步 bone 的 pose delta，**不依赖 action/keyframe**）→ `post_pose`（fire-and-forget，失败只记日志，同 /mode 语义）。
   - 时间基准：**BL 当前帧驱动**（用户决策）——`time = max(frame − frame_start, 0)/fps`（frame 模式），BB 端 `Timeline.time = time` 播放头跟随。
-  - BB：`applier.applyPose`（校验 + 播放头 + 存 `externalPose`，resolveBone 过滤未同步 bone）+ 渲染钩子 `installPosePreviewHook`（patch `BoneAnimator.prototype.displayFrame`，每帧动画插值后覆盖 bone mesh 为 fix + 外部 delta；被下一帧 `showDefaultPose` 复位，预览瞬时、BL 持续发才持续显示）。
-- 边界：预览只在动画模式生效（BL POSE → BB animate 由 /mode 保证）；不插帧的 pose 移动不产生 keyframe 数据，从 BB 拉取不会带回垃圾关键帧；**渲染钩子需真机验证**（displayFrame patch 与 BB 内部动画循环的交互）。
+  - BB：`applier.applyPose`（校验 + 播放头 + 存 `externalPose`，resolveBone 过滤未同步 bone）+ 渲染钩子 `installPosePreviewHook`（挂全局 **`render_frame`** 事件每帧 `applyExternalPose` 覆盖 bone mesh = fix + 外部 delta；被下一帧 `showDefaultPose` 复位，预览瞬时、BL 持续发才持续显示）。**钩子选型（2026-08-23 源码核对修正）**：不是 patch `BoneAnimator.displayFrame`——JannisX11 源码确认 displayFrame 只作用于有 animator 的 bone、`Animator.preview` 只在播放时调用，两者都不覆盖「未插帧摆动」；`render_frame`（preview.js animate() 末尾）是唯一每帧必发的全局钩子。
+- 边界：预览只在动画模式生效（BL POSE → BB animate 由 /mode 保证）；不插帧的 pose 移动不产生 keyframe 数据，从 BB 拉取不会带回垃圾关键帧。**真机验证完成（2026-08-23）**，修复链：① pose 矩阵必须从 evaluated depsgraph 读（`dg.id_eval_get(arm)`，`dg.objects.get` 不可靠 → 回退未求值 pose → 操作全 0）；② position delta 父空间（同 F3.2，转父骨子不飘）；③ 操作粒度——只发 delta 非 0 的 bone；④ **归零跟踪**——ESC/复位（全 0）时发归零值让 BB 恢复 rest（`_pose_last_sent` 记录上次发送集，连续全 0 不重复发，stop/unregister 清跟踪）。
 - 依赖：03 §2.2 `displayFrame`（fix 之上累加）、03 §2.3 `showDefaultPose`（每帧复位）——预览覆盖语义与源码对齐。
 
 #### F3.9 动画控制器（state machine）[不做]

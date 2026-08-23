@@ -30,10 +30,12 @@ import numpy as np
 MINECRAFT_SCALE_FACTOR = 16.0
 
 # armature 骨骼长度（edit_bone.head/tail 间隔）。**同步契约**：BONE parent 的
-# cube 经 keep-transform + head−tail 校正后，obj.location 会残留 −tail
-# （bone-local Y，实测恒 −0.3，与骨旋转轴无关）——serialize_mc 反推 pivot 时
-# 必须补回同一长度，否则推回 BB 的 pivot/origin 整体偏移 −0.3×16 = −4.8px
-# （2026-08-22 真实 Blender 实测）。改此值必须同步 serialize_mc。
+# cube 经 keep-transform + 校正（_P_CORRECT 直接改 BONE 空间 location 减 0.3，
+# 2026-08-23 起；旧实现世界平移 head−tail 在带 X/Z 旋转父下有 R 依赖误差）
+# 后，obj.location 会残留 −tail（bone-local Y，恒 −0.3，与骨旋转轴无关）
+# ——serialize_mc 反推 pivot 时必须补回同一长度，否则推回 BB 的 pivot/origin
+# 整体偏移 −0.3×16 = −4.8px（2026-08-22/08-23 真实 Blender 实测）。
+# 改此值必须同步 serialize_mc。
 BONE_TAIL_LENGTH = 0.3
 
 

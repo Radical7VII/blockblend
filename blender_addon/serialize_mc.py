@@ -642,10 +642,12 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         if not sv:
             continue
         # 编辑检测：pivot 从 obj.location 反推（BONE 空间，相对 bone head）。
-        # jsonimport 的 keep-transform + head−tail 校正会在 location 残留
-        # −tail（bone-local Y 分量，实测恒 −BONE_TAIL_LENGTH，与骨旋转轴
-        # 无关，2026-08-22 真实 Blender 五种旋转实测）。不补回的话推回 BB
-        # 的 pivot/origin 整体偏移 −0.3×16 = −4.8px（BB Z），cube 在 BB 里
+        # jsonimport 的 keep-transform + 校正（_P_CORRECT 直接改 BONE 空间
+        # location 减 0.3，2026-08-23 起；旧实现世界平移 head−tail 在带 X/Z
+        # 旋转父下有 R 依赖误差 → 肩膀偏移）会在 location 残留 −tail
+        # （bone-local Y 分量，恒 −BONE_TAIL_LENGTH，与骨旋转轴无关，
+        # 2026-08-22/08-23 真实 Blender 实测）。不补回的话推回 BB 的
+        # pivot/origin 整体偏移 −0.3×16 = −4.8px（BB Z），cube 在 BB 里
         # 错位——拉取进 Blender 视觉正常（world 被校正回正确位），只有
         # BL→BB 反推暴露。与 jsonimport.BONE_TAIL_LENGTH 同源。
         loc = tuple(float(x) for x in o.location)

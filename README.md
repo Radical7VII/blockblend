@@ -114,6 +114,8 @@ Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-b
 
 收尾与手动同步（2026-08-22）：① **cube 反推偏移修复**——jsonimport 的 keep-transform + head−tail 校正会在 cube 的 BONE 空间 location 残留 −tail（恒 0.3，与骨旋转轴无关），serialize_mc 反推 pivot 前补回 `BONE_TAIL_LENGTH`（否则推回 BB 的 pivot/origin 整体偏 −4.8px；真实 Blender 五种旋转 + 嵌套 + 镜像 + inflate 实测全等）。② **移除「检查模型」**（像素不对齐是正常现象非错误，其余提示价值低；`snap_value` 迁入 coord.py，「吸附像素网格」保留）。③ **「推送到 Blockbench」手动按钮**——`watcher.sync_now(manual=True)` 全量整包推送，不等防抖、不依赖同步开关（`_update_ui` 的 enabled 门对 manual 放行，失败不静默）。④ **模式跟随**——BL 进 Pose Mode → BB 切动画模式、回 Object 切编辑模式（0.25s 轮询 + `POST /mode` 控制消息，BB 端 `Modes.options[id].select()`）。自动化测试：Python 310 通过/3 跳过 + TypeScript 89 全过；headless 真机 round-trip 0 差异、手动推送与模式切换端到端通过。
 
+动画模式操作同步修复链（2026-08-23，用户真机逐项验证）：**F3.10 pose 预览全链路**——BL Pose Mode 移动/旋转骨骼（不插帧）→ BB 动画模式实时预览、按 I 插帧落 keyframe、播放头跟随 BL 当前帧。五处真机修复：① 父空间 position delta（绝对 head 差把父旋转位移当子移动 → 转父骨子 cube 飘移）；② evaluated depsgraph 改用 `id_eval_get`（`dg.objects.get` 不可靠 → 操作全 0）；③ Edit Mode 读 edit_bones（Edit Mode 编辑未提交 data bones → 编辑模式操作无效）；④ keep-transform 校正改 BONE 空间 location（世界平移在带 X/Z 旋转父下有 R 依赖误差 → 肩膀偏移）；⑤ 归零跟踪（ESC/复位发归零值 → BB 恢复 rest）。自动化测试：Python 335 通过/3 跳过 + TypeScript 95 全过；真机 6 组旋转反推 pivot 精确（X/Y/Z 30°/15°）。
+
 ## 已知限制
 
 - **同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）、UV 层与材质、纹理位图（BB→BL：payload 带 PNG base64，**拉取即应用**——`_apply_textures` 创建 image，jsonimport 建材质节点时按纹理名赋图并内嵌 .blend，2026-08-21）、inflate、可见性。**动画 BL→BB 双体系**（2026-08-23：mcblend/armature 场景也推送 pose bone 动画）；**BB→BL 拉取动画导入未做**。**拉取/JSON 导入为有纹理 cube 建 Image Texture 节点并设 Closest（最近邻）采样**，拖入图像后保持 Closest——无「材质采样 Closest」按钮（2026-08-21 删）。**per-face 贴图（BB 六面各贴不同纹理）在 BL→BB 方向被保留**——Blender 只有一个材质名，`applyCubeFaces` 只在面原本无纹理时指派，不会抹掉 BB 手工维护的每面贴图；BB→BL 导入方向仍按 cube 主纹理归一化（per-face 差异是已知限制）。
