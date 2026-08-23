@@ -795,6 +795,7 @@ def test_pose_position_delta_is_parent_space():
     leg_m2 = leg_m.copy()
     leg_m2[0][3] += 0.25
     scene.set_pose(30, "Leg", arm_pose @ leg_m2)
+    scene.frame_set(30)  # 刷新 pose bone matrix（fake 语义）
     out2 = serialize_pose_preview(scene, 16.0)
     bones2 = out2["bones"]
     assert "b2" in bones2, "Leg 自身移动必须触发"
