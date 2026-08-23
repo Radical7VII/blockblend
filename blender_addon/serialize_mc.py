@@ -203,6 +203,11 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
             bone_matrices[b.name] = None
     rest_pivot: Dict[str, List[float]] = {}
     rest_rot: Dict[str, List[float]] = {}
+    # 动画/pose position 的 rest 基准：**父空间** head（matrix_local 平移列）。
+    # 绝对 pivot（rest_pivot）只用于几何 payload；动画/pose 的 position delta
+    # 是父空间位移（见 _pose_position_delta，2026-08-23 修：绝对差在父旋转时
+    # 把父旋转造成的世界位移当子自身移动 → 子 cube 飘移）。
+    rest_pivot_local: Dict[str, List[float]] = {}
     for b in arm.data.bones:
         sv = _as_dict(stored_bones.get(b.name))
         if not sv:
@@ -228,12 +233,17 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
             e = _mat_to_euler_xzy(rel)
             if e is not None:
                 rotation = _rotation_from_euler_xzy(e)
+            # 父空间 rest head = rel（父逆后）的平移列。matrix_local 是
+            # armature 空间（平移列 = head_local 绝对），必须父逆才是父空间。
+            rest_pivot_local[b.name] = _pivot_from_bl(
+                (rel[0][3], rel[1][3], rel[2][3]), centered_grid)
         except Exception:
             pass
+        rest_pivot_local.setdefault(b.name, pivot)
         # 动画 rest（阶段 3）与 pose 预览基准：最终 pivot/rotation
         rest_pivot[b.name] = pivot
         rest_rot[b.name] = rotation
-    return bones, bone_id_by_name, rest_pivot, rest_rot
+    return bones, bone_id_by_name, rest_pivot, rest_rot, rest_pivot_local
 
 
 # ── 动画（阶段 3：pose bone，2026-08-23）────────────────────────────
@@ -355,18 +365,34 @@ def _pose_rotation_delta(pb: Any, rest_rot: Dict[str, List[float]],
     return rotation_delta_near(deg, rest_rot.get(bname, [0.0, 0.0, 0.0]))
 
 
-def _pose_position_delta(pb: Any, rest_pivot: Dict[str, List[float]],
+def _pose_position_delta(pb: Any, rest_pivot_local: Dict[str, List[float]],
                          bname: str, centered_grid: bool) -> List[float]:
-    """pose bone 当前帧 → BB 内部 position delta（相对 rest，相对 bone）。"""
+    """pose bone 当前帧 → BB 内部 position delta（**父空间**位移）。
+
+    2026-08-23 修（用户实测「转父骨骼子 cube 跟着飘」）：position 是
+    **相对父的局部位移**（BB 动画 position 累加到父空间 mesh.position）。
+    用绝对 head 差（世界）会把父旋转造成的世界位移当子自身移动 → 子
+    cube 飘移。正确：head 先经 M_parent⁻¹ 转父空间再与 rest（父空间
+    matrix_local 平移列）比差——子局部没动则父空间差 = 0。
+    """
     m = getattr(pb, "matrix", None)
     if m is None:
         return [0.0, 0.0, 0.0]
     try:
-        head = (m[0][3], m[1][3], m[2][3])
+        parent = getattr(pb, "parent", None)
+        if parent is not None:
+            m_parent = getattr(parent, "matrix", None)
+            inv = _mat_inv(m_parent) if m_parent is not None else None
+            if inv is None:
+                return [0.0, 0.0, 0.0]
+            local = inv @ m
+            head = (local[0][3], local[1][3], local[2][3])
+        else:
+            head = (m[0][3], m[1][3], m[2][3])
     except Exception:
         return [0.0, 0.0, 0.0]
     pivot = _pivot_from_bl(head, centered_grid)
-    rp = rest_pivot.get(bname, [0.0, 0.0, 0.0])
+    rp = rest_pivot_local.get(bname, [0.0, 0.0, 0.0])
     return [pivot[i] - rp[i] for i in range(3)]
 
 
@@ -536,8 +562,8 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
     #（Bedrock 等），不偏移（旧行为）。
     centered_grid = bool(arm.get("blockblend_centered_grid", True))
 
-    bones, bone_id_by_name, rest_pivot, rest_rot = _collect_bone_rest(
-        arm, stored_bones, centered_grid)
+    bones, bone_id_by_name, rest_pivot, rest_rot, rest_pivot_local = \
+        _collect_bone_rest(arm, stored_bones, centered_grid)
     # 几何 bone 反推（_collect_bone_rest 已算 pivot/rotation 与动画 rest）
     # 补充 parent 引用：parent 必须是 bone **id**（BB 端 resolveBone 按 id
     # 解析）——用名字会让所有父引用 miss → 全挂到 outliner 根（用户实测
@@ -627,7 +653,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
     # 动画（阶段 3）：pose bone 通道 → keyframe delta（F3，2026-08-23）
     animations, ignored_mesh = _serialize_pose_animations(
         scene, arm, scale, time_mode, anim_dirty,
-        bone_id_by_name, rest_rot, rest_pivot, centered_grid)
+        bone_id_by_name, rest_rot, rest_pivot_local, centered_grid)
 
     payload = {
         "protocol": "blockblend", "version": 3, "source": "blender",
@@ -672,8 +698,8 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
         arm = armatures[0]
     stored_bones = _as_dict(arm.get("blockblend_bb_bones")) or {}
     centered_grid = bool(arm.get("blockblend_centered_grid", True))
-    _, bone_id_by_name, rest_pivot, rest_rot = _collect_bone_rest(
-        arm, stored_bones, centered_grid)
+    _, bone_id_by_name, _rest_pivot_abs, rest_rot, rest_pivot_local = \
+        _collect_bone_rest(arm, stored_bones, centered_grid)
     # pose_bone.matrix 是 depsgraph **求值结果**，不是存储值——直接读
     # arm.pose.bones 拿到的可能是未求值的旧 pose（rest）→ 用户操作全 0
     #（2026-08-23 实测：转 arm 但 delta 全 0，仅 3 个 bone 有 1e-7 浮点噪声）。
@@ -695,7 +721,7 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
         except (KeyError, AttributeError):
             continue
         rot = _pose_rotation_delta(pb, rest_rot, bname)
-        pos = _pose_position_delta(pb, rest_pivot, bname, centered_grid)
+        pos = _pose_position_delta(pb, rest_pivot_local, bname, centered_grid)
         scl = _pose_scale_delta(pb)
         # **只发 delta 非 0 的 bone**（操作粒度，2026-08-23 用户决策）：
         # 只移动 arm 时子 bone delta=0 不进 payload → BB 端完全不碰子节点

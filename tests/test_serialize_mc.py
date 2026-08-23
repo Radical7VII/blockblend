@@ -759,6 +759,49 @@ def test_serialize_mc_pose_animation_no_action():
     assert out["animations"] == []
 
 
+def test_pose_position_delta_is_parent_space():
+    """position delta 是**父空间**位移——父旋转不产生子 position。
+
+    回归（2026-08-23 用户实测「转父骨骼子 cube 跟着飘」）：绝对 head 差
+    会把父旋转造成的世界位移当子自身移动。父空间差：子局部没动 → 0。
+    """
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    leg_head, leg_m = _build_bone({"pivot": [0, 4, 0], "rotation": [0, 0, 0]})
+    leg_rest_world = arm_m @ leg_m
+    pb_arm = _FakePoseBone("Arm", None, matrix=arm_m)
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m),
+               _FakeBone("Leg", _FakeBone("Arm"), head=leg_head,
+                         matrix=leg_rest_world)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]},
+            "Leg": {"id": "b2", "pivot": [0, 4, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[pb_arm,
+                    _FakePoseBone("Leg", pb_arm, matrix=leg_rest_world)])
+    scene = _anim_scene(arm)
+    # 转父（Arm）30°，Leg 自身不动 → Leg position delta 必须 0
+    arm_pose = _pose_world([0, 30, 0], arm_head, np.eye(4))
+    scene.set_pose(30, "Arm", arm_pose)
+    scene.set_pose(30, "Leg", arm_pose @ leg_m)
+    scene.frame_set(30)
+    out = serialize_pose_preview(scene, 16.0)
+    assert out is not None
+    bones = out["bones"]
+    assert set(bones.keys()) == {"b1"}, \
+        f"父旋转只应发 b1（Leg position delta 必须 0 不触发）: {list(bones.keys())}"
+    d = bones["b1"]["rotation"]
+    assert abs(d[1] - 30.0) < 1e-6, f"Arm delta: {d}"
+    # Leg 自身移动（父空间 head 局部 BL x +0.25）→ 非 0，正常检测
+    leg_m2 = leg_m.copy()
+    leg_m2[0][3] += 0.25
+    scene.set_pose(30, "Leg", arm_pose @ leg_m2)
+    out2 = serialize_pose_preview(scene, 16.0)
+    bones2 = out2["bones"]
+    assert "b2" in bones2, "Leg 自身移动必须触发"
+    assert abs(bones2["b2"]["position"][0] - (-4.0)) < 1e-6, \
+        f"Leg 自身移动 position delta（BL x +0.25 = BB x −4）: {bones2['b2']['position']}"
+
+
 def test_serialize_pose_preview_delta():
     """不插帧的 pose 移动 → 当前帧 delta（无 action 也能同步，纯预览）。
 
