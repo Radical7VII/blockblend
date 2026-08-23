@@ -366,15 +366,24 @@ def _on_pose_timer():
 
 
 def _pose_preview_sample(pose: dict) -> str:
-    """pose 预览内容采样（诊断 2026-08-23：排查子 bone 连带旋转）。"""
+    """pose 预览内容采样（诊断 2026-08-23：排查子 bone 连带旋转）。
+
+    只打 **delta 非 0** 的 bone（前 3 个）——用户操作哪个 bone 就显示哪个，
+    全 0 时打前 1 个作为基线。
+    """
     bones = pose.get("bones") or {}
-    sample = list(bones.items())[:3]
-    if not sample:
-        return " (无 bone)"
-    parts = []
-    for bid, b in sample:
-        parts.append(f"{bid} r={b.get('rotation')} p={b.get('position')}")
-    return " | " + " ; ".join(parts) + (f" | 共{len(bones)}" if len(bones) > 3 else "")
+    changed = []
+    for bid, b in bones.items():
+        r = b.get("rotation") or [0.0, 0.0, 0.0]
+        p = b.get("position") or [0.0, 0.0, 0.0]
+        if any(abs(v) > 1e-9 for v in r + p):
+            changed.append((bid, b))
+        if len(changed) >= 3:
+            break
+    sample = changed or list(bones.items())[:1]
+    parts = [f"{bid} r={b.get('rotation')} p={b.get('position')}"
+             for bid, b in sample]
+    return " | " + " ; ".join(parts) + f" | 变化{len(changed)}/共{len(bones)}"
 
 
 def _on_depsgraph_update(scene, depsgraph):

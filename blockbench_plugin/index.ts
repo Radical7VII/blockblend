@@ -347,11 +347,21 @@ BBPlugin.register('blockblend', {
       // 姿势（不落 keyframe）。旧插件 404（BL 端只记日志不重试）。
       onPose: (pose) => {
         const bones = Object.keys(pose.bones ?? {});
-        const sample = bones.slice(0, 3).map((id) => {
+        // 只打 delta 非 0 的 bone（前 3 个），用户操作哪个就显示哪个
+        const changed: string[] = [];
+        for (const id of bones) {
+          const b = (pose.bones as any)[id];
+          const vals = [...(b?.rotation ?? []), ...(b?.position ?? [])];
+          if (vals.some((v: number) => Math.abs(v) > 1e-9)) {
+            changed.push(`${id} r=${JSON.stringify(b.rotation)} p=${JSON.stringify(b.position)}`);
+            if (changed.length >= 3) break;
+          }
+        }
+        const sample = changed.length ? changed : bones.slice(0, 1).map((id) => {
           const b = (pose.bones as any)[id];
           return `${id} r=${JSON.stringify(b?.rotation)} p=${JSON.stringify(b?.position)}`;
-        }).join(' ; ');
-        dbg(`[BL→BB] 收到 pose 帧=${pose.frame} time=${pose.time} bones=${bones.length}${sample ? ` | ${sample}` : ''}`);
+        });
+        dbg(`[BL→BB] 收到 pose 帧=${pose.frame} time=${pose.time} bones=${bones.length} 变化=${changed.length}${sample.length ? ` | ${sample.join(' ; ')}` : ''}`);
         return applier.applyPose(pose);
       },
     });
