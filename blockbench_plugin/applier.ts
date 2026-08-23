@@ -107,10 +107,10 @@ class Applier {
         if (g) resolved.set(g, pose.bones[id]);
       }
       this.externalPose = resolved;
-      // 立即刷新一次显示（不等下一帧 render_frame）
-      if (typeof Animator !== 'undefined' && typeof Animator.preview === 'function') {
-        Animator.preview();
-      }
+      // 注意：**不能在这里调 Animator.preview()**——showDefaultPose 会复位
+      // 所有 bone mesh，而外部 pose 要到下一帧 render_frame 才应用 → BL 持续
+      // 发 pose（拖动中约每 50ms）时 rest↔pose 每帧交替 = 闪烁（真机验证
+      // 2026-08-23）。显示由 render_frame 钩子每帧应用外部 pose 维持。
       return { ok: true };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
