@@ -438,8 +438,9 @@ def _serialize(scene):
     """序列化 + 更新动画警告。返回 payload 或 None(失败)。
 
     2026-08-19 迁移：同步体系改 mcblend（armature + BONE parent + 不翻 X），
-    序列化走 serialize_mc（读 jsonimport 存的原始 BB 值）。动画暂空
-    （阶段 3 迁移 pose bone）；mesh 动画警告恒 0。
+    序列化走 serialize_mc（读 jsonimport 存的原始 BB 值）。动画阶段 3
+    （2026-08-23）：pose bone 通道 → keyframe delta，懒算靠 _anim_dirty +
+    绑定结构指纹（见 serialize_mc._serialize_pose_animations）。
     """
     global _anim_dirty, _serialized_scene_id
     # 场景切换(blockblend_id 变化，重命名场景不触发)：新场景动画不同，动画
@@ -450,8 +451,10 @@ def _serialize(scene):
         _serialized_scene_id = sid
     try:
         from .serialize_mc import serialize_mc_scene
-        payload = serialize_mc_scene(scene, scale=_scale())
-        ignored = 0
+        time_mode = getattr(scene, "blockblend_time_mode", "frame") or "frame"
+        payload, ignored = serialize_mc_scene(
+            scene, scale=_scale(), time_mode=time_mode,
+            anim_dirty=_anim_dirty, return_ignored=True)
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
         print(f"[blockblend] 序列化失败: {e}\n{traceback.format_exc()}")

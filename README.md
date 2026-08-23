@@ -7,7 +7,7 @@ Blender ↔ Blockbench 同步插件。
 - **三期（BB → Blender）**：点「同步到 Blender」把 Blockbench 工程全部内容拉取进 Blender 当前场景（BB 为权威源；2026-08-19 起为 mcblend 式**导入**，非旧版按 id 合并）。
 - **四期（双向同步 v2，2026-08-04）**：BL 编辑静默后推 BB；BB 编辑完成后自动推 BL。**2026-08-18 起调整为单向实时 + 手动反向**（见下）。
 
-**当前同步架构（2026-08-18 用户决策）**：**BL→BB 实时**（Blender 编辑 → 80ms 防抖 → 推 Blockbench；防抖可在偏好设置调整）+ **BB→BL 手动**（在 Blender 点「同步到 Blender」才拉取）。BB 端不再自动推回，消除双向回声死循环。**纹理位图随 BB→BL 同步传输**（2026-08-18 起；拉取即应用，2026-08-21）。**动画同步（二期）基于旧 Empty 体系**——mcblend/armature 场景下动画迁移待做（serialize_mc 输出 `animations` 为空，2026-08-21）。
+**当前同步架构（2026-08-18 用户决策）**：**BL→BB 实时**（Blender 编辑 → 80ms 防抖 → 推 Blockbench；防抖可在偏好设置调整）+ **BB→BL 手动**（在 Blender 点「同步到 Blender」才拉取）。BB 端不再自动推回，消除双向回声死循环。**纹理位图随 BB→BL 同步传输**（2026-08-18 起；拉取即应用，2026-08-21）。**动画同步双体系 BL→BB**（2026-08-23 起 mcblend/armature 场景也推送 pose bone 动画，见下）；**BB→BL 拉取动画导入待做**（拉取的 armature 模型暂不带动画）。
 
 ## 架构
 
@@ -26,7 +26,7 @@ BL (add-on)                    BB (plugin)
 - **BB→BL 手动**：Blender 点「同步到 Blender」→ GET /snapshot 拉取 Blockbench 全量工程 → mcblend 式导入进当前场景（BB 为权威源）。这是 BB→BL 的唯一通道。**注意：这是「导入」不是「合并」**——每次拉取新建一套对象（armature + cube），不查重、不删除既有对象（2026-08-19 迁移后的语义；旧 apply_snapshot 的按 id 合并/差集删除已不用于拉取）。
 - 全量快照 + 按 id diff：无状态、无漂移、易调试。
 - **坐标映射分两套**：拉取/JSON 导入走 **mcblend 语义 `[x,z,y]/16` 不翻 X**（与 Blockbench 显示一致，2026-08-19 定）；旧 apply_snapshot 同步路径（已不用于拉取）是 `[-x,z,y]` 翻 X（X 翻号 + swap，Blender 右手系 Z-up → Blockbench 右手系 Y-up）。两者差一个 X 镜像，不可混用。详见 CLAUDE.md 坐标系段。
-- 动画同步（二期，旧 Empty 体系）：Blender 的 Empty 动画（`action` + `fcurves`）采样式导出为 Blockbench Animation；keyframe 值相对 rest pose 的 delta，坐标映射与几何一致；插值 LINEAR→linear / CONSTANT→step / BEZIER→catmullrom。动画 id = `action.blockblend_id`（改名稳定）。**mcblend/armature 场景下动画迁移待做**（serialize_mc 暂输出空 animations）。
+- 动画同步（BL→BB）：双体系。旧 Empty 体系（二期）：Empty 动画（`action` + `fcurves`）采样式导出；**mcblend/armature 体系（2026-08-23，F3）**：pose bone 动画（fcurve data_path `pose.bones["名"].rotation_euler/location/scale`）→ keyframe delta，局部旋转用 `M_parent⁻¹ @ M_self`（父动画相消）、rest 用静态 matrix_local/head_local；插值 LINEAR→linear / CONSTANT→step / BEZIER→catmullrom；时间模式/播放范围/loop 两体系一致；动画 id = `action.blockblend_id`（改名稳定）。**BB→BL 拉取动画导入待做**。
 
 ## 安装
 
@@ -59,7 +59,7 @@ BL (add-on)                    BB (plugin)
 3. 在 Blender 中建模：Add > Mesh > Cube（同步为 Blockbench cube），Add > Empty（同步为 bone/Group）。把 Cube parent 到 Empty 可建立 bone 层级。
 4. 拖动、旋转、缩放、增删、重命名——操作完成后（松手静默 80ms，偏好可调）自动同步到 Blockbench。
 5. **Blender 原生功能同步（旧 Empty 体系）**：在 Blender 里给 cube 展 UV（UV 编辑器）或指定材质（材质属性面板）→ 同步后 Blockbench 对应面的 UV 与纹理名跟随；按 H 隐藏对象 → Blockbench 里该 cube 变为不可见；选中 mesh 在 N 面板设 inflate（外扩像素数，做盔甲层/外套层）→ Blockbench 生效。**这些基于旧 serializer 的编辑检测；mcblend/armature 场景（拉取导入的模型）下 UV/材质/可见性编辑检测待迁移**——serialize_mc 读 jsonimport 存的原始值（uv/texture 透传、`visibility` 恒 True），Blender 里改 UV/换材质/按 H 隐藏暂不同步。非盒子网格（球/圆柱/细分过的）会按包围盒近似；「吸附像素网格」可一键消除小数尺寸。
-6. **动画同步（BL → BB，旧 Empty 体系）**：给 Empty 添加关键帧动画（选中 Empty → 按 I 插入 location/rotation/scale keyframe），开启同步后 Blockbench 出现同名 Animation。**mcblend/armature 场景下动画迁移待做**（拉取导入的 armature 模型暂不推动画）。
+6. **动画同步（BL → BB，双体系）**：Empty 体系给 Empty 插关键帧；**mcblend 体系（2026-08-23）**：给 armature 骨骼（Pose Mode 选中 bone → 按 I 插 rotation/location/scale）→ Blockbench 出现同名 Animation（keyframe delta 相对骨骼 rest）。**BB→BL 拉取动画导入待做**（拉取的 armature 模型暂不带动画）。
 7. **BB → Blender（手动）**：在 Blockbench 中建好/改好工程（增删 cube/bone、改 pivot/UV），**到 Blender 点「同步到 Blender」**拉取导入进当前场景（BB→BL 唯一通道，不再是自动推送）。**语义 = mcblend 式导入**：bone → armature 骨骼、cube → Mesh（armature 骨骼 + keep-transform parenting、SPHERE bone 表示、带纹理的 cube 还原每面 UV 层与材质名，enabled=false 的面跳过，负尺寸面翻转）；**每次拉取新建一套对象，不合并既有对象、不删除**（旧 apply_snapshot 的「按 id 合并、BB 删除的内容同步后删除、只动带 BlockBlend ID 的对象」语义已不用于拉取）。拉取后自动保持在线，Blender 编辑实时同步回 BB（bone/cube id 沿 payload 透传，serialize_mc 输出与拉取一致的 id，BB 端反查不复制）。
 
 ### 面板控件
@@ -116,12 +116,12 @@ Blender 原生功能正向迁移（2026-08-13，分支 `feat/native-blender-to-b
 
 ## 已知限制
 
-- **同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）、UV 层与材质、纹理位图（BB→BL：payload 带 PNG base64，**拉取即应用**——`_apply_textures` 创建 image，jsonimport 建材质节点时按纹理名赋图并内嵌 .blend，2026-08-21）、inflate、可见性。**动画同步基于旧 Empty 体系，mcblend/armature 场景下未迁移（serialize_mc 暂输出空 animations，2026-08-21）**。**拉取/JSON 导入为有纹理 cube 建 Image Texture 节点并设 Closest（最近邻）采样**，拖入图像后保持 Closest——无「材质采样 Closest」按钮（2026-08-21 删）。**per-face 贴图（BB 六面各贴不同纹理）在 BL→BB 方向被保留**——Blender 只有一个材质名，`applyCubeFaces` 只在面原本无纹理时指派，不会抹掉 BB 手工维护的每面贴图；BB→BL 导入方向仍按 cube 主纹理归一化（per-face 差异是已知限制）。
+- **同步几何（cube 的 from/to/rotation/pivot/name + bone 层级）、UV 层与材质、纹理位图（BB→BL：payload 带 PNG base64，**拉取即应用**——`_apply_textures` 创建 image，jsonimport 建材质节点时按纹理名赋图并内嵌 .blend，2026-08-21）、inflate、可见性。**动画 BL→BB 双体系**（2026-08-23：mcblend/armature 场景也推送 pose bone 动画）；**BB→BL 拉取动画导入未做**。**拉取/JSON 导入为有纹理 cube 建 Image Texture 节点并设 Closest（最近邻）采样**，拖入图像后保持 Closest——无「材质采样 Closest」按钮（2026-08-21 删）。**per-face 贴图（BB 六面各贴不同纹理）在 BL→BB 方向被保留**——Blender 只有一个材质名，`applyCubeFaces` 只在面原本无纹理时指派，不会抹掉 BB 手工维护的每面贴图；BB→BL 导入方向仍按 cube 主纹理归一化（per-face 差异是已知限制）。
 - **一个 Blender mesh 对象 = 一个 Bedrock cube**：`size` 取 `dimensions`、`origin` 从 `bound_box` 反推，**不看网格拓扑**。所以编辑模式里挤出/环切/细分、或一个 mesh 里放多个分离盒子，都只会得到一个轴对齐包围盒。要多个 cube 就用多个对象（编辑模式按 P 拆分）。
 - **正向 UV 需要纹理尺寸**：Blender 的 UV 是 0..1 归一化的，换算成 Bedrock 像素坐标需要知道纹理尺寸。优先读材质里图像纹理节点的实际尺寸；没有图像时回退对象属性 `blockblend_texture_size`（BB→BL 导入时自动记下）。两者都没有时正向发 `uv: null`，Blockbench 端**保持原有 UV 不动**（不会被清空）。**mcblend 场景（serialize_mc）不提取 Blender 网格 UV**——直接读 jsonimport 存的原始值（`blockblend_bb.uv`），无存值发 null；Blender 里重新展 UV 不会触发 UV 更新。
 - **inflate 会在 BB→BL 方向被烘焙**：Blockbench 序列化时把 inflate 烘进 origin/size 并发 `inflate: 0`。所以在 Blender 设了 inflate 推给 BB 后，若再从 BB 推回来，该值会变成几何尺寸、`blockblend_inflate` 归零。视觉结果始终一致，只是失去参数化手柄。
 - **cube 镜像 UV（BB `mirror_uv`）随 BB→BL 保留**：拉取/导入时按 mirror 展开 UV（与 .bbmodel 的 `mirror_uv` 同源）；无纹理 cube 的显式 UV 也保留，与 JSON 导入一致。
-- **动画仅 Empty（bone）可同步（旧体系）**：Bedrock 格式只有 bone 能动画，mesh 的动画被忽略并在面板提示（Blockbench 官方约束）。mcblend/armature 场景下动画同步未迁移（serialize_mc 暂输出空 animations）。
+- **动画 BL→BB 双体系（2026-08-23 起）**：Empty 动画（旧体系）与 armature pose bone 动画（mcblend 体系）都推送；Bedrock 格式只有 bone 能动画，mesh 的动画被忽略并在面板提示（Blockbench 官方约束）。**BB→BL 拉取动画导入未做**（拉取的 armature 模型不带动画，需在 Blender 重建）。
 - 动画只读活动 action（NLA 多轨道不展开）；共享 action 的多个 Empty 合并为一个 Blockbench Animation。**动画 id = `action.blockblend_id`**（首次序列化生成 uuid 写回，随 .blend 保存）——改名不删旧建新；反向按同一 id 复用 action。无引用的插件管理 action 在动画推送时自动清理（`prune_orphan_actions`）；用户自建 action（无 blockblend_id）不碰。
 - **动画 length 跟随 Blender 播放范围**（`(frame_end−frame_start)/fps`），不是 keyframe 覆盖范围；改 Blender 时间轴起止帧会触发重新同步。keyframe 时间相对播放范围起点偏移（帧 0 < frame_start 时 clamp 到 0）。
 - Blender BEZIER 插值降级为 Blockbench catmullrom（视觉近似，非精确贝塞尔）。

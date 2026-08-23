@@ -24,10 +24,13 @@ sha1 生成。动画暂空（阶段 3 迁移 pose bone）。
 """
 import hashlib
 import math
+import re
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .coord import rotation_delta_near
 from .jsonimport import BONE_TAIL_LENGTH
 
 BB_ROOT = "bb_root"
@@ -165,10 +168,291 @@ def _size_origin_from_verts(verts: List[Any], scale: Any,
     return size, origin
 
 
-def serialize_mc_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
+# ── 动画（阶段 3：pose bone，2026-08-23）────────────────────────────
+#
+# mcblend 场景的动画挂 armature：action 的 fcurve data_path 是
+# `pose.bones["<名>"].rotation_euler / location / scale`，按 bone 名绑通道。
+# 与几何反推同构（F3，见 docs/specs/2026-08-23-blockblend-features.md D3）：
+#   - rotation：pose 局部旋转 = M_parent⁻¹ @ M_self（pose 矩阵链，父 pose
+#     同时作用在 parent/self 上相消 → delta 只含 bone 自身变化），'XZY' 欧拉
+#     → BB 内部度 → 相对 rest 的 rotation_delta_near（就近消 ±360° 缠绕）。
+#   - position：pose head（pb.matrix 平移）→ pivot，相对 rest pivot 的差。
+#   - scale：pb.scale 相对 rest(1)，swap 内部序。
+# keyframe 值都是相对 rest 的 delta，与 BB 播放语义（showDefaultPose 复位后
+# 累加）一致；rest 直接用静态值（matrix_local/head_local，与几何同源），
+# 无需 frame_set 采样。通道独立帧集、插值映射、时间模式、loop/length 与旧
+# Empty 体系（serializer.serialize_animations）同构。
+
+_pose_dp_re = re.compile(r'pose\.bones\["([^"]+)"\]\.(rotation_euler|location|scale)')
+_pose_channel_map = {"rotation_euler": "rotation", "location": "position",
+                     "scale": "scale"}
+
+# 懒算缓存：几何编辑不重算动画。anim_dirty=False 且绑定结构未变 → 复用
+# 上次结果（不遍历 fcurve）。keyframe 变化由 Action depsgraph 事件置
+# anim_dirty；无 Action 事件的结构变化（增删挂动画 bone/改播放范围/
+# time_mode/scale/切 action）由 _anim_binding 兜底。
+_anim_last_binding: Optional[tuple] = None
+_anim_last_result: Optional[tuple] = None
+
+
+def _anim_id(action: Any) -> str:
+    """action 稳定 id（blockblend_id 自定义属性，item 语法写回，随 .blend 持久）。
+
+    与几何 bone/cube id 同语义：改名不删旧建新，BB 端 Animation 按 id 复用。
+    """
+    try:
+        existing = action["blockblend_id"]
+        if existing:
+            return str(existing)
+    except Exception:
+        pass
+    new_id = uuid.uuid4().hex[:16]
+    try:
+        action["blockblend_id"] = new_id
+        return new_id
+    except (TypeError, AttributeError):
+        try:
+            action.blockblend_id = new_id
+            return new_id
+        except Exception:
+            return getattr(action, "name", new_id)
+
+
+def _anim_fcurves(action: Any, arm: Any):
+    """action → fcurve 列表，兼容 Blender 4.4+ action slots。
+
+    4.4 起 Action 无 `.fcurves`，keyframe 在 action slots 的 channelbag
+    （经 bpy_extras.anim_utils.action_get_channelbag_for_slot 取）。
+    """
+    fcurves = getattr(action, "fcurves", None)
+    if fcurves is not None:
+        return list(fcurves)
+    try:
+        from bpy_extras import anim_utils
+    except ImportError:
+        return []
+    slot = None
+    ad = getattr(arm, "animation_data", None)
+    if ad is not None:
+        slot = getattr(ad, "action_slot", None)
+    if slot is None:
+        slots = getattr(action, "slots", None)
+        if slots and len(slots) > 0:
+            slot = slots[0]
+    if slot is None:
+        return []
+    cb = anim_utils.action_get_channelbag_for_slot(action, slot)
+    if cb is None:
+        return []
+    return list(getattr(cb, "fcurves", []))
+
+
+def _anim_binding(action: Any, scene: Any, scale: float, fps: float,
+                  time_mode: str, ignored_mesh: int,
+                  bone_channels: tuple) -> tuple:
+    """动画绑定结构指纹（便宜，不读 keyframe 值）。
+
+    keyframe 编辑有 Action depsgraph 事件（anim_dirty=True）单独兜底；这里
+    覆盖无 Action 事件的结构变化：action 增删/改名/换 id/use_cyclic/
+    frame_range、绑定 bone 通道集、播放范围、time_mode、scale、fps。
+    """
+    fr = getattr(action, "frame_range", None) if action is not None else None
+    return (
+        float(scale), float(fps), time_mode, ignored_mesh,
+        float(getattr(scene, "frame_start", 1) or 1),
+        float(getattr(scene, "frame_end", 250) or 250),
+        bone_channels,
+        None if action is None else (
+            getattr(action, "name", ""),
+            _anim_id(action),
+            bool(getattr(action, "use_cyclic", False)),
+            tuple(float(x) for x in fr) if fr else None,
+        ),
+    )
+
+
+def _pose_rotation_delta(pb: Any, rest_rot: Dict[str, List[float]],
+                         bname: str) -> List[float]:
+    """pose bone 当前帧 → BB 内部 rotation delta（相对 rest，度）。"""
+    m_self = getattr(pb, "matrix", None)
+    if m_self is None:
+        return list(rest_rot.get(bname, [0.0, 0.0, 0.0]))
+    parent = getattr(pb, "parent", None)
+    m_parent = getattr(parent, "matrix", None) if parent is not None else None
+    rel = m_self if m_parent is None else (_mat_inv(m_parent) @ m_self)
+    e = _mat_to_euler_xzy(rel)
+    if e is None:
+        return list(rest_rot.get(bname, [0.0, 0.0, 0.0]))
+    deg = _rotation_from_euler_xzy(e)
+    return rotation_delta_near(deg, rest_rot.get(bname, [0.0, 0.0, 0.0]))
+
+
+def _pose_position_delta(pb: Any, rest_pivot: Dict[str, List[float]],
+                         bname: str, centered_grid: bool) -> List[float]:
+    """pose bone 当前帧 → BB 内部 position delta（相对 rest，相对 bone）。"""
+    m = getattr(pb, "matrix", None)
+    if m is None:
+        return [0.0, 0.0, 0.0]
+    try:
+        head = (m[0][3], m[1][3], m[2][3])
+    except Exception:
+        return [0.0, 0.0, 0.0]
+    pivot = _pivot_from_bl(head, centered_grid)
+    rp = rest_pivot.get(bname, [0.0, 0.0, 0.0])
+    return [pivot[i] - rp[i] for i in range(3)]
+
+
+def _pose_scale_delta(pb: Any) -> List[float]:
+    """pose bone scale → BB 内部 scale keyframe（相对 rest=1，swap 内部序）。"""
+    s = tuple(float(x) for x in getattr(pb, "scale", (1.0, 1.0, 1.0)))
+    return [s[0], s[2], s[1]]
+
+
+def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
+                               time_mode: str, anim_dirty: bool,
+                               bone_id_by_name: Dict[str, str],
+                               rest_rot: Dict[str, List[float]],
+                               rest_pivot: Dict[str, List[float]],
+                               centered_grid: bool) -> Tuple[list, int]:
+    """armature pose bone 动画 → (animations, ignored_mesh)。
+
+    - 只输出已同步 bone（bone_id_by_name 命中）的通道；用户自建 bone 跳过。
+    - 通道独立帧集：每个通道只输出该通道有 keyframe 的帧。
+    - time_mode：'frame' 帧号直映（相对播放范围起点偏移，负帧 clamp 0）/
+      'normalized' 时间归一化（动画首帧映射 0）。
+    - 播放长度跟随 scene.frame_start..frame_end（与几何 length 语义一致）。
+    """
+    global _anim_last_binding, _anim_last_result
+    fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
+    ad = getattr(arm, "animation_data", None)
+    action = getattr(ad, "action", None) if ad is not None else None
+    # mesh 挂 action = 无法同步（Bedrock cube 不能动画），计数面板警告
+    ignored_mesh = 0
+    for o in getattr(scene, "objects", ()) or ():
+        if getattr(o, "type", None) != 'MESH':
+            continue
+        oad = getattr(o, "animation_data", None)
+        if oad is not None and getattr(oad, "action", None) is not None:
+            ignored_mesh += 1
+
+    # 绑定结构指纹（便宜）：action 头信息 + bone 通道集（data_path，不读 keyframe）
+    bone_channels = set()
+    if action is not None:
+        for fc in _anim_fcurves(action, arm):
+            m = _pose_dp_re.match(getattr(fc, "data_path", ""))
+            if m:
+                bone_channels.add((m.group(1), m.group(2)))
+    bone_channels_t = tuple(sorted(bone_channels))
+    binding = _anim_binding(action, scene, scale, fps, time_mode,
+                            ignored_mesh, bone_channels_t)
+    if (not anim_dirty) and binding == _anim_last_binding \
+            and _anim_last_result is not None:
+        return _anim_last_result
+    if action is None:
+        result = ([], ignored_mesh)
+        _anim_last_binding, _anim_last_result = binding, result
+        return result
+
+    # fcurve → 通道帧集 + 插值索引
+    bone_frames: Dict[Tuple[str, str], set] = {}
+    interp_at: Dict[Tuple[str, str, float], str] = {}
+    for fc in _anim_fcurves(action, arm):
+        m = _pose_dp_re.match(getattr(fc, "data_path", ""))
+        if not m:
+            continue
+        bname = m.group(1)
+        if bname not in bone_id_by_name:
+            continue  # 用户自建（未同步）bone 的通道不参与
+        chan = _pose_channel_map[m.group(2)]
+        for kp in getattr(fc, "keyframe_points", []):
+            f = float(kp.co[0])
+            bone_frames.setdefault((bname, chan), set()).add(f)
+            interp_at[(bname, chan, f)] = getattr(kp, "interpolation", "LINEAR")
+    if not bone_frames:
+        result = ([], ignored_mesh)
+        _anim_last_binding, _anim_last_result = binding, result
+        return result
+
+    frames_all = sorted({f for fs in bone_frames.values() for f in fs})
+    first = min(frames_all)
+
+    # 逐帧采样 pose（相对 rest 的 delta）
+    per_bone: Dict[Tuple[str, str], Dict[float, List[float]]] = {}
+    original_frame = getattr(scene, "frame_current", 1)
+    try:
+        for f in frames_all:
+            scene.frame_set(int(f))
+            for (bname, chan) in bone_frames:
+                if f not in bone_frames[(bname, chan)]:
+                    continue
+                try:
+                    pb = arm.pose.bones[bname]
+                except (KeyError, AttributeError):
+                    continue
+                if chan == "rotation":
+                    val = _pose_rotation_delta(pb, rest_rot, bname)
+                elif chan == "position":
+                    val = _pose_position_delta(pb, rest_pivot, bname,
+                                               centered_grid)
+                else:
+                    val = _pose_scale_delta(pb)
+                per_bone.setdefault((bname, chan), {})[f] = val
+    finally:
+        scene.frame_set(original_frame)
+
+    # 通道独立帧集输出（bone id 与几何一致：拉取透传/名字哈希）
+    bones_out: Dict[str, Any] = {}
+    for bname in sorted({k[0] for k in bone_frames}):
+        chans: Dict[str, List[Any]] = {}
+        for chan in ("rotation", "position", "scale"):
+            kfs: List[Any] = []
+            for f in sorted(bone_frames.get((bname, chan), set())):
+                if (bname, chan) not in per_bone or f not in per_bone[(bname, chan)]:
+                    continue
+                interp = interp_at.get((bname, chan, f), "LINEAR")
+                if interp == "CONSTANT":
+                    interp_out = "step"
+                elif interp == "LINEAR":
+                    interp_out = "linear"
+                else:
+                    interp_out = "catmullrom"
+                val = per_bone[(bname, chan)][f]
+                if time_mode == 'normalized':
+                    t = (f - first) / fps
+                else:
+                    t = max(f - float(getattr(scene, "frame_start", 1) or 1),
+                            0.0) / fps
+                kfs.append({"time": round(t, 4),
+                            "value": [round(v, 4) for v in val],
+                            "interpolation": interp_out})
+            chans[chan] = kfs
+        bones_out[bone_id_by_name[bname]] = chans
+
+    use_cyclic = bool(getattr(action, "use_cyclic", False))
+    lo = float(getattr(scene, "frame_start", 1) or 1)
+    hi = float(getattr(scene, "frame_end", 250) or 250)
+    length = max(hi - lo, 0.0) / fps
+    animations = [{
+        "id": _anim_id(action),
+        "name": getattr(action, "name", "animation"),
+        "length": round(length, 4),
+        "loop": "loop" if use_cyclic else "once",
+        "fps": fps,
+        "bones": bones_out,
+    }]
+    result = (animations, ignored_mesh)
+    _anim_last_binding, _anim_last_result = binding, result
+    return result
+
+
+def serialize_mc_scene(scene: Any, scale: float = 16.0,
+                       time_mode: str = 'frame', anim_dirty: bool = True,
+                       return_ignored: bool = False) -> Any:
     """mcblend 场景 → SyncPayload（从 Blender 当前状态反推 BB 值）。
 
     scene 兼容 dict 形式（{"objects": [...], "name": ...}，离线测试用）。
+    time_mode/anim_dirty：动画懒算（watcher 传 scene.blockblend_time_mode 与
+    _anim_dirty）。return_ignored=True 时返回 (payload, ignored_mesh)。
     """
     if isinstance(scene, dict):
         objects = scene["objects"]
@@ -193,6 +477,10 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
     bone_id_by_name: Dict[str, str] = {}
     # 所有 bone 的 rest 矩阵（含用户自建——作为父引用参与局部旋转计算）
     bone_matrices: Dict[str, Any] = {}
+    # 动画 rest pose（阶段 3）：已同步 bone 的静态 pivot/rotation，供
+    # _serialize_pose_animations 算 keyframe delta（与几何同源）
+    rest_pivot: Dict[str, List[float]] = {}
+    rest_rot: Dict[str, List[float]] = {}
     for b in arm.data.bones:
         sv = _as_dict(stored_bones.get(b.name))
         if sv:
@@ -232,6 +520,10 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
                 rotation = _rotation_from_euler_xzy(e)
         except Exception:
             pass
+        # 动画 rest pose（阶段 3）：最终 pivot/rotation 就是 keyframe delta
+        # 的基准（静态姿态，BB 端 fix 对应物）
+        rest_pivot[b.name] = pivot
+        rest_rot[b.name] = rotation
         bones.append({
             "id": bone_id_by_name[b.name],
             "name": b.name,
@@ -310,8 +602,16 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0) -> Dict[str, Any]:
             "visibility": True,
         })
 
-    return {
+    # 动画（阶段 3）：pose bone 通道 → keyframe delta（F3，2026-08-23）
+    animations, ignored_mesh = _serialize_pose_animations(
+        scene, arm, scale, time_mode, anim_dirty,
+        bone_id_by_name, rest_rot, rest_pivot, centered_grid)
+
+    payload = {
         "protocol": "blockblend", "version": 3, "source": "blender",
         "scene_id": _scene_id(scene), "scale": float(scale),
-        "bones": bones, "cubes": cubes, "animations": [],
+        "bones": bones, "cubes": cubes, "animations": animations,
     }
+    if return_ignored:
+        return payload, ignored_mesh
+    return payload

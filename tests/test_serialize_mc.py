@@ -9,6 +9,7 @@ _mc_translate_delta + loader 的 _flip_*）模拟导入后的真实 Blender 状�
 反推与构建互逆。
 """
 import math
+import types
 
 import numpy as np
 
@@ -61,9 +62,11 @@ class _FakeArm:
     type = 'ARMATURE'
     name = "Armature"
 
-    def __init__(self, bones, stored):
+    def __init__(self, bones, stored, pose_bones=None, animation_data=None):
         self.data = _FakeArmData(bones)
         self._custom = stored
+        self.pose = _FakePose(pose_bones or [])
+        self.animation_data = animation_data
 
     def get(self, key, default=None):
         return self._custom.get(key, default)
@@ -473,6 +476,286 @@ def test_serialize_mc_centered_grid_roundtrip():
     ob = {b["name"]: b for b in out["bones"]}["Root"]
     assert all(abs(ob["pivot"][i] - java_bone_pivot[i]) < 1e-6
                for i in range(3)), f"bone pivot +8: {ob['pivot']}"
+
+
+# ── 动画（阶段 3：pose bone，2026-08-23）──────────────────────────
+
+
+class _FakeKeyframe:
+    def __init__(self, frame, value, interpolation='LINEAR'):
+        self.co = (float(frame), float(value))
+        self.interpolation = interpolation
+
+
+class _FakeFCurve:
+    def __init__(self, data_path, frames, interpolation='LINEAR'):
+        self.data_path = data_path
+        self.array_index = 0
+        self.keyframe_points = [_FakeKeyframe(f, v, interpolation)
+                                for f, v in frames]
+
+
+class _FakeAction:
+    def __init__(self, name, fcurves, use_cyclic=False, frame_range=None,
+                 anim_id=None):
+        self.name = name
+        self.fcurves = fcurves
+        self.use_cyclic = use_cyclic
+        self.frame_range = frame_range
+        self._custom = {"blockblend_id": anim_id} if anim_id else {}
+
+    def __getitem__(self, k):
+        return self._custom[k]
+
+    def __setitem__(self, k, v):
+        self._custom[k] = v
+
+
+class _FakeAnimData:
+    def __init__(self, action):
+        self.action = action
+        self.action_slot = None
+
+
+class _FakePoseBone:
+    def __init__(self, name, parent=None, matrix=None, scale=(1.0, 1.0, 1.0)):
+        self.name = name
+        self.parent = parent
+        self.matrix = matrix
+        self.scale = tuple(float(x) for x in scale)
+
+
+class _FakePose:
+    def __init__(self, bones):
+        self.bones = {b.name: b for b in bones}
+
+
+class _FakeScene:
+    """带帧切换的 fake 场景（动画测试）：frame_set 按表切 pose 矩阵。
+
+    只存 armature 空间 rest 矩阵 + (帧, bone) → pose 矩阵；frame_set(f)
+    时把每个 bone 的 matrix 切到 f 帧的 pose（无表项 = rest 静态）。
+    """
+
+    def __init__(self, arm, cubes, rest_matrices=None, frame_start=1,
+                 frame_end=250, fps=24):
+        self._arm = arm
+        self.objects = [arm] + cubes
+        self.name = "x"
+        self.render = types.SimpleNamespace(fps=fps)
+        self.frame_start = frame_start
+        self.frame_end = frame_end
+        self.frame_current = 1
+        # rest = pose bone 构造时的静态矩阵（与 armature 空间 rest 一致）
+        if rest_matrices is None:
+            rest_matrices = {b.name: b.matrix for b in arm.pose.bones.values()}
+        self._rest = dict(rest_matrices or {})
+        self._pose_at = {}
+
+    def set_pose(self, frame, bname, matrix):
+        self._pose_at[(int(frame), bname)] = matrix
+
+    def frame_set(self, f):
+        f = int(f)
+        self.frame_current = f
+        for bname, rest_m in self._rest.items():
+            self._arm.pose.bones[bname].matrix = \
+                self._pose_at.get((f, bname), rest_m)
+
+
+def _pose_world(rot_deg, head, parent_world):
+    """BB 内部度（相对父局部）→ armature 空间 pose 矩阵（jsonimport 约定）。"""
+    rot_geo = _flip_rotation(rot_deg)
+    e = (math.radians(rot_geo[0]), math.radians(rot_geo[2]),
+         -math.radians(rot_geo[1]))
+    m = np.eye(4)
+    m[:3, :3] = _euler_xzy_matrix(e)
+    m[:3, 3] = head
+    return parent_world @ m
+
+
+def _anim_scene(arm, cubes=None, **kw):
+    return _FakeScene(arm, cubes or [], **kw)
+
+
+def test_serialize_mc_pose_rotation_delta_and_parent_isolation():
+    """pose rotation delta 反推：相对 rest 的增量，父动画不污染子。
+
+    F3（2026-08-23）：Arm rest [0,15,0]，pose 帧 30 转 [0,25,0] → delta
+    [0,10,0]；Leg 自身不动但父 Arm 也动画 → Leg delta 必须 0（M_parent⁻¹
+    @ M_self 相消，与几何反推同式）。
+    """
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 15, 0]})
+    leg_head, leg_m = _build_bone({"pivot": [0, 4, 0], "rotation": [0, 0, 10]})
+    leg_rest_world = arm_m @ leg_m
+    action = _FakeAction("Walk", [
+        _FakeFCurve('pose.bones["Arm"].rotation_euler', [(1, 0), (30, 0)]),
+        _FakeFCurve('pose.bones["Leg"].rotation_euler', [(1, 0), (30, 0)]),
+    ], use_cyclic=True, anim_id="a1")
+    pb_arm = _FakePoseBone("Arm", None, matrix=arm_m)
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m),
+               _FakeBone("Leg", _FakeBone("Arm"), head=leg_head,
+                         matrix=leg_rest_world)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 15, 0]},
+            "Leg": {"id": "b2", "pivot": [0, 4, 0], "rotation": [0, 0, 10]}}},
+        pose_bones=[
+            pb_arm,
+            _FakePoseBone("Leg", pb_arm, matrix=leg_rest_world),
+        ],
+        animation_data=_FakeAnimData(action))
+    scene = _anim_scene(arm)
+    # Arm pose：内部 [0,25,0]（相对 rest [0,15,0] 的 delta [0,10,0]）
+    arm_pose_world = _pose_world([0, 25, 0], arm_head, np.eye(4))
+    scene.set_pose(30, "Arm", arm_pose_world)
+    # Leg pose：自身 rel 不变（leg_m），仅父 pose 作用 → world = 父pose @ own
+    scene.set_pose(30, "Leg", arm_pose_world @ leg_m)
+    out = serialize_mc_scene(scene, 16.0)
+    assert len(out["animations"]) == 1
+    anim = out["animations"][0]
+    assert anim["id"] == "a1" and anim["name"] == "Walk"
+    assert anim["loop"] == "loop", "use_cyclic → loop"
+    assert anim["fps"] == 24
+    bones = anim["bones"]
+    assert set(bones.keys()) == {"b1", "b2"}, "bone id 与几何一致（透传 id）"
+    # Arm: 帧 1 = rest → delta 0；帧 30 = +10°（内部 Y）
+    rot = {kf["time"]: kf["value"] for kf in bones["b1"]["rotation"]}
+    assert all(abs(rot[0.0][i]) < 1e-6 for i in range(3)), rot[0.0]
+    d30 = rot[1.2083]
+    assert abs(d30[0]) < 1e-6 and abs(d30[1] - 10.0) < 1e-6 \
+        and abs(d30[2]) < 1e-6, f"Arm delta: {d30}"
+    # Leg: 父动画不污染 → delta 恒 0
+    lrot = {kf["time"]: kf["value"] for kf in bones["b2"]["rotation"]}
+    assert all(abs(lrot[1.2083][i]) < 1e-6 for i in range(3)), \
+        f"Leg delta 必须 0（父 pose 相消）: {lrot[1.2083]}"
+
+
+def test_serialize_mc_pose_position_and_scale_delta():
+    """position/scale delta：相对 rest 的差 / 相对 1 的比值（swap 内部序）。"""
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    action = _FakeAction("Move", [
+        _FakeFCurve('pose.bones["Arm"].location', [(1, 0), (20, 0)]),
+        _FakeFCurve('pose.bones["Arm"].scale', [(1, 1), (20, 1)]),
+    ], anim_id="a2")
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)],
+        animation_data=_FakeAnimData(action))
+    scene = _anim_scene(arm, frame_end=120, fps=30)
+    # pose 帧 20：head 移到 BL (0.25, 0.5, 0)（= 内部 pivot [−4, 8, 0]?），
+    # scale (1, 2, 1)（BL y 翻倍 = 内部 z ×2）
+    head20 = (0.25, 0.5, 0.0)
+    m20 = np.eye(4)
+    m20[:3, 3] = head20
+    scene.set_pose(20, "Arm", m20)
+    scene._arm.pose.bones["Arm"].scale = (1.0, 2.0, 1.0)
+    out = serialize_mc_scene(scene, 16.0)
+    anim = out["animations"][0]
+    bones = anim["bones"]["b1"]
+    # position delta：pivot(20) − rest pivot。rest pivot [0,8,0]；
+    # head20 = (0.25,0.5,0) → _pivot_from_bl = (−4, 0, 8) → delta (−4,−8,8)
+    pos = {kf["time"]: kf["value"] for kf in bones["position"]}
+    d = pos[round(19 / 30, 4)]
+    assert all(abs(d[i] - [-4, -8, 8][i]) < 1e-6 for i in range(3)), f"pos: {d}"
+    # scale delta：swap [sx, sz, sy] = [1, 1, 2]
+    scl = {kf["time"]: kf["value"] for kf in bones["scale"]}
+    assert all(abs(scl[round(19 / 30, 4)][i] - [1, 1, 2][i]) < 1e-6
+               for i in range(3)), f"scale: {scl}"
+
+
+def test_serialize_mc_pose_interpolation_and_time_mode():
+    """插值映射（LINEAR/CONSTANT/其它）+ normalized 时间模式。"""
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    action = _FakeAction("Walk", [
+        _FakeFCurve('pose.bones["Arm"].rotation_euler', [(10, 0), (20, 0)],
+                    interpolation='CONSTANT'),
+    ], anim_id="a3")
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)],
+        animation_data=_FakeAnimData(action))
+    scene = _anim_scene(arm, frame_start=5, fps=24)
+    out = serialize_mc_scene(scene, 16.0, time_mode='normalized')
+    kfs = out["animations"][0]["bones"]["b1"]["rotation"]
+    # normalized：首帧 10 → time 0；帧 20 → (20−10)/24
+    assert kfs[0]["time"] == 0.0
+    assert abs(kfs[1]["time"] - round(10 / 24, 4)) < 1e-9
+    assert kfs[0]["interpolation"] == "step", "CONSTANT → step"
+    # frame 模式：相对播放范围起点（frame_start=5），帧 10 → (10−5)/24
+    out2 = serialize_mc_scene(scene, 16.0, time_mode='frame')
+    kfs2 = out2["animations"][0]["bones"]["b1"]["rotation"]
+    assert abs(kfs2[0]["time"] - round(5 / 24, 4)) < 1e-9, kfs2[0]
+
+
+def test_serialize_mc_pose_animation_lazy_cache():
+    """懒算：anim_dirty=False 且绑定结构不变 → 复用上次输出（不采样）。"""
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    action = _FakeAction("Walk", [
+        _FakeFCurve('pose.bones["Arm"].rotation_euler', [(1, 0), (30, 0)]),
+    ], anim_id="a4")
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)],
+        animation_data=_FakeAnimData(action))
+    scene = _anim_scene(arm)
+    scene.set_pose(30, "Arm", _pose_world([0, 10, 0], arm_head, np.eye(4)))
+    out1 = serialize_mc_scene(scene, 16.0, anim_dirty=True)
+    d1 = out1["animations"][0]["bones"]["b1"]["rotation"][1]["value"]
+    assert abs(d1[1] - 10.0) < 1e-6
+    # 结构不变（帧集/data_path 同），anim_dirty=False → 复用，即使 pose 变了
+    scene.set_pose(30, "Arm", _pose_world([0, 99, 0], arm_head, np.eye(4)))
+    out2 = serialize_mc_scene(scene, 16.0, anim_dirty=False)
+    d2 = out2["animations"][0]["bones"]["b1"]["rotation"][1]["value"]
+    assert abs(d2[1] - 10.0) < 1e-6, "懒算复用旧结果（几何编辑不重算动画）"
+    # anim_dirty=True → 重算，反映新 pose
+    out3 = serialize_mc_scene(scene, 16.0, anim_dirty=True)
+    d3 = out3["animations"][0]["bones"]["b1"]["rotation"][1]["value"]
+    assert abs(d3[1] - 99.0) < 1e-6, "标脏后重算"
+
+
+def test_serialize_mc_pose_animation_skips_unknown_bone_and_counts_mesh():
+    """未同步 bone 的通道跳过；mesh 挂 action 计数 ignored（面板警告）。"""
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    action = _FakeAction("Walk", [
+        _FakeFCurve('pose.bones["Arm"].rotation_euler', [(1, 0), (30, 0)]),
+        _FakeFCurve('pose.bones["Custom"].rotation_euler', [(1, 0), (30, 0)]),
+    ], anim_id="a5")
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m),
+               _FakeBone("Custom", None)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m),
+                    _FakePoseBone("Custom", None, matrix=np.eye(4))],
+        animation_data=_FakeAnimData(action))
+    mesh = _FakeCube("M", "Arm", {"id": "c1"}, (0, 0, 0), (0, 0, 0), [],
+                     rotation_mode='XZY')
+    mesh.animation_data = _FakeAnimData(_FakeAction("MeshAnim", []))
+    scene = _anim_scene(arm, [mesh])
+    payload, ignored = serialize_mc_scene(scene, 16.0, return_ignored=True)
+    assert ignored == 1, "mesh 挂 action → 警告计数"
+    bones = payload["animations"][0]["bones"]
+    assert set(bones.keys()) == {"b1"}, \
+        f"未同步 bone（Custom）的通道必须跳过: {list(bones.keys())}"
+
+
+def test_serialize_mc_pose_animation_no_action():
+    """无 action → animations 空 + ignored 0（几何照常）。"""
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)])
+    out = serialize_mc_scene(_anim_scene(arm), 16.0)
+    assert out["animations"] == []
 
 
 def test_serialize_mc_rotation_mode_not_xzy_falls_back():

@@ -37,7 +37,7 @@
 |---|---|---|---|
 | D1 | 数据模型与身份（01） | 稳定 id ↔ uuid、类型覆盖、层级树、reparent 对账、Property 驱动序列化 | [已实现]（reparent round-trip 2026-08-23 测试锁定） |
 | D2 | 坐标与变换（02） | 坐标映射、枢轴、inflate/stretch、镜像、reparent 补偿、格式能力感知（centered_grid） | [已实现]（F2.6 2026-08-23） |
-| D3 | 动画（03） | keyframe rest delta、插值映射、时间模式、loop、Molang、uniform | 旧 Empty 体系 [已实现]；mcblend 迁移 [迁移中] |
+| D3 | 动画（03） | keyframe rest delta、插值映射、时间模式、loop、Molang、uniform | 双体系 BL→BB [已实现]（F3.1-3.5 2026-08-23）；拉取动画导入 F3.1 反向 [待做] |
 | D4 | UV（04） | per-face UV、box_uv 重建、v 翻转、rotation 规范化、纹理尺寸 | 旧体系 [已实现]；serialize_mc 编辑检测 [迁移中] |
 | D5 | 纹理（05） | 位图传输、flipbook、图层、材质组/PBR | 位图 [已实现]；flipbook/图层 [待做] |
 | D6 | 文件格式与 IO（06） | 快照投影、格式能力读取、离线 JSON 导入、版本迁移 | 快照/导入/格式能力读取 [已实现]（F6.3 2026-08-23）；版本迁移 F6.4 [待做] |
@@ -143,39 +143,43 @@
 
 **源码事实**：`animators[uuid]` 绑定 Group/Element（03 §1）；keyframe 值 = rest delta（03 §2.3）；插值 linear/step/bezier/catmullrom/smooth/hold（03 §1.1）；时间 `frame = scene.frame_start + time×fps`（03 §10.3）；loop once/loop/hold（03 §3）；Molang 表达式（03 §4）；Bedrock 导出 bezier 烘焙成密集关键帧、坐标翻转 x/y（03 §7.1）。
 
-#### F3.1 动画绑定与身份 [已实现（旧体系）/ 迁移中（mcblend）]
+#### F3.1 动画绑定与身份 [已实现（双体系，2026-08-23）]
 
 - 旧 Empty 体系：action ↔ Animation，id = `action.blockblend_id`（随 .blend 保存），共享 action 的多个 Empty 合并为一个 Animation。
 - 依据：BB 端动画经 `animators[uuid]` 绑元素 uuid、失败按名字大小写回退（03 §1）；同步必须用稳定 id 而非名字（03 §10.5）。
-- **mcblend 迁移（[迁移中]）**：pose bone ↔ BB bone（Group）动画通道 rotation/position/scale；绑定键 = bone id（拉取透传）。**待做子项**：serialize_mc 输出动画（现为空）、rest pose 采集（`bone.matrix_local` 反推、`M_parent⁻¹ @ M_self` 左乘——CLAUDE.md 已有 bone rotation 反推先例）、pose bone fcurve 读写（Blender 5.x `_fcurves_for` slot 通道）。
+- **mcblend 迁移（2026-08-23 完成 BL→BB）**：pose bone ↔ BB bone（Group）动画通道 rotation/position/scale，fcurve data_path `pose.bones["<名>"].rotation_euler/location/scale` 解析；绑定键 = bone id（拉取透传，`bone_id_by_name`）；action id = `blockblend_id`（item 语法写回，与几何 id 同语义）。只输出已同步 bone 的通道（用户自建 bone 跳过）。**BB→BL 拉取动画导入（jsonimport 建 action/fcurve）[待做]**——P1 验收的「拉取后改 pose」依赖它。
 
-#### F3.2 keyframe 值 = rest + delta [已实现（旧体系）/ 迁移中]
+#### F3.2 keyframe 值 = rest + delta [已实现（双体系，2026-08-23）]
 
 - 源码：播放 = `showDefaultPose` 复位 `fix_rotation/fix_position` 再累加插值（03 §2.2-2.3）→ keyframe 值是相对静止姿态的 delta。
 - 设计：Blender fcurve 值 = rest + 映射(delta)，逐轴（03 §10.1）。反向（BB→BL）：delta + rest 写 fcurve；rest 从对象静态姿态（`fix_rotation` 对应物）采集，**挂 action 的对象必须用记录值（`blockblend_rest_loc/rot`）不读属性**（求值驱动会把动画姿态当 rest → fcurve 累积漂移，CLAUDE.md 硬边界）。
-- 迁移注意：mcblend armature 下 rest pose = 骨骼静止姿态；拉取导入的 cube 有 keep-transform parentinv，反推 delta 必须走与几何反推同一矩阵链（serialize_mc 已有 bone rotation 反推）。
+- mcblend（BL→BB，2026-08-23）：pose bone 的 fcurve 值**天然是相对 rest 的 delta**（与 BB keyframe 语义一致），采样 frame_set(f) 后：
+  - rotation：局部旋转 = `M_parent⁻¹ @ M_self`（pose 矩阵链，父 pose 同时作用在 parent/self 上相消 → delta 只含 bone 自身变化），'XZY' 欧拉 → BB 内部度 → `rotation_delta_near`（就近消 ±360° 缠绕）；
+  - position：pose head（`pb.matrix` 平移）→ pivot，相对 rest pivot 的差；
+  - scale：`pb.scale` 相对 rest(1)，swap 内部序。
+  - rest 直接用静态值（matrix_local/head_local，与几何反推同源），**无需 frame_set 采样**。
 
-#### F3.3 插值映射 [已实现（旧体系）/ 迁移中]
+#### F3.3 插值映射 [已实现（双体系，2026-08-23）]
 
 | Blender | Blockbench |
 |---|---|
 | LINEAR | linear |
 | CONSTANT | step |
 | BEZIER | catmullrom（视觉近似，非精确贝塞尔；BB 导出 bezier 会被烘焙成密集采样点，03 §7.1） |
-| —（BB→BL）| 密集关键帧 + linear/catmullrom 原样导入 |
+| —（BB→BL）| 密集关键帧 + linear/catmullrom 原样导入（拉取动画导入 [待做]） |
 
 - `max_data_points:2` 的 pre/post 双值（bezier/catmullrom 进出值，03 §1.2）在 Blender 侧无需表达（BEZIER 控制柄天然双值）；**反向导入**（BB bezier → BL BEZIER）可选：读 `bezier_left/right_time/value` 映射控制柄，或按烘焙关键帧导入为 linear（现状）。
 
-#### F3.4 时间模式与播放范围 [已实现（旧体系）/ 迁移中]
+#### F3.4 时间模式与播放范围 [已实现（双体系，2026-08-23）]
 
 - 帧号模式：`frame = scene.frame_start + time×fps`（03 §10.3）；时间换算模式：首帧归一化到 0。
 - animation length 跟随播放范围 `(frame_end−frame_start)/fps`（CLAUDE.md 硬边界）；**不做 keyframe 帧号裁剪**（默认 frame_start=1 会吞帧 0）。
-- 播放范围变化 = 绑定结构变化 → 强制重算动画指纹（`_anim_fingerprint` 含 frame_start/end）。
+- 播放范围变化 = 绑定结构变化（`_anim_binding` 含 frame_start/end）→ 强制重算。
 
-#### F3.5 loop 三态 [已实现（旧体系）/ 迁移中]
+#### F3.5 loop 三态 [已实现（双体系，2026-08-23）]
 
 - `once → loop:false`；`loop → loop:true / action.use_cyclic=True`；`hold → hold_on_last_frame`（03 §10.8）。
-- 反向：BB `loop:true` → Blender cyclic；`hold_on_last_frame` → hold 语义（末端 clamp，03 §3 `Math.min(Timeline.time, length)`）。
+- 反向：BB `loop:true` → Blender cyclic；`hold_on_last_frame` → hold 语义（末端 clamp，03 §3 `Math.min(Timeline.time, length)`）（拉取动画导入 [待做]）。
 
 #### F3.6 Molang 表达式 [已实现（纯数值）/ 待做（表达式保留）]
 
@@ -396,7 +400,7 @@ BL→BB 实时几何 + 动画（旧体系）+ BB→BL 手动拉取 + mcblend 导
 验收：README「验证状态」各段（自动化 Python 310/TS 89 + headless 真机 round-trip 0 差异）。
 
 ### P1（当前：mcblend 迁移收尾）[迁移中]
-- D3：动画迁移 pose bone/rest delta（F3.1/F3.2/F3.3 迁移子项）——serialize_mc 输出动画、rest pose 采集、`_fcurves_for` slot 通道。
+- D3 动画 BL→BB 已交付（2026-08-23：serialize_mc 输出 pose bone keyframe delta、懒算、插值/时间/loop 双体系一致）；**BB→BL 拉取动画导入（jsonimport 建 action/fcurve）[待做]**。
 - D4/D5：UV/材质/可见性编辑检测（F4.1/F5.5）——serialize_mc 从 Blender 当前状态反推 UV/纹理/隐藏。
 - 端到端 round-trip 自动测试（拉取 → 编辑 → 推回 → 快照对比）。
 验收：拉取导入的 armature 模型在 Blender 中改 pose/UV/材质/隐藏 → 推回 BB 数值与手工编辑一致；round-trip 测试覆盖 5 种旋转 + 嵌套 + 镜像 + inflate。

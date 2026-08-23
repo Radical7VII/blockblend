@@ -970,10 +970,13 @@ def test_serialize_passes_anim_dirty_and_clears(fake_bpy):
     scene.blockblend_time_mode = "frame"
     scene.blockblend_anim_warning = ""
     with mock.patch("blender_addon.serialize_mc.serialize_mc_scene",
-                    return_value=PAYLOAD) as ser:
+                    return_value=(PAYLOAD, 0)) as ser:
         payload = watcher._serialize(scene)
     assert payload is PAYLOAD
-    ser.assert_called_once_with(scene, scale=watcher._scale())
+    # 2026-08-23（F3）：serialize_mc_scene 带 time_mode/anim_dirty/return_ignored
+    ser.assert_called_once_with(scene, scale=watcher._scale(),
+                                time_mode="frame", anim_dirty=True,
+                                return_ignored=True)
     assert watcher._anim_dirty is False, "序列化成功后清脏，下轮几何编辑懒算"
 
 
@@ -987,7 +990,7 @@ def test_serialize_scene_switch_forces_anim_dirty(fake_bpy):
     scene.blockblend_time_mode = "frame"
     scene.blockblend_anim_warning = ""
     with mock.patch("blender_addon.serialize_mc.serialize_mc_scene",
-                    return_value=PAYLOAD):
+                    return_value=(PAYLOAD, 0)):
         watcher._serialize(scene)
     assert watcher._serialized_scene_id == "s2"
     assert watcher._anim_dirty is False, "成功后清脏"
