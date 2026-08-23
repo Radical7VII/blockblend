@@ -802,10 +802,27 @@ def test_serialize_pose_preview_skips_unknown_bone():
             "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
         pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m),
                     _FakePoseBone("Custom", None, matrix=np.eye(4))])
-    out = serialize_pose_preview(_anim_scene(arm), 16.0)
+    scene = _anim_scene(arm)
+    # 转 arm（非 0 delta）→ 只发 b1；Custom 即使转也不发（未同步）
+    scene.set_pose(30, "Arm", _pose_world([0, 10, 0], arm_head, np.eye(4)))
+    scene.set_pose(30, "Custom", _pose_world([0, 99, 0], (0, 0, 0), np.eye(4)))
+    scene.frame_set(30)
+    out = serialize_pose_preview(scene, 16.0)
     assert out is not None
     assert set(out["bones"].keys()) == {"b1"}, \
         f"未同步 bone（Custom）必须跳过: {list(out['bones'].keys())}"
+
+
+def test_serialize_pose_preview_all_zero_returns_none():
+    """全 0（无变化）→ None 不发送（操作粒度：子节点 delta=0 不触发）。"""
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)])
+    out = serialize_pose_preview(_anim_scene(arm), 16.0)
+    assert out is None, "全 0（未操作）→ 不发送，BB 端不碰任何 bone"
 
 
 def test_serialize_mc_rotation_mode_not_xzy_falls_back():

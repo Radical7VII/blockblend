@@ -680,11 +680,21 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
             pb = arm.pose.bones[bname]
         except (KeyError, AttributeError):
             continue
+        rot = _pose_rotation_delta(pb, rest_rot, bname)
+        pos = _pose_position_delta(pb, rest_pivot, bname, centered_grid)
+        scl = _pose_scale_delta(pb)
+        # **只发 delta 非 0 的 bone**（操作粒度，2026-08-23 用户决策）：
+        # 只移动 arm 时子 bone delta=0 不进 payload → BB 端完全不碰子节点
+        #（此前全量发送，BB 对 delta=0 的子也 set(fix+0)，覆盖子原有显示/动画
+        # 值 = 「子被连带移动」）。全 0 时返回 None 不发送（无变化不触发）。
+        # scale 的 rest 基准是 1（比值），非 0 判断用 |v−1|。
+        if all(abs(v) < 1e-9 for v in rot + pos) \
+                and all(abs(v - 1.0) < 1e-9 for v in scl):
+            continue
         bones_out[bid] = {
-            "rotation": _pose_rotation_delta(pb, rest_rot, bname),
-            "position": _pose_position_delta(pb, rest_pivot, bname,
-                                             centered_grid),
-            "scale": _pose_scale_delta(pb),
+            "rotation": rot,
+            "position": pos,
+            "scale": scl,
         }
     if not bones_out:
         return None
