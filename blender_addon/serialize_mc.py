@@ -652,12 +652,24 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
     """
     if isinstance(scene, dict):
         objects = scene["objects"]
+        active = None
     else:
         objects = getattr(scene, "objects", [])
+        try:
+            import bpy  # 延迟 import：离线测试无 bpy
+            active = getattr(bpy.context, "active_object", None)
+        except Exception:
+            active = None
     armatures = [o for o in objects if getattr(o, "type", None) == 'ARMATURE']
     if not armatures:
         return None
-    arm = armatures[0]
+    # 优先用户正在操作的 armature（active_object 是 ARMATURE 时）；多 armature
+    # 场景下 armatures[0] 可能是未操作的那个 → pose 全 0（2026-08-23 实测）。
+    if active is not None and getattr(active, "type", None) == 'ARMATURE' \
+            and active in armatures:
+        arm = active
+    else:
+        arm = armatures[0]
     stored_bones = _as_dict(arm.get("blockblend_bb_bones")) or {}
     centered_grid = bool(arm.get("blockblend_centered_grid", True))
     _, bone_id_by_name, rest_pivot, rest_rot = _collect_bone_rest(
@@ -682,5 +694,6 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
     return {
         "frame": frame,
         "time": round(max(frame - frame_start, 0.0) / fps, 4),
+        "armature": getattr(arm, "name", "?"),
         "bones": bones_out,
     }

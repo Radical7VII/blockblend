@@ -355,6 +355,7 @@ def _on_pose_timer():
             ok, err = SyncClient.shared(_port()).post_pose(pose)
             if ok:
                 debuglog.log(f"[BL→BB] pose 预览已发送 帧={pose.get('frame')} "
+                             f"arm={pose.get('armature')} "
                              f"bones={len(pose.get('bones') or {})}"
                              + _pose_preview_sample(pose))
             else:
