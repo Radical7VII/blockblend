@@ -263,6 +263,9 @@ class Applier {
   }
 
   private clearAll(clearPersisted: boolean) {
+    const nB = Object.keys(this.boneNodes).length;
+    const nC = Object.keys(this.cubeNodes).length;
+    dbg(`[BL→BB] clearAll 删除 b=${nB} c=${nC} clearPersisted=${clearPersisted}`);
     for (const id in this.cubeNodes) { this.cubeNodes[id]?.remove(); }
     for (const id in this.boneNodes) {
       if (id !== ROOT_ID) this.boneNodes[id]?.remove();
@@ -306,6 +309,7 @@ class Applier {
     const diff = payload.deleted !== undefined
       ? this.incrementalDiff(payload)
       : computeDiff(this.lastPayload, payload);
+    dbg(`[BL→BB] apply ${payload.deleted !== undefined ? '增量' : '全量'} sceneChanged=${diff.sceneChanged} bones +${diff.bones.added.length}~${diff.bones.updated.length}-${diff.bones.removed.length} cubes +${diff.cubes.added.length}~${diff.cubes.updated.length}-${diff.cubes.removed.length} 内存表 b=${Object.keys(this.boneNodes).length} c=${Object.keys(this.cubeNodes).length}`);
     // 先恢复持久化绑定：重启后内存反查表为空，正向查找链靠 idMap 兜底
     this.loadIdMap(payload.scene_id);
     const uuidBones = this.indexUuidBones();
@@ -443,10 +447,12 @@ class Applier {
       delete this.boneNodes[id];
     }
     const ordered = this.topoOrder([...diff.bones.added, ...diff.bones.updated], byId);
+    let reused = 0, created = 0;
     for (const b of ordered) {
       if (b.id === ROOT_ID) continue;
       let g = this.resolveBone(b.id, uuidBones);
       if (!g) {
+        created++;
         g = new Group({
           name: b.name,
           origin: [...b.pivot] as [number, number, number],
@@ -458,6 +464,7 @@ class Applier {
         g.init();
         dbg(`[BL→BB] 新建 bone ${b.name}(${b.id}) pivot=${fmt(b.pivot)} rot=${fmt(b.rotation)} parent=${b.parent ?? 'root'}`);
       } else {
+        reused++;
         g.name = b.name;
         g.origin = [...b.pivot] as [number, number, number];
         g.rotation = [...b.rotation] as [number, number, number];
@@ -473,6 +480,7 @@ class Applier {
       this.boneNodes[b.id] = g;
       this.boneIds.set(g, b.id);
     }
+    dbg(`[BL→BB] applyBones 复用=${reused} 新建=${created}`);
   }
 
   private topoOrder(bones: BonePayload[], byId: Record<string, BonePayload>): BonePayload[] {
@@ -501,6 +509,7 @@ class Applier {
     }
     for (const c of diff.cubes.added) this.addCube(c, uuidCubes, uuidBones);
     for (const c of diff.cubes.updated) this.updateCube(c, uuidBones);
+    dbg(`[BL→BB] applyCubes 完成（+${diff.cubes.added.length} ~${diff.cubes.updated.length} -${diff.cubes.removed.length}）内存表 c=${Object.keys(this.cubeNodes).length}`);
   }
 
   private applyAnimations(diff: Diff, uuidBones: Map<string, Group>) {
