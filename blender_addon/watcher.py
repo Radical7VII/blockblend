@@ -355,13 +355,26 @@ def _on_pose_timer():
             ok, err = SyncClient.shared(_port()).post_pose(pose)
             if ok:
                 debuglog.log(f"[BL→BB] pose 预览已发送 帧={pose.get('frame')} "
-                             f"bones={len(pose.get('bones') or {})}")
+                             f"bones={len(pose.get('bones') or {})}"
+                             + _pose_preview_sample(pose))
             else:
                 debuglog.log(f"[BL→BB] pose 预览发送失败: {err}")
         except Exception as e:
             debuglog.log(f"[BL→BB] pose 预览异常: {e}")
     threading.Thread(target=_do, daemon=True).start()
     return None
+
+
+def _pose_preview_sample(pose: Dict[str, Any]) -> str:
+    """pose 预览内容采样（诊断 2026-08-23：排查子 bone 连带旋转）。"""
+    bones = pose.get("bones") or {}
+    sample = list(bones.items())[:3]
+    if not sample:
+        return " (无 bone)"
+    parts = []
+    for bid, b in sample:
+        parts.append(f"{bid} r={b.get('rotation')} p={b.get('position')}")
+    return " | " + " ; ".join(parts) + (f" | 共{len(bones)}" if len(bones) > 3 else "")
 
 
 def _on_depsgraph_update(scene, depsgraph):

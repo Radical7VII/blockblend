@@ -346,7 +346,12 @@ BBPlugin.register('blockblend', {
       // 非 SyncPayload：BL Pose Mode 移动/旋转骨骼（不插帧）→ 纯预览当前帧
       // 姿势（不落 keyframe）。旧插件 404（BL 端只记日志不重试）。
       onPose: (pose) => {
-        dbg(`[BL→BB] 收到 pose 帧=${pose.frame} time=${pose.time} bones=${Object.keys(pose.bones ?? {}).length}`);
+        const bones = Object.keys(pose.bones ?? {});
+        const sample = bones.slice(0, 3).map((id) => {
+          const b = (pose.bones as any)[id];
+          return `${id} r=${JSON.stringify(b?.rotation)} p=${JSON.stringify(b?.position)}`;
+        }).join(' ; ');
+        dbg(`[BL→BB] 收到 pose 帧=${pose.frame} time=${pose.time} bones=${bones.length}${sample ? ` | ${sample}` : ''}`);
         return applier.applyPose(pose);
       },
     });
