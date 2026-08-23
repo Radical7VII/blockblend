@@ -836,6 +836,11 @@ def stop():
     global _pose_timer, _pose_dirty
     _anim_dirty = True
     _pose_dirty = False
+    try:
+        from .serialize_mc import reset_pose_tracking
+        reset_pose_tracking()
+    except Exception:
+        pass
     # 代际作废：在途线程的 _update_ui 与本代际不符 → 直接丢弃，不碰
     # _sending/基线。否则 stop→start 快速切换时旧线程结果污染新发送状态。
     _active_send_id += 1
@@ -908,6 +913,11 @@ def unregister():
     global _anim_dirty, _serialized_scene_id
     _anim_dirty = True
     _serialized_scene_id = None
+    try:
+        from .serialize_mc import reset_pose_tracking
+        reset_pose_tracking()
+    except Exception:
+        pass
     _active_send_id += 1
     for t in (_timer, _retry_timer):
         if t is not None:

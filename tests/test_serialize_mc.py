@@ -12,16 +12,26 @@ import math
 import types
 
 import numpy as np
+import pytest
 
 from blender_addon.serialize_mc import (serialize_mc_scene, _pivot_from_bl,
                                         _rotation_from_euler_xzy,
                                         _size_origin_from_verts,
                                         _mat_to_euler_xzy,
-                                        serialize_pose_preview)
+                                        serialize_pose_preview,
+                                        reset_pose_tracking)
 from blender_addon.loader import _flip_origin, _flip_pivot, _flip_rotation
 from blender_addon.jsonimport import (_mc_vec, _mc_set_size_positions,
                                        _mc_translate_delta,
                                        BONE_TAIL_LENGTH)
+
+
+@pytest.fixture(autouse=True)
+def _reset_pose_tracking():
+    """pose 归零跟踪是 serialize_mc 模块级状态，测试间隔离。"""
+    reset_pose_tracking()
+    yield
+    reset_pose_tracking()
 
 
 # ── fake（模拟 jsonimport 构建后的 Blender 对象）───────────────────
@@ -801,6 +811,75 @@ def test_pose_position_delta_is_parent_space():
     assert "b2" in bones2, "Leg 自身移动必须触发"
     assert abs(bones2["b2"]["position"][0] - (-4.0)) < 1e-6, \
         f"Leg 自身移动 position delta（BL x +0.25 = BB x −4）: {bones2['b2']['position']}"
+
+
+def test_pose_preview_zero_reset_after_esc():
+    """ESC/复位（delta 全 0）→ 发送归零让 BB 恢复（2026-08-23 用户实测）。
+
+    回归：旧逻辑全 0 返回 None 不发送 → BB 保持最后一次非 0 姿势。
+    现在：上次发过非 0 → 全 0 时发归零 payload；连续全 0 不再发。
+    """
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)])
+    scene = _anim_scene(arm)
+    # 1) 转 arm 30° → 发送非 0
+    scene.set_pose(30, "Arm", _pose_world([0, 30, 0], arm_head, np.eye(4)))
+    scene.frame_set(30)
+    out = serialize_pose_preview(scene, 16.0)
+    assert out is not None and set(out["bones"].keys()) == {"b1"}
+    # 2) ESC 复位（rest）→ 发送归零（rotation [0,0,0]，BB 恢复 rest）
+    scene.set_pose(30, "Arm", arm_m)
+    scene.frame_set(30)
+    out2 = serialize_pose_preview(scene, 16.0)
+    assert out2 is not None, "ESC 复位必须发送归零（BB 恢复 rest）"
+    assert out2["bones"]["b1"]["rotation"] == [0.0, 0.0, 0.0]
+    assert out2["bones"]["b1"]["position"] == [0.0, 0.0, 0.0]
+    # 3) 再次全 0 → 无变化不发送
+    out3 = serialize_pose_preview(scene, 16.0)
+    assert out3 is None, "连续全 0 不再发送"
+
+
+def test_pose_preview_partial_reset():
+    """部分复位（A 回 0、B 仍非 0）→ A 发归零、B 保持（操作粒度 + 归零）。"""
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    leg_head, leg_m = _build_bone({"pivot": [0, 4, 0], "rotation": [0, 0, 0]})
+    leg_rest_world = arm_m @ leg_m
+    pb_arm = _FakePoseBone("Arm", None, matrix=arm_m)
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m),
+               _FakeBone("Leg", _FakeBone("Arm"), head=leg_head,
+                         matrix=leg_rest_world)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]},
+            "Leg": {"id": "b2", "pivot": [0, 4, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[pb_arm,
+                    _FakePoseBone("Leg", pb_arm, matrix=leg_rest_world)])
+    scene = _anim_scene(arm)
+    # 转 Arm 30° + Leg 自身移动 → b1 + b2 都发
+    arm_pose = _pose_world([0, 30, 0], arm_head, np.eye(4))
+    leg_m2 = leg_m.copy()
+    leg_m2[0][3] += 0.25
+    scene.set_pose(30, "Arm", arm_pose)
+    scene.set_pose(30, "Leg", arm_pose @ leg_m2)
+    scene.frame_set(30)
+    out = serialize_pose_preview(scene, 16.0)
+    assert set(out["bones"].keys()) == {"b1", "b2"}
+    # 复位 Arm（回 rest），Leg 世界随父联动、自身移动保持
+    # （真实 Blender：Leg 挂 Arm 下，父复位时世界自动跟随）
+    scene.set_pose(30, "Arm", arm_m)
+    scene.set_pose(30, "Leg", arm_m @ leg_m2)
+    scene.frame_set(30)
+    out2 = serialize_pose_preview(scene, 16.0)
+    bones2 = out2["bones"]
+    assert set(bones2.keys()) == {"b1", "b2"}
+    assert bones2["b1"]["rotation"] == [0.0, 0.0, 0.0], \
+        f"复位的 Arm 必须发归零: {bones2['b1']}"
+    assert abs(bones2["b2"]["position"][0] - (-4.0)) < 1e-6, \
+        f"Leg 保持非 0: {bones2['b2']}"
 
 
 def test_serialize_pose_preview_delta():

@@ -307,6 +307,19 @@ _pose_channel_map = {"rotation_euler": "rotation", "location": "position",
 _anim_last_binding: Optional[tuple] = None
 _anim_last_result: Optional[tuple] = None
 
+# 上次发送的 pose bone id 集（归零检测，2026-08-23）：BL 转骨后 ESC/复位
+# → delta 全 0 → 旧逻辑不发送 → BB 保持最后一次非 0 姿势（用户实测
+# 「ESC 取消 BB 不恢复」）。现在：delta=0 但上次发过 → 发送归零值，BB 恢复
+# rest；上次没发过 → 不碰（操作粒度）。stop/reset 时清空（reset_pose_tracking），
+# 避免跨会话把旧 bone 误发归零。
+_pose_last_sent: Optional[set] = None
+
+
+def reset_pose_tracking() -> None:
+    """清 pose 归零跟踪（addon stop/reset 时调用）。"""
+    global _pose_last_sent
+    _pose_last_sent = None
+
 
 def _anim_id(action: Any) -> str:
     """action 稳定 id（blockblend_id 自定义属性，item 语法写回，随 .blend 持久）。
@@ -752,7 +765,9 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
             pose_bones = eval_arm.pose.bones
     except Exception:
         pass
+    global _pose_last_sent
     bones_out: Dict[str, Any] = {}
+    zero_out: Dict[str, Any] = {}
     for bname, bid in bone_id_by_name.items():
         try:
             pb = pose_bones[bname]
@@ -764,18 +779,31 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
         # **只发 delta 非 0 的 bone**（操作粒度，2026-08-23 用户决策）：
         # 只移动 arm 时子 bone delta=0 不进 payload → BB 端完全不碰子节点
         #（此前全量发送，BB 对 delta=0 的子也 set(fix+0)，覆盖子原有显示/动画
-        # 值 = 「子被连带移动」）。全 0 时返回 None 不发送（无变化不触发）。
-        # scale 的 rest 基准是 1（比值），非 0 判断用 |v−1|。
+        # 值 = 「子被连带移动」）。scale 的 rest 基准是 1（比值），非 0 判断
+        # 用 |v−1|。
         if all(abs(v) < 1e-9 for v in rot + pos) \
                 and all(abs(v - 1.0) < 1e-9 for v in scl):
+            # delta 全 0：上次发过该 bone → 发送归零（ESC/复位，2026-08-23
+            # 用户实测「ESC 取消 BB 不恢复」）；上次没发过 → 不碰（操作粒度）。
+            if _pose_last_sent is not None and bid in _pose_last_sent:
+                zero_out[bid] = {
+                    "rotation": [0.0, 0.0, 0.0],
+                    "position": [0.0, 0.0, 0.0],
+                    "scale": [1.0, 1.0, 1.0],
+                }
             continue
         bones_out[bid] = {
             "rotation": rot,
             "position": pos,
             "scale": scl,
         }
-    if not bones_out:
+    if not bones_out and not zero_out:
         return None
+    nonzero = set(bones_out)
+    bones_out.update(zero_out)
+    # 跟踪集 = 当前**非 0** 的 bone（下次需要归零的对象）；发过归零的
+    # bone 已恢复 rest，不再记入——否则连续全 0 每 50ms 重复发归零。
+    _pose_last_sent = nonzero or None
     frame = float(getattr(scene, "frame_current", 1) or 1)
     fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
     frame_start = float(getattr(scene, "frame_start", 1) or 1)
