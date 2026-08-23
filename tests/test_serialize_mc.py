@@ -948,6 +948,50 @@ def test_serialize_pose_preview_all_zero_returns_none():
     assert out is None, "全 0（未操作）→ 不发送，BB 端不碰任何 bone"
 
 
+def test_serialize_pose_preview_float_noise_is_zero():
+    """float32 噪声级 delta（~1e-7）→ 视为 0 不发送（空场景不刷屏）。
+
+    回归（2026-08-23 用户实测「BL 无内容时同步刷屏」）：静止 armature 的
+    evaluated pose 与 rest 同值也有 ~1e-7 浮点噪声（position 偏差实测
+    1.19e-07/1.60e-07/5.96e-08），旧 1e-9 阈值把 3 个噪声 bone 当「变化」→
+    每 50ms 发一次 pose 预览 + 回声日志。_POSE_DELTA_EPS=1e-6 相对阈值吞掉。
+    """
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)])
+    scene = _anim_scene(arm)
+    # 模拟 evaluated pose 的 float32 噪声：head 平移 1e-8（BL 单位）→
+    # BB 内部 1.6e-7（实测噪声 1.19e-07/1.60e-07/5.96e-08 同级）
+    noisy = arm_m.copy()
+    noisy[0][3] += 1e-8
+    scene.set_pose(30, "Arm", noisy)
+    scene.frame_set(30)
+    out = serialize_pose_preview(scene, 16.0)
+    assert out is None, f"噪声级 delta 必须视为 0（否则空场景每 50ms 刷屏）: {out}"
+
+
+def test_serialize_pose_preview_small_real_move_detected():
+    """真实微移（0.01 BL 单位）必须检测到——阈值只吞 float32 噪声。"""
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)])
+    scene = _anim_scene(arm)
+    moved = arm_m.copy()
+    moved[0][3] += 0.01
+    scene.set_pose(30, "Arm", moved)
+    scene.frame_set(30)
+    out = serialize_pose_preview(scene, 16.0)
+    assert out is not None, "0.01 单位微移必须触发（pose 预览）"
+    assert abs(out["bones"]["b1"]["position"][0] - (-0.16)) < 1e-6, \
+        f"0.01 BL 单位 = BB 内部 0.16（×16 翻 X）: {out['bones']['b1']}"
+
+
 def test_serialize_mc_rotation_mode_not_xzy_falls_back():
     """rotation_mode 非 'XZY'（用户手改/旧对象）→ rotation 回退存值。"""
     c = {"origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],

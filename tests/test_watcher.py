@@ -991,6 +991,135 @@ def test_is_pose_event_detects_pose_movement(fake_bpy):
         assert watcher._is_pose_event(dg) is False, "非 Pose Mode 的 ARMATURE 不算"
 
 
+def test_depsgraph_pose_only_event_skips_main_sync(fake_bpy):
+    """纯 pose 事件（Pose Mode ARMATURE，无 Action/几何）只走 /pose 通道，
+    不进主同步——空场景/无内容时不再全量序列化 + 回声日志刷屏（2026-08-23）。"""
+    from blender_addon import watcher
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher._anim_dirty = False
+    with mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
+            mock.patch.object(watcher, "_is_pose_event", return_value=True), \
+            mock.patch.object(watcher, "_has_action_change", return_value=False), \
+            mock.patch.object(watcher, "_has_mesh_empty_update",
+                              return_value=False), \
+            mock.patch.object(watcher, "_mark_pose_dirty") as mpd, \
+            mock.patch.object(watcher, "_mark_dirty") as md:
+        watcher._on_depsgraph_update(scene, mock.MagicMock())
+    mpd.assert_called_once(), "纯 pose 事件必须走 /pose 通道"
+    md.assert_not_called(), "纯 pose 事件不得进主同步（回声空转）"
+
+
+def test_depsgraph_pose_event_with_mesh_still_main_syncs(fake_bpy):
+    """pose 事件混入 MESH 更新 → 主同步照常（几何编辑不能丢）。"""
+    from blender_addon import watcher
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher._anim_dirty = False
+    with mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
+            mock.patch.object(watcher, "_is_pose_event", return_value=True), \
+            mock.patch.object(watcher, "_has_relevant_change",
+                              return_value=True), \
+            mock.patch.object(watcher, "_has_action_change", return_value=False), \
+            mock.patch.object(watcher, "_has_mesh_empty_update",
+                              return_value=True), \
+            mock.patch.object(watcher, "_mark_pose_dirty") as mpd, \
+            mock.patch.object(watcher, "_mark_dirty") as md:
+        watcher._on_depsgraph_update(scene, mock.MagicMock())
+    mpd.assert_called_once()
+    md.assert_called_once(), "混入几何变更必须进主同步"
+
+
+def test_depsgraph_pose_event_with_action_still_main_syncs(fake_bpy):
+    """pose 事件带 Action 变更（Pose Mode 插帧）→ 主同步照常（动画不能丢）。"""
+    from blender_addon import watcher
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher._anim_dirty = False
+    with mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
+            mock.patch.object(watcher, "_is_pose_event", return_value=True), \
+            mock.patch.object(watcher, "_has_relevant_change",
+                              return_value=True), \
+            mock.patch.object(watcher, "_has_action_change", return_value=True), \
+            mock.patch.object(watcher, "_has_mesh_empty_update",
+                              return_value=False), \
+            mock.patch.object(watcher, "_mark_pose_dirty") as mpd, \
+            mock.patch.object(watcher, "_mark_dirty") as md:
+        watcher._on_depsgraph_update(scene, mock.MagicMock())
+    mpd.assert_called_once()
+    md.assert_called_once(), "Pose Mode 插帧（Action 变更）必须进主同步"
+
+
+def test_timer_callback_echo_log_deduped(fake_bpy):
+    """同 fp 的回声只记一次日志（空场景 ARMATURE 事件循环不再刷屏）。"""
+    from blender_addon import watcher
+    watcher._last_echo_fp = None
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    logs = []
+    for _ in range(2):
+        watcher._timer = object()
+        watcher._dirty = True
+        watcher._sending = False
+        watcher._last_acked_fp = "fp-echo"
+        watcher._outgoing_fp = None
+        with mock.patch.object(watcher, "_serialize", return_value=PAYLOAD), \
+                mock.patch.object(watcher, "payload_fingerprint",
+                                  return_value="fp-echo"), \
+                mock.patch.object(watcher.debuglog, "log",
+                                  side_effect=logs.append):
+            watcher._timer_callback()
+    assert sum(1 for l in logs if "回声" in l) == 1, \
+        f"同 fp 回声必须只记一次（去重）: {logs}"
+
+
+def test_pose_timer_skips_identical_payload(fake_bpy):
+    """pose 内容与上次发送一致 → 不重发 POST（空场景事件循环不刷屏）。
+
+    2026-08-23：静止 armature 的 ARMATURE 事件持续触发，序列化结果每次
+    相同——内容指纹不变就跳过（与主同步 _last_acked_fp 回声判定同构）。
+    """
+    from blender_addon import watcher
+    watcher._last_pose_fp = None
+    sent = []
+    fake_client = mock.MagicMock()
+    fake_client.post_pose = lambda pose: sent.append(pose) or (True, "")
+
+    class FakeThread:
+        def __init__(self, target=None, daemon=None, args=()):
+            self.target = target
+
+        def start(self):
+            self.target()  # 同步执行线程体（post_pose 被 mock）
+
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    watcher._suspend_depth = 0
+    from blender_addon.client import SyncClient
+    pose = {"frame": 1.0, "time": 0.0, "armature": "Armature",
+            "bones": {"b1": {"rotation": [0, 0, 0], "position": [1.0, 0, 0],
+                             "scale": [1, 1, 1]}}}
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
+            mock.patch("blender_addon.serialize_mc.serialize_pose_preview",
+                       return_value=pose), \
+            mock.patch.object(watcher, "payload_fingerprint",
+                              return_value="fp-pose"), \
+            mock.patch.object(watcher, "_port", return_value=1234), \
+            mock.patch.object(watcher, "_scale", return_value=16.0), \
+            mock.patch.object(watcher.threading, "Thread", FakeThread), \
+            mock.patch.object(SyncClient, "shared",
+                              return_value=fake_client):
+        watcher._pose_dirty = True
+        watcher._on_pose_timer()
+        # 再触发一次（内容不变）→ 必须跳过
+        watcher._pose_dirty = True
+        watcher._on_pose_timer()
+    assert len(sent) == 1, f"相同 pose 内容只发一次: {sent}"
+    watcher._last_pose_fp = None
+
+
 def test_serialize_passes_anim_dirty_and_clears(fake_bpy):
     """_serialize 走 mcblend 序列化器（serialize_mc_scene），成功后清脏。"""
     from blender_addon import watcher
@@ -1144,6 +1273,27 @@ def test_mode_poll_sends_on_change_only(fake_bpy):
         watcher.bpy.context.mode = 'OBJECT'
         assert watcher._on_mode_poll() == watcher._MODE_POLL_INTERVAL
         assert sent == ['animate', 'edit'], "回 Object 发 edit"
+
+
+def test_retry_callback_suspended_reschedules_not_sends(fake_bpy):
+    """挂起期间（「同步到 Blender」/导入分块）退避重试不得推送 BB：重序列化
+    会抓半成品场景推给 Blockbench（2026-08-23 修，与防抖/pose/轮询同门）。
+    改排下一次退避重试，恢复后补发——force ack 已覆盖则回声吞掉。"""
+    from blender_addon import watcher
+    watcher._suspend_depth = 0
+    watcher._retry_timer = None
+    try:
+        with mock.patch.object(watcher, "_serialize") as ser, \
+                mock.patch.object(watcher, "_start_send") as send, \
+                mock.patch.object(watcher, "_schedule_retry") as retry:
+            watcher.suspend()
+            result = watcher._retry_callback()
+        assert result is None
+        assert not ser.called and not send.called, "挂起期间重试不得序列化/推送"
+        retry.assert_called_once(), "重试改排退避，恢复后补发不丢"
+    finally:
+        watcher._suspend_depth = 0
+        watcher._retry_timer = None
 
 
 def test_mode_poll_idles_when_disabled_or_suspended(fake_bpy):

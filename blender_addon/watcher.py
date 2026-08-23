@@ -29,6 +29,10 @@ _sending = False
 # 不同 = BL 侧真实编辑 → 推。receiver apply 成功后调用 ack_fingerprint()
 # 刷新基线——「BB 操作 → BL」与「BL 操作 → BB」严格单向，无回声、无定时抑制。
 _last_acked_fp: str | None = None
+# 上次记过日志的回声指纹（2026-08-23 空场景刷屏修复）：内容与 ack 基线一致
+# 但 depsgraph 事件反复触发时，同一 fp 的回声每 500ms 刷一条日志——只在
+# fp 变化时记一次。stop/unregister 时清零。
+_last_echo_fp: str | None = None
 # 在途发送的内容指纹（_timer_callback 设置，_update_ui 成功时前移 ack 基线）。
 # 模块级：_update_ui 是 _send 的嵌套闭包，看不到 _timer_callback 的局部变量。
 # _sending 保证同一时刻只有一个在途发送，无并发竞争。
@@ -208,6 +212,22 @@ def _has_relevant_change(depsgraph):
     return False
 
 
+def _has_mesh_empty_update(depsgraph) -> bool:
+    """depsgraph 是否有 MESH/EMPTY 数据块更新（几何/对象变更）。
+
+    Pose 预览专用（2026-08-23）：区分「纯 pose 事件」与「混入几何编辑」——
+    Pose Mode 摆骨发 ARMATURE 事件，主序列化输出（几何 rest + keyframe）不
+    变，只有 ARMATURE 的批次可跳过主同步；混入 MESH/EMPTY 时必须进主同步。
+    """
+    try:
+        for upd in depsgraph.updates:
+            if getattr(upd.id, "type", None) in ('MESH', 'EMPTY'):
+                return True
+    except Exception:
+        return True
+    return False
+
+
 def _frame_range_changed(scene) -> bool:
     """播放范围(frame_start/end)是否与上次同步时不同。"""
     global _last_frame_range
@@ -284,6 +304,10 @@ def resume() -> None:
 _POSE_DEBOUNCE_MS = 50
 _pose_timer = None
 _pose_dirty = False
+# 上次发送的 pose 预览内容指纹（2026-08-23 空场景刷屏修复）：静止/无内容时
+# depsgraph ARMATURE 事件持续触发，序列化结果每次相同——内容指纹不变就不
+# 重发（与主同步 _last_acked_fp 回声判定同构）。stop/unregister 时清零。
+_last_pose_fp: str | None = None
 
 
 def _is_pose_event(depsgraph) -> bool:
@@ -328,7 +352,7 @@ def _on_pose_timer():
     控制消息语义（同 /mode）：失败只记日志不重试，下次 pose 变化重发。
     enabled=False / 挂起 / 非 Pose Mode 时空转（停止后不拽 BB 姿势）。
     """
-    global _pose_timer, _pose_dirty
+    global _pose_timer, _pose_dirty, _last_pose_fp
     _pose_timer = None
     if not _pose_dirty:
         return None
@@ -348,6 +372,13 @@ def _on_pose_timer():
         return None
     if pose is None:
         return None
+    # 幂等：内容与上次发送一致（静止/空场景事件循环）→ 不重发，也不刷日志。
+    # 与主同步方向感知同构：序列化结果相同 = 没变 → 跳过。pose 变化（用户
+    # 操作）或归零（ESC）都会改变 payload 指纹 → 正常发送。
+    fp = payload_fingerprint(pose)
+    if fp == _last_pose_fp:
+        return None
+    _last_pose_fp = fp
 
     def _do():
         try:
@@ -370,14 +401,16 @@ def _pose_preview_sample(pose: dict) -> str:
     """pose 预览内容采样（诊断 2026-08-23：排查子 bone 连带旋转）。
 
     只打 **delta 非 0** 的 bone（前 3 个）——用户操作哪个 bone 就显示哪个，
-    全 0 时打前 1 个作为基线。
+    全 0 时打前 1 个作为基线。阈值与 serialize_mc 的 float32 噪声阈值一致
+    （静止 pose 的 ~1e-7 噪声不算变化，2026-08-23 空场景刷屏修复）。
     """
+    from .serialize_mc import _POSE_DELTA_EPS
     bones = pose.get("bones") or {}
     changed = []
     for bid, b in bones.items():
         r = b.get("rotation") or [0.0, 0.0, 0.0]
         p = b.get("position") or [0.0, 0.0, 0.0]
-        if any(abs(v) > 1e-9 for v in r + p):
+        if any(abs(v) > _POSE_DELTA_EPS for v in r + p):
             changed.append((bid, b))
         if len(changed) >= 3:
             break
@@ -415,6 +448,13 @@ def _on_depsgraph_update(scene, depsgraph):
     # pose 数据块事件 type 无值，会被 MESH/EMPTY/ARMATURE 门拦截。
     if _is_pose_event(depsgraph):
         _mark_pose_dirty()
+        # 纯 pose 事件（Pose Mode 摆骨，无 Action/几何变更）只走 /pose 通道，
+        # 不进主同步——主序列化输出（几何 rest + keyframe）不受实时 pose
+        # 影响，进了只会回声空转（空场景/无内容时每个 ARMATURE 事件都全量
+        # 序列化一次 + 回声日志刷屏，2026-08-23 用户实测）。
+        if not _has_action_change(depsgraph) \
+                and not _has_mesh_empty_update(depsgraph):
+            return
     if not _has_relevant_change(depsgraph):
         return
     # 只有 Action 事件才可能改动画输出(keyframe/结构)；纯几何编辑(MESH/EMPTY)
@@ -622,7 +662,11 @@ def _timer_callback():
     # 方向感知：内容与最后确认（BB 推来并 apply 后）一致 = 回声 → 不推
     fp = payload_fingerprint(payload)
     if fp == _last_acked_fp:
-        debuglog.log(f"[BL→BB] 回声/幂等，跳过推送 fp={fp[:8]}")
+        # 同 fp 反复触发（空场景 depsgraph 事件循环）只记一次日志，不刷屏
+        global _last_echo_fp
+        if fp != _last_echo_fp:
+            _last_echo_fp = fp
+            debuglog.log(f"[BL→BB] 回声/幂等，跳过推送 fp={fp[:8]}")
         _timer = None
         return None
     # BL→BB 增量同步（2026-08-07，与 BB→BL sentFps 对称）：
@@ -793,6 +837,13 @@ def _retry_callback():
     """重试 timer 回调（主线程）。重新序列化+发送；全量快照幂等，与防抖并发无害。"""
     global _retry_timer
     _retry_timer = None
+    if _suspend_depth:
+        # 挂起中（「同步到 Blender」/导入分块）：不得推送 BB——重试会重序列化
+        # 当前（半成品）场景推过去（2026-08-23 修，与 _timer_callback/pose/
+        # 模式/可见性轮询同门）。改排下一次退避重试，恢复后补发；若导入成功
+        # 的 force ack 已覆盖基线，补发被回声/幂等判定吞掉，不会白推。
+        _schedule_retry()
+        return None
     scene = bpy.context.scene
     if scene is None:
         return None
@@ -833,9 +884,11 @@ def stop():
     global _timer, _dirty, _retry_timer, _retry_attempt, _sending, _active_send_id
     # stop 后动画可能变：重开时强制全算（懒算缓存不可信）
     global _anim_dirty
-    global _pose_timer, _pose_dirty
+    global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
     _anim_dirty = True
     _pose_dirty = False
+    _last_pose_fp = None
+    _last_echo_fp = None
     try:
         from .serialize_mc import reset_pose_tracking
         reset_pose_tracking()
@@ -909,10 +962,12 @@ def unregister():
             pass
     global _timer, _retry_timer, _sending, _active_send_id, _vis_timer, _last_vis_sig
     global _mode_timer, _last_mode
-    global _pose_timer, _pose_dirty
+    global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
     global _anim_dirty, _serialized_scene_id
     _anim_dirty = True
     _serialized_scene_id = None
+    _last_pose_fp = None
+    _last_echo_fp = None
     try:
         from .serialize_mc import reset_pose_tracking
         reset_pose_tracking()

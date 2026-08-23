@@ -450,6 +450,29 @@ def _pose_scale_delta(pb: Any) -> List[float]:
     return [s[0], s[2], s[1]]
 
 
+# pose delta 的「视为零」阈值（2026-08-23 修）：evaluated pose 与 rest 同值
+# 也有 float32 矩阵噪声（实测 position 偏差 ~1e-7，随坐标量级增长）——旧
+# 1e-9 绝对阈值把噪声当「变化」→ 空场景（无内容）每个 ARMATURE 事件都发
+# 一次噪声 pose 预览 + 主同步回声日志刷屏（用户实测）。阈值相对 rest 取
+# 1e-6（ulp 1.19e-7 的 ~8 倍余量），真实摆动（≥ 0.01 单位/度）不受影响。
+_POSE_DELTA_EPS = 1e-6
+
+
+def _pose_delta_zero(rot: List[float], pos: List[float], scl: List[float],
+                     rest_rot: List[float], rest_pivot: List[float]) -> bool:
+    """pose delta 是否全部可视为 0（相对 rest 的 float32 噪声阈值）。"""
+    for v, r in zip(rot, rest_rot):
+        if abs(v) > _POSE_DELTA_EPS * max(1.0, abs(r)):
+            return False
+    for v, r in zip(pos, rest_pivot):
+        if abs(v) > _POSE_DELTA_EPS * max(1.0, abs(r)):
+            return False
+    for v in scl:
+        if abs(v - 1.0) > _POSE_DELTA_EPS:
+            return False
+    return True
+
+
 def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                                time_mode: str, anim_dirty: bool,
                                bone_id_by_name: Dict[str, str],
@@ -782,9 +805,12 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
         # 只移动 arm 时子 bone delta=0 不进 payload → BB 端完全不碰子节点
         #（此前全量发送，BB 对 delta=0 的子也 set(fix+0)，覆盖子原有显示/动画
         # 值 = 「子被连带移动」）。scale 的 rest 基准是 1（比值），非 0 判断
-        # 用 |v−1|。
-        if all(abs(v) < 1e-9 for v in rot + pos) \
-                and all(abs(v - 1.0) < 1e-9 for v in scl):
+        # 用 |v−1|。零判定用相对 rest 的 float32 噪声阈值（_pose_delta_zero）：
+        # 静止 armature 的 evaluated pose 也有 ~1e-7 噪声，1e-9 会把噪声当
+        # 「变化」→ 空场景每 50ms 发一次噪声 pose 预览 + 回声日志刷屏。
+        if _pose_delta_zero(rot, pos, scl,
+                            rest_rot.get(bname, [0.0, 0.0, 0.0]),
+                            rest_pivot_local.get(bname, [0.0, 0.0, 0.0])):
             # delta 全 0：上次发过该 bone → 发送归零（ESC/复位，2026-08-23
             # 用户实测「ESC 取消 BB 不恢复」）；上次没发过 → 不碰（操作粒度）。
             if _pose_last_sent is not None and bid in _pose_last_sent:
