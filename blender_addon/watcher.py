@@ -233,10 +233,15 @@ def _has_action_change(depsgraph) -> bool:
 
     两类触发都要认，否则漏同步 keyframe 编辑：
     1. Action 数据块事件（增删 keyframe 的一种路径）。
-    2. 挂 action 数据的对象事件（EMPTY/MESH）——实测(Blender 4.4)：改已有
-       keyframe 的 co、增删 keyframe(API 路径)、移动动画对象都只发对象事件、
-       **不发 Action**；只认 Action 会漏掉 keyframe 编辑（懒算复用旧动画）。
-    纯几何编辑（不挂 action 的 MESH/EMPTY 事件）→ 动画一定没变，可懒算。
+    2. 挂 action 数据的对象事件（EMPTY/MESH/ARMATURE）——实测(Blender
+       4.4)：改已有 keyframe 的 co、增删 keyframe(API 路径)、移动动画对象
+       都只发对象事件、**不发 Action**；只认 Action 会漏掉 keyframe 编辑
+       （懒算复用旧动画）。**ARMATURE（2026-08-23，F3）**：mcblend 场景
+       Pose Mode 移动/插帧骨骼发 ARMATURE 事件——不认的话 pose bone 动画
+       编辑不置 _anim_dirty → 懒算复用旧动画 → BB 动画模式不更新。
+    纯几何编辑（不挂 action 的 MESH/EMPTY/ARMATURE 事件）→ 动画一定没变，
+    可懒算（armature 编辑骨骼结构不算动画，但 Edit Mode 骨骼编辑会连带
+    _has_relevant_change 放行，动画输出不变 → 无害多算一次）。
     异常时保守返回 True（拿不准就全算，宁慢勿漏）。
     """
     try:
@@ -244,7 +249,7 @@ def _has_action_change(depsgraph) -> bool:
             o = upd.id
             if isinstance(o, bpy.types.Action):
                 return True
-            if getattr(o, "type", None) in ('EMPTY', 'MESH'):
+            if getattr(o, "type", None) in ('EMPTY', 'MESH', 'ARMATURE'):
                 ad = getattr(o, "animation_data", None)
                 if ad is not None and getattr(ad, "action", None) is not None:
                     return True

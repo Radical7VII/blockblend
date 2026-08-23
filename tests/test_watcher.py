@@ -915,6 +915,15 @@ def test_has_action_change_detects_action(fake_bpy):
         dg.updates = [mock.MagicMock(id=FakeObj('MESH', False)),
                       mock.MagicMock(id=FakeObj('EMPTY', True))]
         assert watcher._has_action_change(dg) is True
+        # mcblend 场景（2026-08-23，F3）：Pose Mode 移动/插帧骨骼发 ARMATURE
+        # 事件——挂 action 的 ARMATURE 必须算动画可能变（否则懒算复用旧动画，
+        # BB 动画模式不更新）；不挂 action 的 ARMATURE = 纯几何骨骼编辑
+        dg.updates = [mock.MagicMock(id=FakeObj('ARMATURE', True))]
+        assert watcher._has_action_change(dg) is True, \
+            "挂 action 的 ARMATURE 事件必须识别（pose bone 动画）"
+        dg.updates = [mock.MagicMock(id=FakeObj('ARMATURE', False))]
+        assert watcher._has_action_change(dg) is False, \
+            "不挂 action 的 ARMATURE 不算动画变更（纯骨骼编辑可懒算）"
 
 
 def test_depsgraph_action_event_marks_anim_dirty(fake_bpy):
