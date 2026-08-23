@@ -51,6 +51,18 @@ class MockCube {
   extend(data) { Object.assign(this, data); return this; }
   remove() { cubes.delete(this.uuid); }
 }
+// pose 预览（2026-08-23）：applyExternalPose 写 group.mesh 的
+// rotation/position/scale（fix + delta）。真实 mesh 是 THREE.Mesh。
+class MockMesh {
+  constructor() {
+    this.fix_rotation = { x: 0, y: 0, z: 0 };
+    this.fix_position = { x: 0, y: 0, z: 0 };
+    this.rotation = { x: 0, y: 0, z: 0, set(x, y, z) { this.x = x; this.y = y; this.z = z; } };
+    this.position = { x: 0, y: 0, z: 0, set(x, y, z) { this.x = x; this.y = y; this.z = z; } };
+    this.scale = { x: 1, y: 1, z: 1, set(x, y, z) { this.x = x; this.y = y; this.z = z; } };
+  }
+}
+
 class MockGroup {
   constructor(opts) {
     this.type = 'group';
@@ -59,6 +71,7 @@ class MockGroup {
     this.origin = opts.origin;
     this.rotation = opts.rotation;
     this.children = [];
+    this.mesh = new MockMesh();
     groups.set(this.uuid, this);
     // 只 push root：真实 Outliner.nodes 是 getter（Project.groups.concat(...)）
     // 可能崩，applier 走 outlinerNodes()/root 树遍历，不读 nodes。
@@ -683,40 +696,76 @@ test('cube 换父（更新路径）→ BB Cube 重挂新 bone，origin/pivot 应
   assert.equal(cubes.size, 2, '复用更新路径，不复制新 cube');
 });
 
-test('applyPose：播放头跟随 BL 帧 + 存外部 pose（resolveBone 过滤）', () => {
+test('applyPose：播放头跟随 BL 帧 + 外部 pose 应用到 bone mesh', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
   const full = fullPayload(); full.scene_id = 'pose-test';
   applier.apply(full);
   const savedTimeline = (globalThis as any).Timeline;
-  (globalThis as any).Timeline = { time: 0 };
+  const savedAnimator = (globalThis as any).Animator;
+  (globalThis as any).Timeline = { time: 0, setTime(t: number) { this.time = t; } };
+  (globalThis as any).Animator = { open: true, preview() {} };
   try {
     const r = applier.applyPose({
       frame: 30, time: 1.25,
       bones: {
-        b1: { rotation: [0, 10, 0], position: [0, 0, 0], scale: [1, 1, 1] },
+        b1: { rotation: [0, 10, 0], position: [1, 2, 3], scale: [1, 2, 1] },
         no_such_bone: { rotation: [0, 0, 0], position: [0, 0, 0], scale: [1, 1, 1] },
       },
     });
     assert.equal(r.ok, true);
     assert.equal((globalThis as any).Timeline.time, 1.25,
-      '播放头跟随 BL 当前帧（用户决策 2026-08-23）');
+      '播放头跟随 BL 当前帧（Timeline.setTime 驱动 UI 刷新）');
     const b1 = applier.boneNodes['b1'];
-    assert.ok(b1, 'b1 已建');
-    const ext = applier.externalPoseForGroup(b1);
-    assert.deepEqual(ext?.rotation, [0, 10, 0], '外部 pose 按 bone 存储');
-    // 不存在的 bone 被 resolveBone 过滤：externalPose 只含 b1
     const b2 = applier.boneNodes['b2'];
-    assert.equal(applier.externalPoseForGroup(b2), undefined,
-      '未发送的 bone 无外部 pose');
+    assert.ok(b1 && b2, 'b1/b2 已建');
+    // applyExternalPose（render_frame 钩子每帧调用）：b1 mesh = fix + delta
+    applier.applyExternalPose();
+    const DEG = Math.PI / 180;
+    assert.ok(Math.abs(b1.mesh.rotation.y - 10 * DEG) < 1e-9,
+      `b1 rotation 应用（fix=0 + delta 10°）: ${b1.mesh.rotation.y}`);
+    assert.equal(b1.mesh.position.x, 1, 'position delta 应用');
+    assert.equal(b1.mesh.scale.y, 2, 'scale delta 应用');
+    // 不存在的 bone 被过滤（resolveBone miss）→ 只有 b1 有外部 pose
+    assert.equal(b2.mesh.rotation.y, 0, '未发送的 bone 不应用');
+    // 清空后不再应用
+    applier.clearExternalPose();
+    b1.mesh.rotation.y = 0;
+    applier.applyExternalPose();
+    assert.equal(b1.mesh.rotation.y, 0, 'clear 后外部 pose 不再应用');
   } finally {
     (globalThis as any).Timeline = savedTimeline;
+    (globalThis as any).Animator = savedAnimator;
+  }
+});
+
+test('applyExternalPose 非动画模式不应用（Animator.open 守卫）', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const full = fullPayload(); full.scene_id = 'pose-test2';
+  applier.apply(full);
+  const savedTimeline = (globalThis as any).Timeline;
+  const savedAnimator = (globalThis as any).Animator;
+  (globalThis as any).Timeline = { time: 0, setTime(t: number) { this.time = t; } };
+  try {
+    // Animator 未定义（非动画模式）→ 存了 pose 也不应用
+    delete (globalThis as any).Animator;
+    const r = applier.applyPose({
+      frame: 1, time: 0,
+      bones: { b1: { rotation: [0, 5, 0], position: [0, 0, 0], scale: [1, 1, 1] } },
+    });
+    assert.equal(r.ok, true);
+    applier.applyExternalPose();
+    const b1 = applier.boneNodes['b1'];
+    assert.equal(b1.mesh.rotation.y, 0, '非动画模式不应用外部 pose');
+  } finally {
+    (globalThis as any).Timeline = savedTimeline;
+    (globalThis as any).Animator = savedAnimator;
   }
 });
 
 test('applyPose 非法 bone 不报错（resolveBone 三级回退 miss 跳过）', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
   const savedTimeline = (globalThis as any).Timeline;
-  (globalThis as any).Timeline = { time: 0 };
+  (globalThis as any).Timeline = { time: 0, setTime(t: number) { this.time = t; } };
   try {
     // 无工程：resolveBone 全部 miss → 空 externalPose，仍 ok（控制消息可丢）
     const r = applier.applyPose({

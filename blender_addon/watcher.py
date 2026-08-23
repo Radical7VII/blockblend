@@ -287,17 +287,23 @@ _pose_dirty = False
 
 
 def _is_pose_event(depsgraph) -> bool:
-    """depsgraph 是否有 pose 变化（Pose Mode 的 ARMATURE 事件）。
+    """depsgraph 是否有 pose 变化（Pose Mode 的 ARMATURE/pose 数据块事件）。
 
-    Pose Mode 移动/旋转骨骼（含不插帧）产生 ARMATURE 对象事件；Edit Mode
-    改骨骼结构也是 ARMATURE 事件，但 mode 是 EDIT 而非 POSE → 不算 pose。
+    Pose Mode 移动/旋转骨骼（含不插帧）产生 ARMATURE 对象事件或 pose 数据块
+    （bpy.types.Pose，type 无值）事件；Edit Mode 改骨骼结构也是 ARMATURE 事件，
+    但 mode 是 EDIT 而非 POSE → 不算 pose。pose 数据块用特征检测
+    （bone_groups 是 Pose 独有，armature data 没有）。
     """
     if _current_bb_mode() != 'animate':
         return False
     try:
         for upd in depsgraph.updates:
-            if getattr(upd.id, "type", None) == 'ARMATURE':
+            o = upd.id
+            t = getattr(o, "type", None)
+            if t == 'ARMATURE':
                 return True
+            if t is None and hasattr(o, "bones") and hasattr(o, "bone_groups"):
+                return True  # bpy.types.Pose（type 无值的非 ID 数据块）
     except Exception:
         return False
     return False
@@ -347,7 +353,10 @@ def _on_pose_timer():
         try:
             from .client import SyncClient
             ok, err = SyncClient.shared(_port()).post_pose(pose)
-            if not ok:
+            if ok:
+                debuglog.log(f"[BL→BB] pose 预览已发送 帧={pose.get('frame')} "
+                             f"bones={len(pose.get('bones') or {})}")
+            else:
                 debuglog.log(f"[BL→BB] pose 预览发送失败: {err}")
         except Exception as e:
             debuglog.log(f"[BL→BB] pose 预览异常: {e}")
@@ -378,13 +387,13 @@ def _on_depsgraph_update(scene, depsgraph):
         _anim_dirty = True
         _mark_dirty()
         return
-    if not _has_relevant_change(depsgraph):
-        return
     # Pose 预览（2026-08-23）：Pose Mode 移动/旋转骨骼（不插帧）→
-    # POST /pose 动画模式操作同步；同时也会走几何/动画检测（rest 不变 →
-    # 几何输出不变，无害多算一次）。
+    # POST /pose 动画模式操作同步。检查放在 _has_relevant_change **之前**：
+    # pose 数据块事件 type 无值，会被 MESH/EMPTY/ARMATURE 门拦截。
     if _is_pose_event(depsgraph):
         _mark_pose_dirty()
+    if not _has_relevant_change(depsgraph):
+        return
     # 只有 Action 事件才可能改动画输出(keyframe/结构)；纯几何编辑(MESH/EMPTY)
     # 不动动画 → 动画指纹可懒算复用。绑定结构变化(增删挂动画对象)由
     # serializer._anim_binding_from 兜底，无 Action 事件也会触发重算。

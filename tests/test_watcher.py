@@ -980,6 +980,10 @@ def test_is_pose_event_detects_pose_movement(fake_bpy):
     with mock.patch.object(watcher.bpy.context, "mode", 'POSE'):
         dg.updates = [mock.MagicMock(id=mock.MagicMock(type='ARMATURE'))]
         assert watcher._is_pose_event(dg) is True, "Pose Mode 骨骼移动必须识别"
+        # pose 数据块（bpy.types.Pose，type 无值，bone_groups 特征）
+        pose_id = mock.MagicMock(type=None, bones=[], bone_groups=[])
+        dg.updates = [mock.MagicMock(id=pose_id)]
+        assert watcher._is_pose_event(dg) is True, "pose 数据块事件必须识别"
         dg.updates = [mock.MagicMock(id=mock.MagicMock(type='MESH'))]
         assert watcher._is_pose_event(dg) is False, "MESH 事件不算 pose"
     with mock.patch.object(watcher.bpy.context, "mode", 'OBJECT'):

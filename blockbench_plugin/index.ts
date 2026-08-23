@@ -13,6 +13,8 @@ let loadListener: { delete(): void } | null = null;
 let newProjectListener: { delete(): void } | null = null;
 let debugSetting: { delete(): void } | null = null;
 let maxCubesSetting: { delete(): void } | null = null;
+// render_frame 监听句柄（2026-08-23，BL Pose 操作同步）：onunload 清理。
+let poseHook: { delete(): void } | null = null;
 
 // 双向同步 v2（spec 2026-08-04）：BB → BL 推送。
 // 操作完成粒度：Blockbench 事件驱动（源码验证 2026-08-04）：
@@ -334,7 +336,12 @@ BBPlugin.register('blockblend', {
       // BL→BB 模式切换（2026-08-22）：见 switchBlockbenchMode。mode 已由
       // server 路由校验为 'edit' | 'animate'。旧插件无此回调/BB 无对应
       // 模式时返回错误（BL 端只记日志，不重试）。
-      onMode: (mode) => switchBlockbenchMode(mode),
+      onMode: (mode) => {
+        // 切出动画模式（BL 离开 Pose Mode）→ 清外部 pose 预览，避免残留
+        // 旧姿势在下次进动画模式时误显示
+        if (mode === 'edit') applier.clearExternalPose();
+        return switchBlockbenchMode(mode);
+      },
       // BL Pose 预览（2026-08-23）：动画模式操作同步。控制消息（同 /mode）
       // 非 SyncPayload：BL Pose Mode 移动/旋转骨骼（不插帧）→ 纯预览当前帧
       // 姿势（不落 keyframe）。旧插件 404（BL 端只记日志不重试）。
@@ -343,8 +350,8 @@ BBPlugin.register('blockblend', {
         return applier.applyPose(pose);
       },
     });
-    // 动画模式渲染钩子：displayFrame 后覆盖 BL 外部 pose（纯预览）
-    installPosePreviewHook();
+    // 动画模式渲染钩子：render_frame 每帧应用 BL 外部 pose（纯预览）
+    poseHook = installPosePreviewHook();
     server.start(port).then(() => {
       Blockbench.showQuickMessage(`BlockBlend 监听 :${port}`, 2000);
     }).catch((e) => {
@@ -402,6 +409,9 @@ BBPlugin.register('blockblend', {
     loadListener = null;
     newProjectListener?.delete();
     newProjectListener = null;
+    poseHook?.delete();
+    poseHook = null;
+    applier.clearExternalPose();
     debugSetting?.delete();
     debugSetting = null;
     maxCubesSetting?.delete();
