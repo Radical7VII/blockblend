@@ -442,9 +442,15 @@ class GeometryImport:
             obj.matrix_parent_inverse = parent_inverse
         elif p == self._P_CORRECT:
             obj, bname = item
-            pb = self.armature.pose.bones[bname]
-            correction = self._mathutils.Matrix.Translation(pb.head - pb.tail)
-            obj.matrix_world = correction @ obj.matrix_world
+            # keep-transform 尾残留直接校正 **location**（BONE 空间，相对
+            # bone 局部）而非 world 平移（T(head−tail)）。world 平移经
+            # BONE parent 的 R⁻¹ 映射回 local 时引入 R 依赖误差——带 X/Z
+            # 旋转的父 bone 反推 pivot 偏（2026-08-23 用户「肩膀偏移」实测：
+            # X30 反推 (0,−2.4,16.64) vs 期望 (0,0,16)）。location 是相对
+            # bone 的局部坐标，直接减 BONE_TAIL_LENGTH 精确（任意旋转；
+            # Y 旋转下与旧 world 校正等价，2026-08-23 真机 6 组验证）。
+            loc = obj.location
+            obj.location = (loc[0], loc[1] - BONE_TAIL_LENGTH, loc[2])
 
     # ── 各工作项实现（mcblend 构建序列逐项复刻）──────────────────
 
