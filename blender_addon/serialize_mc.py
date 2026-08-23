@@ -674,10 +674,24 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
     centered_grid = bool(arm.get("blockblend_centered_grid", True))
     _, bone_id_by_name, rest_pivot, rest_rot = _collect_bone_rest(
         arm, stored_bones, centered_grid)
+    # pose_bone.matrix 是 depsgraph **求值结果**，不是存储值——直接读
+    # arm.pose.bones 拿到的可能是未求值的旧 pose（rest）→ 用户操作全 0
+    #（2026-08-23 实测：转 arm 但 delta 全 0，仅 3 个 bone 有 1e-7 浮点噪声）。
+    # 必须从 evaluated depsgraph 读取（求值后反映当前 pose 编辑）。
+    pose_bones = arm.pose.bones
+    try:
+        import bpy  # 延迟 import：离线测试无 bpy
+        dg = bpy.context.evaluated_depsgraph_get()
+        eval_arm = dg.objects.get(arm.name) if dg is not None else None
+        if eval_arm is not None and hasattr(eval_arm, "pose") \
+                and getattr(eval_arm.pose, "bones", None):
+            pose_bones = eval_arm.pose.bones
+    except Exception:
+        pass
     bones_out: Dict[str, Any] = {}
     for bname, bid in bone_id_by_name.items():
         try:
-            pb = arm.pose.bones[bname]
+            pb = pose_bones[bname]
         except (KeyError, AttributeError):
             continue
         rot = _pose_rotation_delta(pb, rest_rot, bname)
