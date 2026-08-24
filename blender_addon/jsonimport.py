@@ -187,6 +187,203 @@ def _geometry(geometry: Dict[str, Any]) -> Dict[str, Any]:
     return geometry
 
 
+# ── 动画导入（BB→BL，2026-08-24：F3.1 反向，jsonimport 建 action/fcurve）──
+#
+# mcblend 场景动画挂 armature：fcurve data_path =
+# `pose.bones["<名>"].rotation_euler / location / scale`（与 serialize_mc
+# 正读 _pose_dp_re 一致）。pose bone 的 location/rotation_euler/scale 是
+# **相对 rest 的 basis 增量**（rest 隐式 0/0/1）——与旧 Empty 体系
+# （importer._write_bone_channels 的 rest+delta）不同，**不需要加 rest**：
+# pose matrix = rest × basis，serialize_mc 正读时父逆相消 rest，round-trip
+# 一致（拉取 → 编辑 → 推回数值原样）。
+#
+# 逆映射（serialize_mc 正读的严格逆，见 serialize_mc._pivot_from_bl /
+# _rotation_from_euler_xzy / _pose_scale_delta）：
+#   rotation:  rotation_euler = (-rad(d0), rad(d1), rad(d2))  （XZY 序 Vector）
+#   position:  location       = (-d0/16, d2/16, d1/16)        （父空间位移，米）
+#   scale:     scale          = (d0, d2, d1)                   （swap y/z）
+# 不翻 X：动画 value 是 BB 内部坐标（snapshot.extractChannel 原样输出），
+# 与几何路径（loader 翻 X + _mc_vec 组合）**不同**，直接套 _rotation_from_euler_xzy
+# /_pivot_from_bl 的逆。**绝不可用 _mc_rotation/_mc_vec**（那是翻过 X 的
+# bedrock 约定几何），否则动画方向与静止姿态镜像。
+
+_ANIM_INTERP = {"linear": "LINEAR", "step": "CONSTANT",
+                "catmullrom": "BEZIER", "bezier": "BEZIER"}
+
+
+def _anim_rotation_to_bl(v: Collection[float]) -> Tuple[float, float, float]:
+    """BB 内部 rotation delta（度）→ pose bone rotation_euler（弧度，XZY 序）。
+
+    serialize_mc._rotation_from_euler_xzy((ax, az, ay)) = (-deg(ax), deg(ay),
+    deg(az))；逆：写 ax=-rad(d0)、ay=rad(d1)、az=rad(d2) → Vector (x,y,z) =
+    (-rad(d0), rad(d1), rad(d2))。round-trip：frame_set 后 pose 局部矩阵的
+    XZY 欧拉 = (ax, az, ay)，正读回 (d0, d1, d2)。
+    """
+    return (-math.radians(float(v[0])), math.radians(float(v[1])),
+            math.radians(float(v[2])))
+
+
+def _anim_position_to_bl(v: Collection[float]) -> Tuple[float, float, float]:
+    """BB 内部 position delta（像素）→ Blender 父空间位移（米）。
+
+    serialize_mc._pivot_from_bl(loc) = (-lx·16, lz·16, ly·16)；逆：写
+    (x,y,z) = (-d0/16, d2/16, d1/16) → 正读回 (d0, d1, d2)。
+    """
+    return (-float(v[0]) / MINECRAFT_SCALE_FACTOR,
+            float(v[2]) / MINECRAFT_SCALE_FACTOR,
+            float(v[1]) / MINECRAFT_SCALE_FACTOR)
+
+
+def _anim_scale_to_bl(v: Collection[float]) -> Tuple[float, float, float]:
+    """BB scale delta → Blender scale（serialize_mc._pose_scale_delta 的逆）。"""
+    return (float(v[0]), float(v[2]), float(v[1]))
+
+
+def _anim_frame_of(scene: Any, time: float, fps: float, time_mode: str) -> float:
+    """payload 时间（秒）→ Blender 帧号。与 serialize_mc 正读互逆。
+
+    'frame'（默认）：相对播放范围起点偏移（frame_start + time×fps）；
+    'normalized'：time×fps（无偏移，不可精确 round-trip，已知损耗）。
+    """
+    if time_mode == 'normalized':
+        return float(time) * fps
+    return (float(getattr(scene, "frame_start", 1) or 1)) + float(time) * fps
+
+
+def _anim_fcurves_for(action: Any, arm: Any):
+    """action 中 armature 的 fcurve 容器（兼容 4.4+ action slots）。
+
+    4.3 及更早：action.fcurves 直接返回（共享）；4.4+：经 arm 的
+    animation_data.action_slot 取 channelbag（importer._fcurves_for 同构，
+    obj → armature）。arm 尚无 slot（新挂 action）时返回 None——调用方
+    跳过清除/插值设置，keyframe_insert 会自动建 slot。
+    """
+    fcurves = getattr(action, "fcurves", None)
+    if fcurves is not None:
+        return fcurves
+    try:
+        from bpy_extras import anim_utils
+    except ImportError:
+        return None
+    ad = getattr(arm, "animation_data", None)
+    slot = getattr(ad, "action_slot", None) if ad is not None else None
+    if slot is None:
+        return None
+    cb = anim_utils.action_get_channelbag_for_slot(action, slot)
+    if cb is None:
+        return None
+    return getattr(cb, "fcurves", None)
+
+
+def _anim_clear_bone_fcurves(action: Any, arm: Any, bone_name: str) -> None:
+    """清空该 bone 在此 action 的旧 fcurves（更新场景复用 action）。
+
+    只清 `pose.bones["<bone_name>"].*` 前缀的通道（同一 action 多 bone，
+    互不影响）。新 action / 4.4+ 新 slot 尚无 channelbag 时跳过
+    （keyframe_insert 会自动建 slot）。
+    """
+    fcs = _anim_fcurves_for(action, arm)
+    if fcs is None:
+        return
+    prefix = f'pose.bones["{bone_name}"].'
+    for fc in [f for f in list(fcs)
+               if str(getattr(f, "data_path", "")).startswith(prefix)]:
+        try:
+            fcs.remove(fc)
+        except (TypeError, ValueError):
+            pass
+
+
+def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
+                     channels: Dict[str, Any], fps: float, time_mode: str,
+                     warnings: List[str]) -> bool:
+    """一个 payload animation 的单个 bone 三通道 → armature action fcurve。
+
+    fcurve 值 = BB delta 直接映射（pose bone basis，rest 隐式 0/0/1，不加
+    rest）。返回 True 表示写了任一通道。bone 不存在时跳过并记 warning。
+    """
+    try:
+        pb = arm.pose.bones[bone_name]
+    except (KeyError, AttributeError, TypeError):
+        warnings.append(f"动画: bone {bone_name} 不存在，跳过")
+        return False
+    ad = getattr(arm, "animation_data", None)
+    if ad is None:
+        ad = arm.animation_data_create()
+    ad.action = action
+    # 更新场景：清空该 bone 旧 fcurve，避免 keyframe 堆积（新 action 无操作）
+    _anim_clear_bone_fcurves(action, arm, bone_name)
+
+    wrote = False
+    for channel, path in (("rotation", "rotation_euler"),
+                          ("position", "location"),
+                          ("scale", "scale")):
+        keys = (channels.get(channel) or []) if isinstance(channels, dict) else []
+        if not keys:
+            continue
+        if channel == "rotation":
+            # 与 _anim_rotation_to_bl / serialize_mc 正读欧拉序一致；pose bone
+            # 默认 QUATERNION，写 rotation_euler fcurve 必须切欧拉模式才生效。
+            pb.rotation_mode = 'XZY'
+        interp_by_frame: Dict[float, str] = {}
+        for k in keys:
+            frame = _anim_frame_of(scene, float(k["time"]), fps, time_mode)
+            v = k["value"]
+            if channel == "rotation":
+                pb.rotation_euler = _anim_rotation_to_bl(v)
+            elif channel == "position":
+                pb.location = _anim_position_to_bl(v)
+            else:
+                pb.scale = _anim_scale_to_bl(v)
+            arm.keyframe_insert(
+                data_path=f'pose.bones["{bone_name}"].{path}', frame=frame)
+            interp_by_frame[frame] = _ANIM_INTERP.get(
+                k.get("interpolation"), "LINEAR")
+            wrote = True
+        # 设插值：该通道全部 fcurve 按帧匹配（data_path 前缀同 serialize_mc）
+        fcs = _anim_fcurves_for(action, arm)
+        if fcs is not None:
+            prefix = f'pose.bones["{bone_name}"].{path}'
+            for fc in fcs:
+                if str(getattr(fc, "data_path", "")) != prefix:
+                    continue
+                for kp in getattr(fc, "keyframe_points", []):
+                    interp = interp_by_frame.get(kp.co[0])
+                    if interp is not None:
+                        kp.interpolation = interp
+    return wrote
+
+
+def _anim_cleanup(scene: Any, data: Any,
+                  animations: List[Dict[str, Any]]) -> None:
+    """动画全量对齐收尾：删除差集 + frame_end 只扩不缩。
+
+    拉取/导入是**全量快照**语义（与几何对齐）：blockblend_id 不在新 payload
+    的插件 action 删除（先解绑再 remove，真实 bpy users>0 会抛）。用户自建
+    action（无 blockblend_id）不碰。frame_end 只扩不缩（reverse-sync spec
+    §5.2）：保证动画可完整播放；用户已有更长的播放范围不被压缩。
+    """
+    from .importer import _get_action_id, _unassign_action
+    new_ids = {a.get("id") for a in animations}
+    for action in list(getattr(data, "actions", [])):
+        aid = _get_action_id(action)
+        if aid and aid not in new_ids:
+            _unassign_action(scene, action)
+            try:
+                data.actions.remove(action)
+            except (TypeError, RuntimeError):
+                pass
+    max_len = max((float(a.get("length") or 0) for a in animations),
+                  default=0.0)
+    if max_len > 0:
+        fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
+        frame_start = float(getattr(scene, "frame_start", 1) or 1)
+        new_end = frame_start + math.ceil(max_len * fps)
+        cur_end = float(getattr(scene, "frame_end", 0) or 0)
+        if new_end > cur_end:
+            scene.frame_end = new_end
+
+
 # ── 增量执行器（真实 bpy；mcblend build_with_empties + build_with_armature）──
 
 _CUBE_VERTS = [(-0.5, -0.5, -0.5), (-0.5, -0.5, 0.5), (-0.5, 0.5, -0.5),
@@ -220,11 +417,13 @@ class GeometryImport:
     _P_EXIT_EDIT = 7
     _P_KEEP_TRANSFORM = 8
     _P_CORRECT = 9
-    _P_FINISH = 10
+    _P_ANIMATIONS = 10
+    _P_FINISH = 11
 
     def __init__(self, scene: Any, geometry: Dict[str, Any],
                  with_armature: bool = True,
-                 textures: Optional[List[Dict[str, Any]]] = None):
+                 textures: Optional[List[Dict[str, Any]]] = None,
+                 animations: Optional[List[Dict[str, Any]]] = None):
         import bpy
         self._bpy = bpy
         plan = _plan_import(geometry, with_armature=with_armature,
@@ -235,6 +434,10 @@ class GeometryImport:
         self.scene = scene
         self.stats = dict(plan["stats"])
         self.tex_w, self.tex_h = plan["tex_w"], plan["tex_h"]
+        # 动画（BB→BL，2026-08-24：F3.1 反向）。拉取/导入的 SyncPayload
+        # animations → armature action（_P_ANIMATIONS 阶段，_P_FINISH 前）。
+        self.animations = list(animations or [])
+        self.stats["animations"] = len(self.animations)
         # 运行状态
         self._phase = self._P_TEXTURES
         self._idx = 0
@@ -245,6 +448,8 @@ class GeometryImport:
             "textures", "bones", "cubes", "bone_parents", "cube_parents",
             "bone_rotations", "cube_rotations", "edit_bones",
             "edit_parents", "keep_transform"))
+        self.total_units += sum(len((a.get("bones") or {}))
+                                for a in self.animations)
         # 构建产物
         self.bone_objs: Dict[str, Any] = {}
         self.bb_bones: Dict[str, Dict[str, Any]] = {}
@@ -258,6 +463,10 @@ class GeometryImport:
         self._flip_rotation: Any = None
         self._flip_origin: Any = None
         self._flip_pivot: Any = None
+        # 动画阶段状态（_P_ANIMATIONS）
+        self._anim_id_to_name: Dict[str, str] = {}
+        self._anim_actions: Dict[str, Any] = {}
+        self._anim_warnings: List[str] = []
         # 视图上下文（cancel 恢复；导入结束保持现状 = 活动对象为 armature）
         self._saved_active = bpy.context.view_layer.objects.active
         self._saved_mode = bpy.context.mode
@@ -397,7 +606,17 @@ class GeometryImport:
             bpy.context.view_layer.update()
             self._items = [(self.cube_objs[i][0], bname)
                            for i, bname in plan["cube_parents"]]
+        elif p == self._P_ANIMATIONS:
+            if not self.with_armature or not self.animations:
+                return  # 空阶段：_step_phase 返回 0，继续推进
+            # bone id → 名反查（bb_bones 在 _P_BONES 已填满）
+            self._anim_id_to_name = {
+                b.get("id"): name for name, b in self.bb_bones.items()
+                if b.get("id")}
+            self._items = [(a, bid) for a in self.animations
+                           for bid in (a.get("bones") or {}).keys()]
         elif p == self._P_FINISH:
+            self._finish_animations()
             if self.with_armature:
                 for empty in list(self.bone_objs.values()):
                     try:
@@ -442,6 +661,8 @@ class GeometryImport:
             obj.parent_bone = bname
             obj.parent_type = 'BONE'
             obj.matrix_parent_inverse = parent_inverse
+        elif p == self._P_ANIMATIONS:
+            self._do_animation_bone(*item)
         elif p == self._P_CORRECT:
             obj, bname = item
             # keep-transform 尾残留直接校正 **location**（BONE 空间，相对
@@ -453,6 +674,51 @@ class GeometryImport:
             # Y 旋转下与旧 world 校正等价，2026-08-23 真机 6 组验证）。
             loc = obj.location
             obj.location = (loc[0], loc[1] - BONE_TAIL_LENGTH, loc[2])
+
+    # ── 动画工作项（BB→BL，2026-08-24：F3.1 反向）─────────────────
+
+    def _anim_action_for(self, anim: Dict[str, Any]):
+        """按动画 id 找/建 action（缓存，跨 bone 共享同一 action）。"""
+        from .importer import _find_or_create_action
+        aid = anim.get("id")
+        if aid is None:
+            return None
+        action = self._anim_actions.get(aid)
+        if action is not None:
+            return action
+        action = _find_or_create_action(self._bpy.data, anim)
+        self._anim_actions[aid] = action
+        return action
+
+    def _do_animation_bone(self, anim: Dict[str, Any], bone_id: str) -> None:
+        """一个 payload animation 的单个 bone 通道 → armature fcurve。
+
+        单个 (animation, bone) 是一个工作项（分块粒度）：动画通常 bone
+        数×通道数不大，但避免一次性写入几百 keyframe 卡主进程。bone id
+        → 名反查（bb_bones），未知 bone 跳过记 warning，不中断导入。
+        """
+        bname = self._anim_id_to_name.get(bone_id)
+        if bname is None:
+            self._anim_warnings.append(
+                f"动画 {anim.get('name')}: bone {bone_id} 不存在，跳过")
+            return
+        action = self._anim_action_for(anim)
+        if action is None:
+            return
+        fps = float(getattr(getattr(self.scene, "render", None), "fps", 24) or 24)
+        time_mode = getattr(self.scene, "blockblend_time_mode", "frame")
+        try:
+            _anim_write_bone(self.scene, self.armature, action, bname,
+                             (anim.get("bones") or {}).get(bone_id) or {},
+                             fps, time_mode, self._anim_warnings)
+        except Exception as e:  # noqa: BLE001
+            self._anim_warnings.append(
+                f"动画 {anim.get('name')}: bone {bname} 写入失败: {e}")
+
+    def _finish_animations(self) -> None:
+        """动画全量对齐收尾（删除差集 + frame_end 扩展），见 _anim_cleanup。"""
+        if self.animations:
+            _anim_cleanup(self.scene, self._bpy.data, self.animations)
 
     # ── 各工作项实现（mcblend 构建序列逐项复刻）──────────────────
 

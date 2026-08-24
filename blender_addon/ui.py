@@ -107,6 +107,8 @@ class _ChunkedImportMixin:
         scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
         scene.blockblend_last_error = ""
         summary = (f"已导入: bones {stats['bones']}, cubes {stats['cubes']}"
+                   + (f", animations {stats['animations']}"
+                      if stats.get('animations') else "")
                    + ("；已创建骨骼(armature)" if arm is not None else "")
                    + self._stopped_note)
         self.report({'INFO'}, summary)
@@ -331,6 +333,9 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
             self._job = GeometryImport(context.scene, geometry,
                                        with_armature=True,
                                        textures=payload.get("textures"))
+            # 动画导入（BB→BL）搁置（2026-08-24）：不传 animations。
+            # jsonimport.GeometryImport 的 _P_ANIMATIONS 阶段保留休眠，
+            # 恢复时传 payload.get("animations") 即可重新启用。
         except Exception as e:
             self._fail(context, f"拉取导入失败: {e}")
 
