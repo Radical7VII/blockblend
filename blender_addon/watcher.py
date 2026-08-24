@@ -255,15 +255,35 @@ def _frame_range_changed(scene) -> bool:
     return False
 
 
+def _update_transform_state():
+    """depsgraph 更新时同步变换状态：modal 变换中 active_operator 是
+    `TRANSFORM_OT_*`，结束（确认/取消）后变非变换/None。
+
+    比轮询更可靠地捕获变换开始（depsgraph 每次更新都检查）；变换结束
+    且懒同步 → 调度推送最终结果（取消时内容未变 → 指纹幂等跳过）。
+    """
+    global _in_transform
+    op = getattr(bpy.context, "active_operator", None)
+    is_transform = (op is not None
+                    and str(getattr(op, "bl_idname", "")).startswith("TRANSFORM_OT_"))
+    if is_transform:
+        _in_transform = True
+    elif _in_transform:
+        _in_transform = False
+        if _lazy_sync():
+            _schedule_sync()
+
+
 def _mark_dirty():
     """置脏并调度防抖 timer。depsgraph 更新与可见性轮询共用的触发入口。
 
-    懒同步开启：只标记 dirty，不自动调度——等 modal 变换确认
-    （G/R/S 后左键/Enter，`_on_transform_poll` 检测结束）或手动
-    「推送到 Blockbench」才推（不同步过程）。
+    懒同步开启：只标记 dirty 不自动调度（变换过程不推）——等 modal 变换
+    确认（G/R/S 后左键/Enter，`_update_transform_state`/`_on_transform_poll`
+    检测结束）或手动「推送到 Blockbench」才推（不同步过程）。
     """
     global _dirty, _timer
     _dirty = True
+    _update_transform_state()
     if _lazy_sync():
         return
     if _timer is None:
@@ -272,17 +292,28 @@ def _mark_dirty():
 
 
 def _schedule_sync():
-    """立即调度一次推送（变换确认后调用；有 dirty 才推）。"""
+    """变换确认后立即调度推送。**强制注册**：`_timer_callback` 返回间隔
+    持续轮询（Blender 内部续 timer），`_timer` 变量仍指向旧 timer（非 None）
+    ——旧实现依赖 `_timer is None` 导致懒同步下调度被跳过（用户实测没效果）。
+    先清旧 timer 再注册新（first_interval=0 立即执行）。有 dirty 才推。
+    """
     global _timer
-    if _dirty and _timer is None:
-        _timer = bpy.app.timers.register(_timer_callback, first_interval=0)
+    if not _dirty:
+        return
+    if _timer is not None:
+        try:
+            bpy.app.timers.unregister(_timer)
+        except ValueError:
+            pass
+        _timer = None
+    _timer = bpy.app.timers.register(_timer_callback, first_interval=0)
 
 
 # 懒同步的变换确认检测（2026-08-24 用户需求）：modal 变换（G/R/S）进行中
 # `bpy.context.active_operator` 是 `TRANSFORM_OT_*`；左键/Enter 确认或 Esc
 # 取消后变 None。轮询检测「变换中 → 结束」→ 推送一次最终结果（取消时对象
 # 弹回原状，序列化内容与 ack 基线一致 → 指纹幂等跳过，不白推）。
-_TRANSFORM_POLL_INTERVAL = 0.05
+_TRANSFORM_POLL_INTERVAL = 0.02
 _transform_poll_timer = None
 _in_transform = False
 
@@ -312,10 +343,13 @@ def _on_transform_poll():
                     and str(getattr(op, "bl_idname", "")).startswith("TRANSFORM_OT_"))
     if _in_transform and not is_transform:
         _in_transform = False
+        debuglog.log("[BL→BB] 变换结束（确认/取消）"
+                     + ("，懒同步调度推送" if _lazy_sync() else ""))
         if _lazy_sync():
             _schedule_sync()
     elif is_transform and not _in_transform:
         _in_transform = True
+        debuglog.log("[BL→BB] 变换开始（modal）")
     return _TRANSFORM_POLL_INTERVAL
 
 
