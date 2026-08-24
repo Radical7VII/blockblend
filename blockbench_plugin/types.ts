@@ -22,7 +22,10 @@ export interface CubePayload {
   pivot: [number, number, number];
   rotation: [number, number, number];
   inflate: number;
-  /** 六面 UV（像素矩形）；仅含 enabled 的面。无纹理时为 null */
+  /** 水平镜像 UV（BB cube.mirror_uv，jsonimport CubePolygons/build + default_uv_for 用）。
+   *  可选：旧端不发，缺失按 false 处理。 */
+  mirror?: boolean;
+  /** 六面 UV（像素矩形）；仅含 enabled 且非退化的面。无显式 UV 时为 null */
   uv: Partial<Record<'north' | 'east' | 'south' | 'west' | 'up' | 'down', CubeFaceUV>> | null;
   /** 主纹理（材质）名；无纹理为 null */
   texture: string | null;
@@ -61,6 +64,30 @@ export interface SyncPayload {
    *  字段存在（含空数组）= 增量快照（只 upsert payload 内对象 + 删 deleted）；
    *  字段缺失 = 全量快照（接收端按 keep_ids 差集删除，旧行为）。 */
   deleted?: string[];
+  /** BB 工程坐标系是否居中（F2.6，2026-08-23）：true = centered_grid
+   *  （Bedrock/generic，模型坐标 −8..8 对称）；false = 角点原点
+   *  （Java block/item，0..16）。BL 端据此在导入时统一坐标语义：
+   *  false 时 cube origin/pivot 与 bone pivot 的 X/Z 轴 −8 居中，反推时
+   *  对称 +8。可选：旧端/缺失按 true 处理（不偏移，现状）。 */
+  centered_grid?: boolean;
+}
+
+export interface PoseBone {
+  /** 相对 rest 的旋转 delta（度，BB 内部） */
+  rotation: [number, number, number];
+  /** 相对 rest 的位移 delta（BB 内部，相对 bone） */
+  position: [number, number, number];
+  /** 相对 rest(=1) 的缩放（BB 内部序） */
+  scale: [number, number, number];
+}
+
+export interface PosePayload {
+  /** BL 当前帧号（诊断/调试） */
+  frame: number;
+  /** BL 当前帧映射的时间（秒，frame 模式换算）——BB 播放头跟随 */
+  time: number;
+  /** bone id → pose delta（BL Pose Mode 当前帧，纯预览不落 keyframe） */
+  bones: Record<string, PoseBone>;
 }
 
 export interface BoneDiff {

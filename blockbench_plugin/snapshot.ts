@@ -41,6 +41,14 @@ const ROOT_ID = 'bb_root';
 
 const FACE_DIRS = ['north', 'east', 'south', 'west', 'up', 'down'] as const;
 
+// BB 工程坐标系是否居中（F2.6，2026-08-23）：Format.centered_grid。
+// false（Java block/item）= 角点原点 0..16，BL 端导入需 X/Z −8 居中；
+// true/未知（Bedrock/generic 等）= 对称 −8..8，不偏移。缺失按 true
+//（旧端/未知格式保持现状，不引入偏移）。
+function centeredGrid(): boolean {
+  return (typeof Format !== 'undefined' ? (Format as any).centered_grid : true) !== false;
+}
+
 type FaceDir = typeof FACE_DIRS[number];
 
 // cube 主纹理 → 名字 + 尺寸（Blender 端 UV 归一化用）。
@@ -159,7 +167,7 @@ export function objectFingerprints(): Map<string, string> {
           // visibility 进指纹：只在 BB 里点了眼睛时几何毫无变化，不进指纹
           // 就检测不到「有变化」，增量同步直接漏推（与 BL 端 _uv_sig 对称）。
           out.set(`c:${id}`, fnv1a(
-            `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${texSig}:${facesSig}:${c.visibility !== false}:${parentBoneId}`));
+            `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${texSig}:${facesSig}:${c.visibility !== false}:${(c as Cube).mirror_uv === true}:${parentBoneId}`));
           if ((c as Cube).children?.length) walk((c as Cube).children, parentBoneId);
         }
       }
@@ -251,6 +259,7 @@ export function serializeIncremental(
       cubes: all.cubes,
       animations: all.animations,
       textures: serializeTextures(),
+      centered_grid: centeredGrid(),
     };
     return { ok: true, payload, nextFps: currFps };
   }
@@ -325,6 +334,7 @@ export function serializeIncremental(
     animations: all.animations,
     textures: serializeTextures(),
     deleted,
+    centered_grid: centeredGrid(),
   };
 
   return { ok: true, payload, nextFps: currFps };
@@ -398,14 +408,20 @@ function serializeAll(filter?: {
         cubeCount++;
         const tex = resolveTexture(c.texture, c.faces);
         let uv: CubePayload['uv'] = null;
-        if (tex) {
-          uv = {};
-          for (const dir of FACE_DIRS) {
-            const face = c.faces?.[dir];
-            // 只发启用面；无 faces 数据的面默认启用（保持旧行为）
-            if (!face || face.enabled !== false) {
-              uv[dir] = {
-                uv: [...(face?.uv ?? [0, 0, 0, 0])] as [number, number, number, number],
+        // 六面 UV 与纹理解耦：无论有无纹理都发启用面的显式 UV——与 .bbmodel
+        // 路径一致（bbmodel 文件显式存 face.uv，无纹理 cube 也带 UV；loader
+        // payload_to_geometry 与 _bbmodel_to_geometry 同构消费）。退化矩形
+        //（uv 全 0 / 未展开）跳过 → jsonimport 用默认 box UV 兜底（与
+        // loader 的零尺寸矩形跳过对齐）。纹理只影响 texture/texture_size
+        // 字段（BL 端材质名 + UV 归一化）。
+        for (const dir of FACE_DIRS) {
+          const face = c.faces?.[dir];
+          // 只发启用面；无 faces 数据的面默认启用（保持旧行为）
+          if (!face || face.enabled !== false) {
+            const fuv = (face?.uv ?? [0, 0, 0, 0]) as [number, number, number, number];
+            if (fuv[0] !== fuv[2] || fuv[1] !== fuv[3]) {
+              (uv ??= {})[dir] = {
+                uv: [...fuv] as [number, number, number, number],
                 rotation: face?.rotation ?? 0,
               };
             }
@@ -446,6 +462,9 @@ function serializeAll(filter?: {
           pivot: [...c.origin] as [number, number, number],
           rotation: [...c.rotation] as [number, number, number],
           inflate: 0,
+          // BB cube.mirror_uv（水平镜像 UV）→ jsonimport CubePolygons/build
+          // + default_uv_for 的 mirror 参数（与 .bbmodel mirror_uv 同源）
+          mirror: (c as Cube).mirror_uv === true,
           uv,
           texture: tex ? tex.name : null,
           texture_size: tex ? [tex.width, tex.height] : null,
@@ -503,6 +522,7 @@ export function serializeProject(): SnapshotResult {
     cubes: all.cubes,
     animations: all.animations,
     textures: serializeTextures(),
+    centered_grid: centeredGrid(),
   };
   return { ok: true, payload };
 }

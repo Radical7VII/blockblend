@@ -32,6 +32,7 @@ class MockCube {
   rotation: [number, number, number];
   inflate: number;
   stretch?: [number, number, number];
+  mirror_uv: boolean;
   texture: any;
   faces: any;
   constructor(opts: any = {}) {
@@ -44,6 +45,7 @@ class MockCube {
     this.rotation = opts.rotation ?? [0, 0, 0];
     this.inflate = opts.inflate ?? 0;
     if (opts.stretch !== undefined) this.stretch = opts.stretch;
+    this.mirror_uv = opts.mirror_uv ?? false;
     this.texture = opts.texture ?? false;
     this.faces = opts.faces ?? undefined;
   }
@@ -349,13 +351,63 @@ test('enabled=false 的面不进 uv', () => {
   assert.equal(c.uv.north, undefined, 'enabled=false 的面被剔除');
 });
 
-test('cube 无纹理 → uv/texture/texture_size 为 null', () => {
+test('cube 无纹理无 faces → uv/texture/texture_size 为 null', () => {
   reset();
   Outliner.root = [new MockCube({ from: [0, 0, 0], to: [8, 8, 8] })];
   const c = (serializeProject() as { ok: true; payload: any }).payload.cubes[0];
-  assert.equal(c.uv, null);
+  assert.equal(c.uv, null, '无显式 faces → 无 uv（jsonimport 默认 box UV 兜底）');
   assert.equal(c.texture, null);
   assert.equal(c.texture_size, null);
+});
+
+test('cube 无纹理但有显式 faces → uv 发送（与 .bbmodel 路径一致）', () => {
+  reset();
+  Outliner.root = [
+    new MockCube({
+      from: [0, 0, 0], to: [8, 8, 8],
+      faces: {
+        north: { uv: [0, 0, 8, 8], enabled: true },
+        east: { uv: [8, 0, 16, 8], enabled: true },
+      },
+    }),
+  ];
+  const c = (serializeProject() as { ok: true; payload: any }).payload.cubes[0];
+  assert.equal(c.texture, null, '无纹理 → texture 为 null');
+  assert.deepEqual(c.uv.north, { uv: [0, 0, 8, 8], rotation: 0 },
+                   '无纹理也带显式 UV（jsonimport/loader 与 _bbmodel_to_geometry 同构）');
+  assert.equal(c.uv.south, undefined, '无 faces 数据的面不进 uv');
+});
+
+test('退化 UV 矩形（全 0）不进 uv → jsonimport 默认 box UV 兜底', () => {
+  reset();
+  Outliner.root = [
+    new MockCube({
+      from: [0, 0, 0], to: [8, 8, 8],
+      faces: { north: { uv: [0, 0, 0, 0], enabled: true } },
+    }),
+  ];
+  const c = (serializeProject() as { ok: true; payload: any }).payload.cubes[0];
+  assert.equal(c.uv, null, '退化矩形跳过（与 loader 零尺寸跳过对齐）');
+});
+
+test('cube mirror_uv → payload mirror 字段', () => {
+  reset();
+  Outliner.root = [
+    new MockCube({ from: [0, 0, 0], to: [8, 8, 8], mirror_uv: true }),
+    new MockCube({ from: [0, 0, 0], to: [4, 4, 4], mirror_uv: false }),
+  ];
+  const cubes = (serializeProject() as { ok: true; payload: any }).payload.cubes;
+  assert.equal(cubes[0].mirror, true, 'mirror_uv=true → mirror=true');
+  assert.equal(cubes[1].mirror, false, 'mirror_uv=false → mirror=false');
+});
+
+test('mirror_uv 变化改变对象指纹', () => {
+  const fp = (mirror: boolean) => {
+    reset();
+    Outliner.root = [new MockCube({ from: [0, 0, 0], to: [8, 8, 8], mirror_uv: mirror })];
+    return [...objectFingerprints().values()][0];
+  };
+  assert.notEqual(fp(true), fp(false), 'mirror_uv 变化必须使指纹变化（否则增量同步漏推）');
 });
 
 test('bone/cube/动画 id 反查优先于 uuid', () => {
@@ -461,6 +513,36 @@ test('非 Bedrock 格式也能序列化（不要求格式，只要求 Outliner �
   assert.equal(p.cubes.length, 1);
   assert.equal(p.cubes[0].id, cube.uuid);
   Format.id = 'bedrock';
+});
+
+test('serializeProject 带 centered_grid（格式坐标系，F2.6）', () => {
+  // 2026-08-23：payload 头带 BB 工程坐标系（Format.centered_grid）——
+  // false = 角点原点（Java），BL 端导入 X/Z −8 居中；true/未知 = 不偏移。
+  reset();
+  const cube = new MockCube({ from: [-2, -2, -2], to: [10, 10, 10] });
+  Outliner.root = [cube];
+  const saved = (Format as any).centered_grid;
+  try {
+    (Format as any).centered_grid = false;
+    const r = serializeProject();
+    assert.ok(r.ok, '角点原点工程应能序列化');
+    assert.equal(r.payload.centered_grid, false,
+      '角点原点工程（Java block/item）→ false');
+    (Format as any).centered_grid = true;
+    const r2 = serializeProject();
+    assert.ok(r2.ok);
+    assert.equal(r2.payload.centered_grid, true,
+      '居中工程（Bedrock/generic）→ true');
+  } finally {
+    (Format as any).centered_grid = saved;
+  }
+  // 缺失（旧端/未知格式）→ 按 true 处理：serializeProject 恒发实际值，
+  // 消费端（loader.payload_to_geometry）缺失时默认 true 不偏移
+  delete (Format as any).centered_grid;
+  const r3 = serializeProject();
+  assert.ok(r3.ok);
+  assert.equal(r3.payload.centered_grid, true,
+    '未知格式缺失 → true（不偏移）');
 });
 
 test('Outliner 未就绪返回 error', () => {

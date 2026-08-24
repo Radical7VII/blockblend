@@ -1,6 +1,6 @@
 # BlockBlend 设计文档：动画同步（二期）
 
-- 状态：**设计已确认（2026-08-01）**，待实现
+- 状态：**已实现（2026-08-01，旧 Empty 体系：`serializer.serialize_animations` 采样式导出 + rest delta）**。**mcblend/armature 场景（拉取导入的模型）未迁移**——现役 `serialize_mc` 暂输出空 `animations`，动画迁移 pose bone 属待做。现役架构见 `CLAUDE.md`「同步架构」段。
 - 日期：2026-08-01
 - 阶段：二期（Blender → Blockbench 动画数据同步）
 - 关联：一期几何同步见 `2026-07-30-blockblend-design.md`；本 spec 是其协议扩展与实现延续

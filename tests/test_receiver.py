@@ -491,6 +491,7 @@ def _fake_bpy_module():
     mod.utils = mock.MagicMock()
     mod.props = mock.MagicMock()
     mod.app = mock.MagicMock()
+    mod.data = mock.MagicMock()
     return mod
 
 
@@ -500,58 +501,86 @@ def _fake_bpy_module():
 from conftest import isolated_addon_import as _isolated_addon_import
 
 
-def test_pull_operator_acks_fingerprint_after_apply():
-    """手动「同步到 Blender」apply 成功后必须刷 ack 基线（与 receiver._tick 对齐）。
+def _modal_ctx(scene):
+    """modal 驱动用的最小 context：window_manager（timer/progress 桩）+ area。"""
+    wm = types.SimpleNamespace(
+        event_timer_add=lambda *a, **k: object(),
+        modal_handler_add=lambda *a, **k: None,
+        event_timer_remove=lambda *a, **k: None,
+        progress_begin=lambda *a, **k: None,
+        progress_update=lambda *a, **k: None,
+        progress_end=lambda *a, **k: None)
+    return types.SimpleNamespace(
+        scene=scene, window_manager=wm, window=object(),
+        area=types.SimpleNamespace(header_text_set=lambda *a, **k: None))
 
-    回归（2026-08-13）：pull 路径漏调 watcher.ack_fingerprint() → apply 改场景
-    触发 depsgraph → 防抖 → 序列化指纹 ≠ _last_acked_fp → 把刚拉下来的快照又
-    推回 BB（冗余回声往返）。
+
+def _fake_job(bones=0, cubes=0):
+    """一次 step 即完成的 GeometryImport 替身（分块执行器的契约）。"""
+    job = mock.MagicMock()
+    job.done = False
+    job.units_done = 0
+    job.total_units = 1
+    job.stats = {"bones": bones, "cubes": cubes}
+    job.armature = None
+
+    def _step(n):
+        job.units_done = 1
+        job.done = True
+    job.step.side_effect = _step
+    return job
+
+
+def _run_pull_modal(op, ctx):
+    """驱动 pull 的 invoke → 后台拉取线程 → modal 直到收尾。返回最终结果。"""
+    assert op.invoke(ctx, None) == {'RUNNING_MODAL'}
+    op._fetch_thread.join(timeout=5)
+    assert not op._fetch_thread.is_alive(), "拉取线程应在超时内完成"
+    result = {'RUNNING_MODAL'}
+    while result == {'RUNNING_MODAL'}:
+        result = op.modal(ctx, types.SimpleNamespace(
+            type='TIMER', value='PRESS'))
+    return result
+
+
+def test_pull_operator_mcblend_import_keeps_online():
+    """「同步到 Blender」拉取成功 → mcblend 式分块导入 + **保持在线**（拉取后
+    Blender 编辑实时同步回 BB）+ force ack（拉取内容记为已确认，防回声推回）。
+
+    2026-08-21 起导入为 modal 分块（UI 不卡死）：网络拉取在后台线程，
+    GeometryImport 在主线程分块 step()，watcher 挂起防半成品推送；位图
+    纹理随几何一起分块创建（不再单独 _apply_textures 一次性跑）。
     """
     with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
         ui = mods["ui"]
         client = mock.MagicMock()
-        client.get_snapshot.return_value = (_payload(), None)
+        payload = _payload(textures=[{"name": "skin", "source": "data:..."}])
+        client.get_snapshot.return_value = (payload, None)
+        job = _fake_job()
         with mock.patch('blender_addon.client.SyncClient.shared',
                         return_value=client), \
-                mock.patch('blender_addon.importer.apply_snapshot',
-                           return_value=_APPLY_OK), \
+                mock.patch('blender_addon.loader.payload_to_geometry',
+                           return_value={"minecraft:geometry": [
+                               {"description": {}, "bones": []}]}), \
+                mock.patch('blender_addon.jsonimport.GeometryImport',
+                           return_value=job) as GI, \
+                mock.patch('blender_addon.watcher.suspend') as suspend, \
+                mock.patch('blender_addon.watcher.resume') as resume, \
                 mock.patch('blender_addon.watcher.ack_fingerprint') as ack:
-            op = ui.BlockBlendPullOperator()
-            op.report = lambda *a, **k: None
-            ctx = types.SimpleNamespace(scene=_FakeScene())
-            assert op.execute(ctx) == {'FINISHED'}
-            ack.assert_called_once()
-            assert ack.call_args.args, "ack_fingerprint 应传 payload（精确确认 apply 对象）"
-            assert ack.call_args.kwargs.get('force') is True, \
-                "Pull 必须 force：apply 触发防抖 dirty，非 force 走 _dirty 分支不覆盖基线 → 防抖推全量覆盖 BB"
-
-
-def test_pull_operator_auto_enables_realtime():
-    """拉取成功后自动开启 BL→BB 实时同步（否则用户后续编辑不推送）。
-
-    回归（2026-08-18）：手动「同步到 Blender」只拉取不开启 enabled，watcher
-    的 depsgraph 推送依赖它 → 用户拉取后编辑模型 BB 不动。置 True 触发
-    props 回调 sync_now 全量对齐。已开启时值不变不重复推送。
-    """
-    with _isolated_addon_import(_fake_bpy_module(), "blender_addon.ui") as mods:
-        ui = mods["ui"]
-        client = mock.MagicMock()
-        client.get_snapshot.return_value = (_payload(), None)
-        with mock.patch('blender_addon.client.SyncClient.shared',
-                        return_value=client), \
-                mock.patch('blender_addon.importer.apply_snapshot',
-                           return_value=_APPLY_OK), \
-                mock.patch('blender_addon.watcher.ack_fingerprint'):
             op = ui.BlockBlendPullOperator()
             op.report = lambda *a, **k: None
             scene = _FakeScene()
             scene.blockblend_enabled = False
-            ctx = types.SimpleNamespace(scene=scene)
-            assert op.execute(ctx) == {'FINISHED'}
-            assert scene.blockblend_enabled is True, "拉取后自动开启实时同步"
-            watcher_mod = sys.modules['blender_addon.watcher']
-            assert watcher_mod._suppress_next_sync is False, \
-                "抑制标志必须被消费/复位，不得残留（否则后续开启同步不推送全量）"
+            assert _run_pull_modal(op, _modal_ctx(scene)) == {'FINISHED'}
+            assert scene.blockblend_enabled is True, \
+                "拉取后保持在线（编辑实时同步回 BB）"
+            ack.assert_called_once_with(payload, force=True)
+            suspend.assert_called_once()
+            resume.assert_called_once()
+            # 分块执行器：纹理位图随几何一起传给 GeometryImport
+            GI.assert_called_once()
+            assert GI.call_args[1]["textures"] == payload.get("textures")
+            assert job.step.called, "导入经分块 step() 驱动"
 
 
 def test_pull_operator_does_not_ack_on_fetch_failure():
@@ -567,6 +596,6 @@ def test_pull_operator_does_not_ack_on_fetch_failure():
             op = ui.BlockBlendPullOperator()
             op.report = lambda *a, **k: None
             scene = _FakeScene()
-            assert op.execute(types.SimpleNamespace(scene=scene)) == {'CANCELLED'}
+            assert _run_pull_modal(op, _modal_ctx(scene)) == {'CANCELLED'}
             ack.assert_not_called()
             assert scene.blockblend_status == "未连接"

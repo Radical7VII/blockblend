@@ -241,3 +241,37 @@ def test_get_snapshot_http_500_reports_status():
     assert got is None
     assert "500" in error
     srv.shutdown()
+
+
+def test_post_mode_reaches_server():
+    """POST /mode（2026-08-22）：模式控制消息到达 /mode 路由。"""
+    captured = {}
+    srv = _start_server(captured)
+    port = srv.server_address[1]
+    client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
+    ok, error = client.post_mode('animate')
+    assert ok is True
+    assert error == ""
+    assert json.loads(captured['body']) == {"mode": "animate"}
+    assert captured['path'] == '/mode'
+    srv.shutdown()
+
+
+def test_post_mode_error_surfaces_http_status():
+    """模式切换失败：HTTP 错误透传为错误描述（BL 端只记日志不重试）。"""
+    srv = _start_server({}, status=400, resp_body=json.dumps({
+        "ok": False, "error": "invalid mode"}))
+    port = srv.server_address[1]
+    client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
+    ok, error = client.post_mode('sculpt')
+    assert ok is False
+    assert "invalid mode" in error
+    srv.shutdown()
+
+
+def test_post_mode_connection_failure():
+    """BB 未运行：模式切换返回连接失败（控制消息可丢，不崩）。"""
+    client = SyncClient(host='127.0.0.1', port=1, timeout=1.0)
+    ok, error = client.post_mode('edit')
+    assert ok is False
+    assert "连接失败" in error

@@ -1,6 +1,6 @@
 /// <reference types="three" />
 /// <reference types="blockbench-types" />
-import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, KeyframePayload, Diff } from './types.ts';
+import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, KeyframePayload, Diff, PosePayload, PoseBone } from './types.ts';
 import { computeDiff, snapshotIndex, type SnapshotIndex } from './diff.ts';
 import { dbg, fmt, maxCubes } from './log.ts';
 
@@ -37,6 +37,86 @@ class Applier {
   // localStorage 全表合并缓存(惰性)。getXxx 反查用:拉取序列化路径不经 apply,
   // 重启后首次拉取也必须能恢复绑定,故不依赖 scene 上下文,按 node.uuid 全表查。
   private persisted: IdMap | null = null;
+
+  // 外部 pose 预览（2026-08-23，BL Pose Mode 操作同步）：纯预览不写
+  // keyframe。键 = bone Group 对象（渲染时直接查 group.mesh，动态对象键）。
+  // 渲染钩子：index.ts 监听全局 'render_frame' 事件（主渲染循环每帧派发，
+  // 源码 preview.js animate() 末尾）→ applyExternalPose()。源码验证：动画
+  // 刷新（Animator.preview）只在播放中（Timeline.loop）或用户操作后调用，
+  // displayFrame 只作用于有 animator 的 bone——两者都不覆盖「未插帧摆动」，
+  // 必须挂 render_frame。
+  private externalPose: Map<Group, PoseBone> | null = null;
+
+  // 每帧应用外部 pose（render_frame 监听调用）：动画模式且存在外部 pose →
+  // 覆盖 bone mesh 为 fix + delta（纯预览，不写 keyframe 数据；下一帧动画
+  // 刷新/复位前持续显示）。
+  applyExternalPose(): void {
+    if (!this.externalPose || this.externalPose.size === 0) return;
+    // 只在动画模式生效（BL POSE → BB animate 由 /mode 保证）
+    if (typeof Animator === 'undefined' || !Animator.open) return;
+    const DEG = Math.PI / 180;
+    for (const [group, ext] of this.externalPose) {
+      const mesh = group.mesh;
+      if (!mesh) continue;
+      if (ext.rotation) {
+        const fix = mesh.fix_rotation;
+        mesh.rotation.set(
+          (fix ? fix.x : 0) + ext.rotation[0] * DEG,
+          (fix ? fix.y : 0) + ext.rotation[1] * DEG,
+          (fix ? fix.z : 0) + ext.rotation[2] * DEG,
+        );
+      }
+      if (ext.position) {
+        const fix = mesh.fix_position;
+        mesh.position.set(
+          (fix ? fix.x : 0) + ext.position[0],
+          (fix ? fix.y : 0) + ext.position[1],
+          (fix ? fix.z : 0) + ext.position[2],
+        );
+      }
+      if (ext.scale) {
+        mesh.scale.set(ext.scale[0], ext.scale[1], ext.scale[2]);
+      }
+    }
+  }
+
+  // 清外部 pose（BL 切出 Pose Mode → /mode edit 时调用）：避免残留旧姿势
+  // 在下次进动画模式时误显示。
+  clearExternalPose(): void {
+    this.externalPose = null;
+  }
+
+  // BL Pose 预览应用（2026-08-23）：播放头跟随 BL 当前帧 + 存外部 pose。
+  // 控制消息语义（同 /mode）：失败只记日志不重试；BL 持续发 pose 才持续显示。
+  applyPose(pose: PosePayload): { ok: boolean; error?: string } {
+    try {
+      // 播放头跟随 BL 当前帧（用户决策 2026-08-23：BL 当前帧驱动）。
+      // 用 Timeline.setTime（驱动时间轴 UI + 刷新）而非直接赋 .time。
+      if (typeof Timeline !== 'undefined' && typeof pose.time === 'number') {
+        if (typeof Timeline.setTime === 'function') {
+          Timeline.setTime(pose.time);
+        } else {
+          Timeline.time = pose.time;
+        }
+      }
+      // 只保留已同步 bone 的通道（resolveBone 三级回退，与动画同链）
+      const resolved = new Map<Group, PoseBone>();
+      const uuidBones = this.indexUuidBones();
+      for (const id of Object.keys(pose.bones ?? {})) {
+        const g = this.resolveBone(id, uuidBones);
+        if (g) resolved.set(g, pose.bones[id]);
+      }
+      this.externalPose = resolved;
+      // 注意：**不能在这里调 Animator.preview()**——showDefaultPose 会复位
+      // 所有 bone mesh，而外部 pose 要到下一帧 render_frame 才应用 → BL 持续
+      // 发 pose（拖动中约每 50ms）时 rest↔pose 每帧交替 = 闪烁（真机验证
+      // 2026-08-23）。显示由 render_frame 钩子每帧应用外部 pose 维持。
+      return { ok: true };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return { ok: false, error: msg };
+    }
+  }
 
   // 反向同步反查映射:BB 对象 → Blender 上次推送的 payload id(snapshot 序列化用)
   // 内存表会话内最新;miss 时回退 localStorage 持久化绑定(跨会话)
@@ -183,6 +263,9 @@ class Applier {
   }
 
   private clearAll(clearPersisted: boolean) {
+    const nB = Object.keys(this.boneNodes).length;
+    const nC = Object.keys(this.cubeNodes).length;
+    dbg(`[BL→BB] clearAll 删除 b=${nB} c=${nC} clearPersisted=${clearPersisted}`);
     for (const id in this.cubeNodes) { this.cubeNodes[id]?.remove(); }
     for (const id in this.boneNodes) {
       if (id !== ROOT_ID) this.boneNodes[id]?.remove();
@@ -226,6 +309,7 @@ class Applier {
     const diff = payload.deleted !== undefined
       ? this.incrementalDiff(payload)
       : computeDiff(this.lastPayload, payload);
+    dbg(`[BL→BB] apply ${payload.deleted !== undefined ? '增量' : '全量'} sceneChanged=${diff.sceneChanged} bones +${diff.bones.added.length}~${diff.bones.updated.length}-${diff.bones.removed.length} cubes +${diff.cubes.added.length}~${diff.cubes.updated.length}-${diff.cubes.removed.length} 内存表 b=${Object.keys(this.boneNodes).length} c=${Object.keys(this.cubeNodes).length}`);
     // 先恢复持久化绑定：重启后内存反查表为空，正向查找链靠 idMap 兜底
     this.loadIdMap(payload.scene_id);
     const uuidBones = this.indexUuidBones();
@@ -237,13 +321,8 @@ class Applier {
         const sceneSwitched = this.lastPayload !== null && this.lastPayload.scene_id !== payload.scene_id;
         this.clearAll(sceneSwitched);
       }
-      const skipCubes = new Set<string>([
-        ...diff.cubes.added.map((c) => c.id),
-        ...diff.cubes.updated.map((c) => c.id),
-      ]);
-      this.applyBones(payload, diff, uuidBones, skipCubes);
+      this.applyBones(payload, diff, uuidBones);
       this.applyCubes(diff, uuidCubes, uuidBones);
-
       this.applyAnimations(diff, uuidBones);
       this.lastPayload = payload;
       Undo.finishEdit('BlockBlend sync');
@@ -347,10 +426,11 @@ class Applier {
     return null;
   }
 
-  private applyBones(payload: SyncPayload, diff: Diff, uuidBones: Map<string, Group>,
-                     skipCubes: Set<string>) {
+  private applyBones(payload: SyncPayload, diff: Diff, uuidBones: Map<string, Group>) {
     const byId: Record<string, BonePayload> = {};
     for (const b of payload.bones) byId[b.id] = b;
+    // 调试限制模式（只同步前 N 个 cube）：对方全量 payload 不含全部对象，
+    // diff 会把未同步对象当 removed → 跳过一次删除（下轮全量恢复）。
     const limited = maxCubes() !== null;
     for (const id of diff.bones.removed) {
       if (limited) {
@@ -358,6 +438,8 @@ class Applier {
         continue;
       }
       if (id !== ROOT_ID) {
+        // remove(false)：不连带删除 children（cube 可能还在 payload 里重挂
+        // 到其他 bone/根；连带删掉后 updateCube 需重建，浪费且易丢失）
         this.boneNodes[id]?.remove(false);
       }
       const g = this.boneNodes[id];
@@ -365,74 +447,41 @@ class Applier {
       delete this.boneNodes[id];
     }
     const ordered = this.topoOrder([...diff.bones.added, ...diff.bones.updated], byId);
-    const incomingBones = new Set(ordered.map((b) => b.id));
+    let reused = 0, created = 0;
     for (const b of ordered) {
       if (b.id === ROOT_ID) continue;
       let g = this.resolveBone(b.id, uuidBones);
       if (!g) {
+        created++;
         g = new Group({
           name: b.name,
           origin: [...b.pivot] as [number, number, number],
           rotation: [...b.rotation] as [number, number, number],
         });
         const parent = b.parent ? this.resolveBone(b.parent, uuidBones) : this.rootGroup();
+        // parent 可能为 undefined（顶层 bone 无父 Group）：显式 'root' 走 BB 标准路径
         g.addTo(parent ?? 'root', 0);
         g.init();
         dbg(`[BL→BB] 新建 bone ${b.name}(${b.id}) pivot=${fmt(b.pivot)} rot=${fmt(b.rotation)} parent=${b.parent ?? 'root'}`);
       } else {
-        const old = [...(g.origin ?? [0, 0, 0])] as [number, number, number];
+        reused++;
         g.name = b.name;
         g.origin = [...b.pivot] as [number, number, number];
         g.rotation = [...b.rotation] as [number, number, number];
+        // 无条件校正挂载（同 updateCube）：换父必须重挂，否则 BB 端
+        // Group 留在旧父下，位置+层级都错。bone 换父的 depsgraph 事件
+        // 里 bone 自身必变 → 指纹变 → 进 payload；父可能是未变化的既有
+        // bone（增量时不在 payload 里），topoOrder 前已由历史同步建好。
         const want = b.parent ? this.resolveBone(b.parent, uuidBones) : this.rootGroup();
         const target = want ?? 'root';
         if (g.parent !== target) g.addTo(target, 0);
-        const dx = b.pivot[0] - old[0];
-        const dy = b.pivot[1] - old[1];
-        const dz = b.pivot[2] - old[2];
-        if (dx !== 0 || dy !== 0 || dz !== 0) {
-          this.shiftDescendants(g, [dx, dy, dz], incomingBones, skipCubes);
-        }
         dbg(`[BL→BB] 复用 bone ${b.name}(${b.id}) pivot=${fmt(b.pivot)} rot=${fmt(b.rotation)} parent=${b.parent ?? 'root'}`);
       }
       this.boneNodes[b.id] = g;
       this.boneIds.set(g, b.id);
     }
+    dbg(`[BL→BB] applyBones 复用=${reused} 新建=${created}`);
   }
-
-  private isDescendantOf(node: unknown, root: Group): boolean {
-    let cur: unknown = node;
-    if (!cur || typeof cur !== 'object' || !('parent' in cur)) return false;
-    let p: unknown = cur.parent;
-    while (p && p !== 'root') {
-      if (p === root) return true;
-      if (typeof p !== 'object' || !('parent' in p)) break;
-      p = p.parent;
-    }
-    return false;
-  }
-
-  private shiftDescendants(root: Group, delta: [number, number, number],
-                           skipBones: Set<string>, skipCubes: Set<string>) {
-    const [dx, dy, dz] = delta;
-    for (const [id, g] of Object.entries(this.boneNodes)) {
-      if (!g || skipBones.has(id) || g === root) continue;
-      if (!this.isDescendantOf(g, root)) continue;
-      const o = g.origin ?? [0, 0, 0];
-      g.origin = [o[0] + dx, o[1] + dy, o[2] + dz];
-    }
-    for (const [id, c] of Object.entries(this.cubeNodes)) {
-      if (!c || skipCubes.has(id)) continue;
-      if (!this.isDescendantOf(c, root)) continue;
-      const from = c.from ?? [0, 0, 0];
-      const to = c.to ?? [0, 0, 0];
-      const origin = c.origin ?? [0, 0, 0];
-      c.from = [from[0] + dx, from[1] + dy, from[2] + dz];
-      c.to = [to[0] + dx, to[1] + dy, to[2] + dz];
-      c.origin = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
-    }
-  }
-
 
   private topoOrder(bones: BonePayload[], byId: Record<string, BonePayload>): BonePayload[] {
     const visited = new Set<string>();
@@ -460,6 +509,7 @@ class Applier {
     }
     for (const c of diff.cubes.added) this.addCube(c, uuidCubes, uuidBones);
     for (const c of diff.cubes.updated) this.updateCube(c, uuidBones);
+    dbg(`[BL→BB] applyCubes 完成（+${diff.cubes.added.length} ~${diff.cubes.updated.length} -${diff.cubes.removed.length}）内存表 c=${Object.keys(this.cubeNodes).length}`);
   }
 
   private applyAnimations(diff: Diff, uuidBones: Map<string, Group>) {
@@ -642,6 +692,20 @@ class Applier {
       });
     }
   }
+}
+
+// 动画模式渲染钩子（2026-08-23，BL Pose 操作同步）：注册全局 'render_frame'
+// 事件（主渲染循环每帧派发，源码 preview.js animate() 末尾）→ 每帧应用 BL
+// 外部 pose（纯预览，不写 keyframe）。返回句柄，onunload 时 delete。
+// 源码验证（2026-08-23）：Animator.preview 只在播放中（Timeline.playing →
+// Timeline.loop）或用户操作后调用；BoneAnimator.displayFrame 只作用于有
+// animator 的 bone——两者都不覆盖「未插帧摆动」，render_frame 是唯一每帧
+// 必发的全局钩子。显示被覆盖后下一帧动画刷新（showDefaultPose）复位，
+// 预览瞬时、BL 持续发 pose 才持续显示。
+export function installPosePreviewHook(): { delete(): void } | null {
+  if (typeof Blockbench === 'undefined'
+      || typeof Blockbench.on !== 'function') return null;
+  return Blockbench.on('render_frame', () => applier.applyExternalPose());
 }
 
 export const applier = new Applier();

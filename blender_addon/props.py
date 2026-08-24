@@ -84,11 +84,6 @@ def register():
     bpy.types.Scene.blockblend_anim_warning = bpy.props.StringProperty(
         default="", description="动画同步提示(如 mesh 动画被忽略)",
     )
-    # 建模校验结果：由「检查模型」算子写入（含 bmesh 连通分量等重活），
-    # 面板只读展示——draw() 高频重绘，不能在里面跑完整扫描
-    bpy.types.Scene.blockblend_validation = bpy.props.StringProperty(
-        default="", description="上次「检查模型」的结果摘要",
-    )
     # 对象级稳定标识：随 .blend 保存，跨会话稳定；序列化时为空自动生成 uuid 并写回
     bpy.types.Object.blockblend_id = bpy.props.StringProperty(
         name="BlockBlend ID", default="",
@@ -106,7 +101,7 @@ def unregister():
     for prop in (
         "blockblend_enabled", "blockblend_time_mode",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
-        "blockblend_anim_warning", "blockblend_validation",
+        "blockblend_anim_warning",
     ):
         if hasattr(bpy.types.Scene, prop):
             delattr(bpy.types.Scene, prop)

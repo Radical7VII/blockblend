@@ -654,77 +654,56 @@ def _apply_textures(data: Any, textures) -> int:
     """
     if not textures:
         return 0
-    import base64
-    import os
-    import tempfile
     images = getattr(data, "images", None)
     if images is None:
         return 0
     count = 0
     for tex in textures or []:
-        name = tex.get("name")
-        source = tex.get("source") or ""
-        if not name or not source:
-            continue
-        try:
-            b64 = source.split(",", 1)[-1]
-            png = base64.b64decode(b64)
-            fd, path = tempfile.mkstemp(suffix=".png")
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(png)
-                bl_img = images.get(name)
-                if bl_img is None:
-                    bl_img = images.load(path)
-                    bl_img.name = name
-                else:
-                    # 重拉取：已有同名 → load 临时图复制像素再删临时
-                    tmp = images.load(path)
-                    bl_img.pixels = tmp.pixels
-                    images.remove(tmp)
-                try:
-                    bl_img.pack()  # 内嵌 .blend，跨会话保留
-                except Exception:
-                    pass
-                count += 1
-            finally:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
-        except Exception:
-            continue  # 单纹理失败不崩，其余照常
+        if _apply_texture(data, tex):
+            count += 1
     return count
 
 
-def _set_material_closest(scene: Any) -> int:
-    """把场景所有材质里 Image Texture 节点的图像采样设为 Closest。
-
-    返回实际改动的材质数。用户手动指定图像后（interpolation 默认 Linear），
-    用面板「材质采样 Closest」补设。幂等：已 Closest 的不计数。
-    """
-    changed = 0
-    for obj in getattr(scene, "objects", []) or []:
-        if getattr(obj, "type", None) != 'MESH':
-            continue
-        mesh = getattr(obj, "data", None)
-        for mat in getattr(mesh, "materials", None) or []:
-            if mat is None:
-                continue
+def _apply_texture(data: Any, tex) -> bool:
+    """单个纹理 → Blender image（`_apply_textures` 的循环体，拆出供
+    jsonimport 的 GeometryImport 分块复用）。成功创建/更新返回 True，
+    失败/缺数据返回 False（不抛）。"""
+    import base64
+    import os
+    import tempfile
+    name = tex.get("name")
+    source = tex.get("source") or ""
+    if not name or not source:
+        return False
+    try:
+        b64 = source.split(",", 1)[-1]
+        png = base64.b64decode(b64)
+        fd, path = tempfile.mkstemp(suffix=".png")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(png)
+            images = data.images
+            bl_img = images.get(name)
+            if bl_img is None:
+                bl_img = images.load(path)
+                bl_img.name = name
+            else:
+                # 重拉取：已有同名 → load 临时图复制像素再删临时
+                tmp = images.load(path)
+                bl_img.pixels = tmp.pixels
+                images.remove(tmp)
             try:
-                nt = getattr(mat, "node_tree", None)
-                if nt is None:
-                    continue
-                for node in getattr(nt, "nodes", None) or []:
-                    if getattr(node, "type", "") != "TEX_IMAGE":
-                        continue
-                    # 采样是节点属性（Blender 5.x Image 无 interpolation）
-                    if getattr(node, "interpolation", None) != "Closest":
-                        node.interpolation = "Closest"
-                        changed += 1
-            except (AttributeError, TypeError, ValueError):
-                continue
-    return changed
+                bl_img.pack()  # 内嵌 .blend，跨会话保留
+            except Exception:
+                pass
+            return True
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    except Exception:
+        return False  # 单纹理失败不崩，其余照常
 
 
 def _ensure_material_nodes(mat: Any, texture_name: str) -> None:
@@ -787,8 +766,9 @@ def _apply_material(data: Any, mesh: Any, cube: Dict[str, Any]) -> None:
     """主纹理名 → mesh 材质槽 + 节点树（Image Texture 采样 Closest）。
 
     材质名保留，位图不随协议传输——用户后续在节点里指定图像；指定后采样
-    已是 Closest（节点树建立时若无图则留空，用户拖图后 interpolation 由
-    新建材质时统一设，或点面板「材质采样 Closest」补设）。
+    已是 Closest（节点树建立时若无图则留空，用户拖图后保持 Closest——
+    _ensure_material_nodes 空节点也设 Closest，无「材质采样」按钮补设，
+    2026-08-21 起 jsonimport 拉取/导入同样建材质节点）。
     """
     texture_name = cube.get("texture")
     if not texture_name:

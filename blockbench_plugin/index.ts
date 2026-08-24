@@ -1,6 +1,6 @@
 /// <reference types="blockbench-types" />
 import { BlockBlendServer } from './server.ts';
-import { applier } from './applier.ts';
+import { applier, installPosePreviewHook } from './applier.ts';
 import { serializeProject, objectFingerprints, serializeIncremental, projectFingerprint, decidePush } from './snapshot.ts';
 import { fnv1a } from './diff.ts';
 import type { SyncPayload } from './types.ts';
@@ -13,6 +13,8 @@ let loadListener: { delete(): void } | null = null;
 let newProjectListener: { delete(): void } | null = null;
 let debugSetting: { delete(): void } | null = null;
 let maxCubesSetting: { delete(): void } | null = null;
+// render_frame 监听句柄（2026-08-23，BL Pose 操作同步）：onunload 清理。
+let poseHook: { delete(): void } | null = null;
 
 // 双向同步 v2（spec 2026-08-04）：BB → BL 推送。
 // 操作完成粒度：Blockbench 事件驱动（源码验证 2026-08-04）：
@@ -242,6 +244,29 @@ async function pushSnapshot() {
 let lastWarningAt = 0;
 const WARNING_THROTTLE_MS = 3000;
 
+// BB 端模式切换（2026-08-22）：BL 进 Pose Mode → BB 动画模式（animate），
+// 切回 Object/其它 → BB 编辑模式（edit）。走 Modes.options[id].select()
+// （Blockbench modes.ts 权威：select 处理 unselect/UI/outliner 更新，
+// 直接置 Modes.selected 是脏切换）。模式切换不触发 finished_edit 推送
+// （BB→BL 自动推送已禁用），无回环。options 参数化便于离线测试
+// （不依赖全局 Modes）；缺省 = 运行时全局。
+export function switchBlockbenchMode(
+  mode: 'edit' | 'animate',
+  options: Record<string, { select(): void } | undefined> = Modes.options,
+): { ok: boolean; error?: string } {
+  try {
+    const target = options[mode === 'animate' ? 'animate' : 'edit'];
+    if (target && typeof target.select === 'function') {
+      target.select();
+      return { ok: true };
+    }
+    return { ok: false, error: `Blockbench 无 ${mode} 模式` };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { ok: false, error: msg };
+  }
+}
+
 BBPlugin.register('blockblend', {
   title: 'BlockBlend',
   author: 'blockblend',
@@ -308,7 +333,40 @@ BBPlugin.register('blockblend', {
       },
       onHealth: () => true,
       onSnapshot: () => serializeProject(),
+      // BL→BB 模式切换（2026-08-22）：见 switchBlockbenchMode。mode 已由
+      // server 路由校验为 'edit' | 'animate'。旧插件无此回调/BB 无对应
+      // 模式时返回错误（BL 端只记日志，不重试）。
+      onMode: (mode) => {
+        // 切出动画模式（BL 离开 Pose Mode）→ 清外部 pose 预览，避免残留
+        // 旧姿势在下次进动画模式时误显示
+        if (mode === 'edit') applier.clearExternalPose();
+        return switchBlockbenchMode(mode);
+      },
+      // BL Pose 预览（2026-08-23）：动画模式操作同步。控制消息（同 /mode）
+      // 非 SyncPayload：BL Pose Mode 移动/旋转骨骼（不插帧）→ 纯预览当前帧
+      // 姿势（不落 keyframe）。旧插件 404（BL 端只记日志不重试）。
+      onPose: (pose) => {
+        const bones = Object.keys(pose.bones ?? {});
+        // 只打 delta 非 0 的 bone（前 3 个），用户操作哪个就显示哪个
+        const changed: string[] = [];
+        for (const id of bones) {
+          const b = (pose.bones as any)[id];
+          const vals = [...(b?.rotation ?? []), ...(b?.position ?? [])];
+          if (vals.some((v: number) => Math.abs(v) > 1e-9)) {
+            changed.push(`${id} r=${JSON.stringify(b.rotation)} p=${JSON.stringify(b.position)}`);
+            if (changed.length >= 3) break;
+          }
+        }
+        const sample = changed.length ? changed : bones.slice(0, 1).map((id) => {
+          const b = (pose.bones as any)[id];
+          return `${id} r=${JSON.stringify(b?.rotation)} p=${JSON.stringify(b?.position)}`;
+        });
+        dbg(`[BL→BB] 收到 pose 帧=${pose.frame} time=${pose.time} bones=${bones.length} 变化=${changed.length}${sample.length ? ` | ${sample.join(' ; ')}` : ''}`);
+        return applier.applyPose(pose);
+      },
     });
+    // 动画模式渲染钩子：render_frame 每帧应用 BL 外部 pose（纯预览）
+    poseHook = installPosePreviewHook();
     server.start(port).then(() => {
       Blockbench.showQuickMessage(`BlockBlend 监听 :${port}`, 2000);
     }).catch((e) => {
@@ -366,6 +424,9 @@ BBPlugin.register('blockblend', {
     loadListener = null;
     newProjectListener?.delete();
     newProjectListener = null;
+    poseHook?.delete();
+    poseHook = null;
+    applier.clearExternalPose();
     debugSetting?.delete();
     debugSetting = null;
     maxCubesSetting?.delete();

@@ -51,6 +51,18 @@ class MockCube {
   extend(data) { Object.assign(this, data); return this; }
   remove() { cubes.delete(this.uuid); }
 }
+// pose 预览（2026-08-23）：applyExternalPose 写 group.mesh 的
+// rotation/position/scale（fix + delta）。真实 mesh 是 THREE.Mesh。
+class MockMesh {
+  constructor() {
+    this.fix_rotation = { x: 0, y: 0, z: 0 };
+    this.fix_position = { x: 0, y: 0, z: 0 };
+    this.rotation = { x: 0, y: 0, z: 0, set(x, y, z) { this.x = x; this.y = y; this.z = z; } };
+    this.position = { x: 0, y: 0, z: 0, set(x, y, z) { this.x = x; this.y = y; this.z = z; } };
+    this.scale = { x: 1, y: 1, z: 1, set(x, y, z) { this.x = x; this.y = y; this.z = z; } };
+  }
+}
+
 class MockGroup {
   constructor(opts) {
     this.type = 'group';
@@ -59,6 +71,7 @@ class MockGroup {
     this.origin = opts.origin;
     this.rotation = opts.rotation;
     this.children = [];
+    this.mesh = new MockMesh();
     groups.set(this.uuid, this);
     // 只 push root：真实 Outliner.nodes 是 getter（Project.groups.concat(...)）
     // 可能崩，applier 走 outlinerNodes()/root 树遍历，不读 nodes。
@@ -653,6 +666,119 @@ test('bone 换父（复用路径）→ BB Group 重挂新父，不留在旧父�
   assert.equal(b1.parent, b2, 'b1 应重挂到 b2 下');
 });
 
+test('cube 换父（更新路径）→ BB Cube 重挂新 bone，origin/pivot 应用新值', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const full = fullPayload(); full.scene_id = 'cube-reparent-test';
+  applier.apply(full);
+  assert.equal(cubes.size, 2);
+  const c1 = applier.cubeNodes['c1'];
+  const b1 = applier.boneNodes['b1'];
+  const b2 = applier.boneNodes['b2'];
+  assert.ok(c1 && b1 && b2, 'cube 与两个 bone 都应存在');
+  assert.equal(c1.parent, b1, '初始 c1 挂在 b1');
+
+  // 增量：c1 换父到 b2（b2 未变化不在 payload）——pivot/origin 已是 b2 空间
+  // 值（BL 端标准 parent 重挂后发新父空间局部坐标），BB 端直接应用不用补偿
+  const inc = fullPayload(); inc.scene_id = 'cube-reparent-test';
+  inc.cubes = [{
+    id: 'c1', name: 'C', bone: 'b2', origin: [5, 5, 5], size: [2, 2, 2],
+    pivot: [6, 6, 6], rotation: [10, 0, 0], inflate: 0,
+  }];
+  inc.bones = [{ id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] }];
+  inc.deleted = [];
+  const r = applier.apply(inc);
+  assert.equal(r.ok, true);
+  assert.equal(c1.parent, b2, 'c1 应重挂到 b2 下（不留在旧父）');
+  assert.deepEqual(c1.from, [5, 5, 5], 'from = 新 origin');
+  assert.deepEqual(c1.to, [7, 7, 7], 'to = origin + size');
+  assert.deepEqual(c1.origin, [6, 6, 6], 'pivot 应用新父空间值');
+  assert.deepEqual(c1.rotation, [10, 0, 0], 'rotation 应用新父空间值');
+  assert.equal(cubes.size, 2, '复用更新路径，不复制新 cube');
+});
+
+test('applyPose：播放头跟随 BL 帧 + 外部 pose 应用到 bone mesh', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const full = fullPayload(); full.scene_id = 'pose-test';
+  applier.apply(full);
+  const savedTimeline = (globalThis as any).Timeline;
+  const savedAnimator = (globalThis as any).Animator;
+  (globalThis as any).Timeline = { time: 0, setTime(t: number) { this.time = t; } };
+  (globalThis as any).Animator = { open: true, preview() {} };
+  try {
+    const r = applier.applyPose({
+      frame: 30, time: 1.25,
+      bones: {
+        b1: { rotation: [0, 10, 0], position: [1, 2, 3], scale: [1, 2, 1] },
+        no_such_bone: { rotation: [0, 0, 0], position: [0, 0, 0], scale: [1, 1, 1] },
+      },
+    });
+    assert.equal(r.ok, true);
+    assert.equal((globalThis as any).Timeline.time, 1.25,
+      '播放头跟随 BL 当前帧（Timeline.setTime 驱动 UI 刷新）');
+    const b1 = applier.boneNodes['b1'];
+    const b2 = applier.boneNodes['b2'];
+    assert.ok(b1 && b2, 'b1/b2 已建');
+    // applyExternalPose（render_frame 钩子每帧调用）：b1 mesh = fix + delta
+    applier.applyExternalPose();
+    const DEG = Math.PI / 180;
+    assert.ok(Math.abs(b1.mesh.rotation.y - 10 * DEG) < 1e-9,
+      `b1 rotation 应用（fix=0 + delta 10°）: ${b1.mesh.rotation.y}`);
+    assert.equal(b1.mesh.position.x, 1, 'position delta 应用');
+    assert.equal(b1.mesh.scale.y, 2, 'scale delta 应用');
+    // 不存在的 bone 被过滤（resolveBone miss）→ 只有 b1 有外部 pose
+    assert.equal(b2.mesh.rotation.y, 0, '未发送的 bone 不应用');
+    // 清空后不再应用
+    applier.clearExternalPose();
+    b1.mesh.rotation.y = 0;
+    applier.applyExternalPose();
+    assert.equal(b1.mesh.rotation.y, 0, 'clear 后外部 pose 不再应用');
+  } finally {
+    (globalThis as any).Timeline = savedTimeline;
+    (globalThis as any).Animator = savedAnimator;
+  }
+});
+
+test('applyExternalPose 非动画模式不应用（Animator.open 守卫）', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const full = fullPayload(); full.scene_id = 'pose-test2';
+  applier.apply(full);
+  const savedTimeline = (globalThis as any).Timeline;
+  const savedAnimator = (globalThis as any).Animator;
+  (globalThis as any).Timeline = { time: 0, setTime(t: number) { this.time = t; } };
+  try {
+    // Animator 未定义（非动画模式）→ 存了 pose 也不应用
+    delete (globalThis as any).Animator;
+    const r = applier.applyPose({
+      frame: 1, time: 0,
+      bones: { b1: { rotation: [0, 5, 0], position: [0, 0, 0], scale: [1, 1, 1] } },
+    });
+    assert.equal(r.ok, true);
+    applier.applyExternalPose();
+    const b1 = applier.boneNodes['b1'];
+    assert.equal(b1.mesh.rotation.y, 0, '非动画模式不应用外部 pose');
+  } finally {
+    (globalThis as any).Timeline = savedTimeline;
+    (globalThis as any).Animator = savedAnimator;
+  }
+});
+
+test('applyPose 非法 bone 不报错（resolveBone 三级回退 miss 跳过）', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const savedTimeline = (globalThis as any).Timeline;
+  (globalThis as any).Timeline = { time: 0, setTime(t: number) { this.time = t; } };
+  try {
+    // 无工程：resolveBone 全部 miss → 空 externalPose，仍 ok（控制消息可丢）
+    const r = applier.applyPose({
+      frame: 1, time: 0,
+      bones: { x: { rotation: [0, 0, 0], position: [0, 0, 0], scale: [1, 1, 1] } },
+    });
+    assert.equal(r.ok, true);
+    assert.equal((globalThis as any).Timeline.time, 0);
+  } finally {
+    (globalThis as any).Timeline = savedTimeline;
+  }
+});
+
 test('增量动画：只有 deleted 里的动画被删，未发送动画保留', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
   resetAnimMocks();
@@ -930,46 +1056,3 @@ test('visibility 应用；字段缺失按可见处理（旧端兼容）', () => 
   cube = [...cubes.values()][0];
   assert.equal(cube.visibility, true, 'visibility 缺失必须按可见处理');
 });
-
-test('增量只发父 bone 平移时未发送的子 cube 跟随平移', () => {
-  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
-  lsStore.clear(); simulatePluginRestart();
-  const full = {
-    protocol: 'blockblend', version: 3, source: 'blender',
-    scene_id: 'shift1', scale: 1,
-    bones: [
-      { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] },
-      { id: 'b1', name: 'B1', parent: 'bb_root', pivot: [0, 0, 0], rotation: [0, 0, 0] },
-    ],
-    cubes: [{
-      id: 'c1', name: 'C', bone: 'b1', origin: [1, 2, 3], size: [2, 2, 2],
-      pivot: [2, 3, 4], rotation: [0, 0, 0], inflate: 0,
-    }],
-    animations: [],
-  };
-  applier.apply(full);
-  const cube = [...cubes.values()][0];
-  const bone = [...groups.values()].find((g) => g.name === 'B1');
-  assert.ok(cube && bone);
-  assert.deepEqual(cube.from, [1, 2, 3]);
-
-  const inc = {
-    protocol: 'blockblend', version: 3, source: 'blender',
-    scene_id: 'shift1', scale: 1,
-    bones: [
-      { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] },
-      { id: 'b1', name: 'B1', parent: 'bb_root', pivot: [10, 0, 0], rotation: [0, 0, 0] },
-    ],
-    cubes: [],
-    animations: [],
-    deleted: [],
-  };
-  const r = applier.apply(inc);
-  assert.equal(r.ok, true);
-  assert.equal(cubes.size, 1, '未发送的 cube 不得被删');
-  assert.deepEqual(bone.origin, [10, 0, 0]);
-  assert.deepEqual(cube.from, [11, 2, 3], '子 cube from 跟随 bone 平移');
-  assert.deepEqual(cube.to, [13, 4, 5]);
-  assert.deepEqual(cube.origin, [12, 3, 4], 'cube.origin 同步平移');
-});
-

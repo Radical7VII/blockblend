@@ -1,6 +1,6 @@
 # BlockBlend 设计文档：反向同步（Blockbench → Blender，三期）
 
-- 状态：**设计已确认（2026-08-01）**，已实现
+- 状态：**设计已确认（2026-08-01）**，已实现。**2026-08-19 起拉取已迁移到 mcblend 式导入**（`loader.payload_to_geometry` → `jsonimport.import_geometry`：armature 骨骼 + keep-transform + 不翻 X `[x,z,y]/16`，不再建 Empty/标准 parent/翻 X）；本 spec 的 §6（importer.apply_snapshot）描述的是旧体系，**§5 坐标表与 §10 决策记录仍为有效历史依据**。现役拉取语义见 `CLAUDE.md`「同步架构」段与 `README.md`。
 - 日期：2026-08-01
 - 阶段：三期（Blockbench → Blender 反向同步）
 - 关联：一期几何同步见 `2026-07-30-blockblend-design.md`；二期动画同步见 `2026-08-01-blockblend-animation-sync.md`；本 spec 是其方向逆反的协议扩展

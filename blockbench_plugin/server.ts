@@ -1,5 +1,5 @@
 /// <reference types="blockbench-types" />
-import type { SyncPayload } from './types.ts';
+import type { PosePayload, SyncPayload } from './types.ts';
 
 interface NetServer {
   listen(port: number, host: string, cb?: () => void): void;
@@ -30,6 +30,10 @@ export interface ServerCallbacks {
   onSync: (payload: SyncPayload) => { ok: boolean; error?: string; applied?: { bones: number; cubes: number }; warnings?: string[] };
   onHealth: () => boolean;
   onSnapshot: () => SnapshotResult;
+  /** BL→BB 模式切换（2026-08-22）：'edit' | 'animate'。 */
+  onMode?: (mode: 'edit' | 'animate') => { ok: boolean; error?: string };
+  /** BL Pose 预览（2026-08-23）：动画模式操作同步，纯预览不落 keyframe。 */
+  onPose?: (pose: PosePayload) => { ok: boolean; error?: string };
 }
 
 
@@ -137,6 +141,46 @@ export class BlockBlendServer {
           resp = respond(BAD, { ok: false, error: 'protocol mismatch' });
         } else {
           const r = this.cb.onSync(p);
+          resp = respond(r.ok ? OK : ERR, r);
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        resp = respond(ERR, { ok: false, error: msg });
+      }
+    } else if (method === 'POST' && pathOnly === '/mode') {
+      // BL→BB 模式切换（2026-08-22）：BL Pose Mode → animate，Object/其它 → edit。
+      // 控制消息，不走 SyncPayload（协议不变，旧端不调用、旧插件返回 404）。
+      try {
+        const req = JSON.parse(body) as { mode?: unknown };
+        const mode = req?.mode;
+        if (mode === 'edit' || mode === 'animate') {
+          if (!this.cb.onMode) {
+            resp = respond(ERR, { ok: false, error: 'onMode not configured' });
+          } else {
+            const r = this.cb.onMode(mode);
+            resp = respond(r.ok ? OK : ERR, r);
+          }
+        } else {
+          resp = respond(BAD, { ok: false, error: 'invalid mode' });
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        resp = respond(ERR, { ok: false, error: msg });
+      }
+    } else if (method === 'POST' && pathOnly === '/pose') {
+      // BL Pose 预览（2026-08-23）：动画模式操作同步。控制消息（同 /mode，
+      // 非 SyncPayload、协议版本不变）：BL Pose Mode 移动/旋转骨骼（不插帧）
+      // → BB 动画模式纯预览当前帧姿势（不落 keyframe）。旧插件 404。
+      try {
+        const pose = JSON.parse(body) as PosePayload;
+        if (!pose || typeof pose !== 'object'
+            || typeof pose.time !== 'number' || !pose.bones
+            || typeof pose.bones !== 'object') {
+          resp = respond(BAD, { ok: false, error: 'invalid pose payload' });
+        } else if (!this.cb.onPose) {
+          resp = respond(ERR, { ok: false, error: 'onPose not configured' });
+        } else {
+          const r = this.cb.onPose(pose);
           resp = respond(r.ok ? OK : ERR, r);
         }
       } catch (e) {

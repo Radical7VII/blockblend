@@ -9,7 +9,7 @@ import threading
 import traceback
 from datetime import datetime
 from typing import Dict
-from .serializer import serialize_scene, to_incremental, _cube_visible
+from .serializer import to_incremental, _cube_visible
 from .client import SyncClient, next_retry_delay
 from .coord import payload_fingerprint
 from . import debuglog
@@ -29,6 +29,10 @@ _sending = False
 # 不同 = BL 侧真实编辑 → 推。receiver apply 成功后调用 ack_fingerprint()
 # 刷新基线——「BB 操作 → BL」与「BL 操作 → BB」严格单向，无回声、无定时抑制。
 _last_acked_fp: str | None = None
+# 上次记过日志的回声指纹（2026-08-23 空场景刷屏修复）：内容与 ack 基线一致
+# 但 depsgraph 事件反复触发时，同一 fp 的回声每 500ms 刷一条日志——只在
+# fp 变化时记一次。stop/unregister 时清零。
+_last_echo_fp: str | None = None
 # 在途发送的内容指纹（_timer_callback 设置，_update_ui 成功时前移 ack 基线）。
 # 模块级：_update_ui 是 _send 的嵌套闭包，看不到 _timer_callback 的局部变量。
 # _sending 保证同一时刻只有一个在途发送，无并发竞争。
@@ -70,6 +74,15 @@ _last_frame_range: tuple = None
 _VIS_POLL_INTERVAL = 0.25
 _vis_timer = None
 _last_vis_sig: tuple = ()
+
+# 模式轮询（2026-08-22）：BL 进入 Pose Mode → BB 切动画模式（animate），
+# 切回 Object/其它 → BB 编辑模式（edit）。模式变化不产生 depsgraph 更新
+#（无数据变更），只能靠常驻轻量轮询补盲区（与可见性轮询同构）。enabled 时
+# 每 _MODE_POLL_INTERVAL 秒对比一次 bpy.context.mode，变化 → 后台 POST /mode
+# （fire-and-forget：控制消息可丢失，下次变化重发）。enabled=False 空转。
+_MODE_POLL_INTERVAL = 0.25
+_mode_timer = None
+_last_mode: str | None = None
 # 动画脏标记(2026-08-16)：True = 动画输出可能变了，serialize 必须重算动画
 # 指纹(_anim_fingerprint 遍历 fcurve)；False = 动画一定没变，serializer 懒算
 # 直接复用缓存。仅当 depsgraph 含 Action 事件(增删/编辑 keyframe)或播放范围
@@ -192,7 +205,23 @@ def _has_relevant_change(depsgraph):
             obj = upd.id
             if isinstance(obj, bpy.types.Action):
                 return True
-            if getattr(obj, "type", None) in ('MESH', 'EMPTY'):
+            if getattr(obj, "type", None) in ('MESH', 'EMPTY', 'ARMATURE'):
+                return True
+    except Exception:
+        return True
+    return False
+
+
+def _has_mesh_empty_update(depsgraph) -> bool:
+    """depsgraph 是否有 MESH/EMPTY 数据块更新（几何/对象变更）。
+
+    Pose 预览专用（2026-08-23）：区分「纯 pose 事件」与「混入几何编辑」——
+    Pose Mode 摆骨发 ARMATURE 事件，主序列化输出（几何 rest + keyframe）不
+    变，只有 ARMATURE 的批次可跳过主同步；混入 MESH/EMPTY 时必须进主同步。
+    """
+    try:
+        for upd in depsgraph.updates:
+            if getattr(upd.id, "type", None) in ('MESH', 'EMPTY'):
                 return True
     except Exception:
         return True
@@ -224,10 +253,15 @@ def _has_action_change(depsgraph) -> bool:
 
     两类触发都要认，否则漏同步 keyframe 编辑：
     1. Action 数据块事件（增删 keyframe 的一种路径）。
-    2. 挂 action 数据的对象事件（EMPTY/MESH）——实测(Blender 4.4)：改已有
-       keyframe 的 co、增删 keyframe(API 路径)、移动动画对象都只发对象事件、
-       **不发 Action**；只认 Action 会漏掉 keyframe 编辑（懒算复用旧动画）。
-    纯几何编辑（不挂 action 的 MESH/EMPTY 事件）→ 动画一定没变，可懒算。
+    2. 挂 action 数据的对象事件（EMPTY/MESH/ARMATURE）——实测(Blender
+       4.4)：改已有 keyframe 的 co、增删 keyframe(API 路径)、移动动画对象
+       都只发对象事件、**不发 Action**；只认 Action 会漏掉 keyframe 编辑
+       （懒算复用旧动画）。**ARMATURE（2026-08-23，F3）**：mcblend 场景
+       Pose Mode 移动/插帧骨骼发 ARMATURE 事件——不认的话 pose bone 动画
+       编辑不置 _anim_dirty → 懒算复用旧动画 → BB 动画模式不更新。
+    纯几何编辑（不挂 action 的 MESH/EMPTY/ARMATURE 事件）→ 动画一定没变，
+    可懒算（armature 编辑骨骼结构不算动画，但 Edit Mode 骨骼编辑会连带
+    _has_relevant_change 放行，动画输出不变 → 无害多算一次）。
     异常时保守返回 True（拿不准就全算，宁慢勿漏）。
     """
     try:
@@ -235,7 +269,7 @@ def _has_action_change(depsgraph) -> bool:
             o = upd.id
             if isinstance(o, bpy.types.Action):
                 return True
-            if getattr(o, "type", None) in ('EMPTY', 'MESH'):
+            if getattr(o, "type", None) in ('EMPTY', 'MESH', 'ARMATURE'):
                 ad = getattr(o, "animation_data", None)
                 if ad is not None and getattr(ad, "action", None) is not None:
                     return True
@@ -244,8 +278,152 @@ def _has_action_change(depsgraph) -> bool:
     return False
 
 
+# 导入等主线程重活期间暂停 BL→BB 推送（2026-08-21）：modal 分块导入时
+# depsgraph 持续变更，不挂起会把半成品场景推给 Blockbench。计数式，
+# suspend/resume 成对调用，可嵌套；stop() 是关闭同步，与此正交。
+_suspend_depth = 0
+
+
+def suspend() -> None:
+    """暂停 BL→BB 推送（防抖触发与发送全部短路）。导入期间调用。"""
+    global _suspend_depth
+    _suspend_depth += 1
+
+
+def resume() -> None:
+    """恢复推送（与 suspend 成对）。深度归零即恢复。"""
+    global _suspend_depth
+    if _suspend_depth > 0:
+        _suspend_depth -= 1
+
+
+# ── 动画模式操作同步（BL Pose 预览，2026-08-23）─────────────────────
+# BL Pose Mode 移动骨骼（**不插帧**）→ POST /pose → BB 动画模式纯预览
+# 当前帧姿势（不落 keyframe）。与动画同步（F3，插帧后 keyframe）互补：
+# 插帧走 /sync 的 fcurve 采样；不插帧的摆动走本通道。
+_POSE_DEBOUNCE_MS = 50
+_pose_timer = None
+_pose_dirty = False
+# 上次发送的 pose 预览内容指纹（2026-08-23 空场景刷屏修复）：静止/无内容时
+# depsgraph ARMATURE 事件持续触发，序列化结果每次相同——内容指纹不变就不
+# 重发（与主同步 _last_acked_fp 回声判定同构）。stop/unregister 时清零。
+_last_pose_fp: str | None = None
+
+
+def _is_pose_event(depsgraph) -> bool:
+    """depsgraph 是否有 pose 变化（Pose Mode 的 ARMATURE/pose 数据块事件）。
+
+    Pose Mode 移动/旋转骨骼（含不插帧）产生 ARMATURE 对象事件或 pose 数据块
+    （bpy.types.Pose，type 无值）事件；Edit Mode 改骨骼结构也是 ARMATURE 事件，
+    但 mode 是 EDIT 而非 POSE → 不算 pose。pose 数据块用特征检测
+    （bone_groups 是 Pose 独有，armature data 没有）。
+    """
+    if _current_bb_mode() != 'animate':
+        return False
+    try:
+        for upd in depsgraph.updates:
+            o = upd.id
+            t = getattr(o, "type", None)
+            if t == 'ARMATURE':
+                return True
+            if t is None and hasattr(o, "bones") and hasattr(o, "bone_groups"):
+                return True  # bpy.types.Pose（type 无值的非 ID 数据块）
+    except Exception:
+        return False
+    return False
+
+
+def _mark_pose_dirty() -> None:
+    """pose 变化 → 重置 50ms 防抖（操作完成粒度，同几何）。"""
+    global _pose_timer, _pose_dirty
+    _pose_dirty = True
+    if _pose_timer is not None:
+        try:
+            bpy.app.timers.unregister(_pose_timer)
+        except ValueError:
+            pass
+    _pose_timer = bpy.app.timers.register(
+        _on_pose_timer, first_interval=_POSE_DEBOUNCE_MS / 1000.0)
+
+
+def _on_pose_timer():
+    """防抖到期：序列化当前帧 pose delta → POST /pose（fire-and-forget）。
+
+    控制消息语义（同 /mode）：失败只记日志不重试，下次 pose 变化重发。
+    enabled=False / 挂起 / 非 Pose Mode 时空转（停止后不拽 BB 姿势）。
+    """
+    global _pose_timer, _pose_dirty, _last_pose_fp
+    _pose_timer = None
+    if not _pose_dirty:
+        return None
+    _pose_dirty = False
+    scene = bpy.context.scene
+    if scene is None:
+        return None
+    if not scene.blockblend_enabled or _suspend_depth:
+        return None
+    if _current_bb_mode() != 'animate':
+        return None
+    try:
+        from .serialize_mc import serialize_pose_preview
+        pose = serialize_pose_preview(scene, scale=_scale())
+    except Exception as e:
+        debuglog.log(f"[BL→BB] pose 预览序列化异常: {e}")
+        return None
+    if pose is None:
+        return None
+    # 幂等：内容与上次发送一致（静止/空场景事件循环）→ 不重发，也不刷日志。
+    # 与主同步方向感知同构：序列化结果相同 = 没变 → 跳过。pose 变化（用户
+    # 操作）或归零（ESC）都会改变 payload 指纹 → 正常发送。
+    fp = payload_fingerprint(pose)
+    if fp == _last_pose_fp:
+        return None
+    _last_pose_fp = fp
+
+    def _do():
+        try:
+            from .client import SyncClient
+            ok, err = SyncClient.shared(_port()).post_pose(pose)
+            if ok:
+                debuglog.log(f"[BL→BB] pose 预览已发送 帧={pose.get('frame')} "
+                             f"arm={pose.get('armature')} "
+                             f"bones={len(pose.get('bones') or {})}"
+                             + _pose_preview_sample(pose))
+            else:
+                debuglog.log(f"[BL→BB] pose 预览发送失败: {err}")
+        except Exception as e:
+            debuglog.log(f"[BL→BB] pose 预览异常: {e}")
+    threading.Thread(target=_do, daemon=True).start()
+    return None
+
+
+def _pose_preview_sample(pose: dict) -> str:
+    """pose 预览内容采样（诊断 2026-08-23：排查子 bone 连带旋转）。
+
+    只打 **delta 非 0** 的 bone（前 3 个）——用户操作哪个 bone 就显示哪个，
+    全 0 时打前 1 个作为基线。阈值与 serialize_mc 的 float32 噪声阈值一致
+    （静止 pose 的 ~1e-7 噪声不算变化，2026-08-23 空场景刷屏修复）。
+    """
+    from .serialize_mc import _POSE_DELTA_EPS
+    bones = pose.get("bones") or {}
+    changed = []
+    for bid, b in bones.items():
+        r = b.get("rotation") or [0.0, 0.0, 0.0]
+        p = b.get("position") or [0.0, 0.0, 0.0]
+        if any(abs(v) > _POSE_DELTA_EPS for v in r + p):
+            changed.append((bid, b))
+        if len(changed) >= 3:
+            break
+    sample = changed or list(bones.items())[:1]
+    parts = [f"{bid} r={b.get('rotation')} p={b.get('position')}"
+             for bid, b in sample]
+    return " | " + " ; ".join(parts) + f" | 变化{len(changed)}/共{len(bones)}"
+
+
 def _on_depsgraph_update(scene, depsgraph):
     global _anim_dirty
+    if _suspend_depth:
+        return
     if not scene.blockblend_enabled:
         return
     # MESH 数据块更新（UV 编辑 / apply 重建 mesh / 材质槽变化）→ UV 提取
@@ -265,6 +443,18 @@ def _on_depsgraph_update(scene, depsgraph):
         _anim_dirty = True
         _mark_dirty()
         return
+    # Pose 预览（2026-08-23）：Pose Mode 移动/旋转骨骼（不插帧）→
+    # POST /pose 动画模式操作同步。检查放在 _has_relevant_change **之前**：
+    # pose 数据块事件 type 无值，会被 MESH/EMPTY/ARMATURE 门拦截。
+    if _is_pose_event(depsgraph):
+        _mark_pose_dirty()
+        # 纯 pose 事件（Pose Mode 摆骨，无 Action/几何变更）只走 /pose 通道，
+        # 不进主同步——主序列化输出（几何 rest + keyframe）不受实时 pose
+        # 影响，进了只会回声空转（空场景/无内容时每个 ARMATURE 事件都全量
+        # 序列化一次 + 回声日志刷屏，2026-08-23 用户实测）。
+        if not _has_action_change(depsgraph) \
+                and not _has_mesh_empty_update(depsgraph):
+            return
     if not _has_relevant_change(depsgraph):
         return
     # 只有 Action 事件才可能改动画输出(keyframe/结构)；纯几何编辑(MESH/EMPTY)
@@ -308,6 +498,10 @@ def _on_vis_poll():
         return None
     if not scene.blockblend_enabled:
         return _VIS_POLL_INTERVAL
+    if _suspend_depth:
+        # 挂起期间基线不动：导入完成后首轮对比旧基线若触发，内容与
+        # ack 基线一致会被回声判定吞掉，不会白推
+        return _VIS_POLL_INTERVAL
     sig = _visibility_sig(scene)
     if sig != _last_vis_sig:
         _last_vis_sig = sig
@@ -328,11 +522,85 @@ def _start_vis_poll():
                                          first_interval=_VIS_POLL_INTERVAL)
 
 
+# ── 模式轮询（2026-08-22）────────────────────────────────────────────
+
+
+def _current_bb_mode() -> str:
+    """Blender 当前模式 → Blockbench 模式：POSE → 'animate'，其余 → 'edit'。
+
+    bpy.context.mode 取值：'OBJECT'/'EDIT_MESH'/'EDIT_ARMATURE'/'POSE'/
+    'SCULPT'/'WEIGHT_PAINT' 等。用户只要求 Pose ↔ 动画、Object ↔ 编辑；
+    EDIT/SCULPT 等建模模式归到 'edit'（BB 编辑模式，语义一致）。取不到
+    context/mode（离线 fake/异常环境）→ 'edit'，不崩。
+    """
+    ctx = getattr(bpy, "context", None)
+    if ctx is None:
+        return "edit"
+    try:
+        m = getattr(ctx, "mode", "OBJECT") or "OBJECT"
+    except Exception:
+        return "edit"
+    return "animate" if str(m).startswith("POSE") else "edit"
+
+
+def _send_mode(mode: str) -> None:
+    """BL→BB 模式切换（后台线程 fire-and-forget）。失败只记日志不重试。"""
+    def _do():
+        try:
+            from .client import SyncClient
+            ok, err = SyncClient.shared(_port()).post_mode(mode)
+            if not ok:
+                debuglog.log(f"[BL→BB] 模式切换失败({mode}): {err}")
+        except Exception as e:
+            debuglog.log(f"[BL→BB] 模式切换异常: {e}")
+    threading.Thread(target=_do, daemon=True).start()
+
+
+def _on_mode_poll():
+    """模式轮询回调（常驻 timer，register 启动 / unregister 停止）。
+
+    enabled=False / 导入挂起时空转（不更新基线也不发送——停止后不应再把
+    BB 的模式拽来拽去，导入期间模式切换是噪音）。
+    """
+    global _mode_timer, _last_mode
+    scene = bpy.context.scene
+    if scene is None:
+        _mode_timer = None
+        return None
+    if not scene.blockblend_enabled:
+        return _MODE_POLL_INTERVAL
+    if _suspend_depth:
+        return _MODE_POLL_INTERVAL
+    mode = _current_bb_mode()
+    if mode != _last_mode:
+        _last_mode = mode
+        _send_mode(mode)
+    return _MODE_POLL_INTERVAL
+
+
+def _start_mode_poll():
+    """register 时启动模式轮询（防重复注册：先清旧的 timer 再注册新的）。
+
+    基线初始化为当前模式：首次轮询不发送（对齐现状），只响应之后的切换。
+    """
+    global _mode_timer, _last_mode
+    _last_mode = _current_bb_mode()
+    if _mode_timer is not None:
+        try:
+            bpy.app.timers.unregister(_mode_timer)
+        except ValueError:
+            pass
+    _mode_timer = bpy.app.timers.register(_on_mode_poll,
+                                          first_interval=_MODE_POLL_INTERVAL)
+
+
 def _serialize(scene):
     """序列化 + 更新动画警告。返回 payload 或 None(失败)。
 
-    mesh 有 action 时被忽略(Bedrock cube 不能动画),计数写入面板提示。
-    双向同步 v2（2026-08-04）：全量序列化（几何+动画），不再做域裁剪。
+    2026-08-19 迁移：同步体系改 mcblend（armature + BONE parent + 不翻 X），
+    序列化走 serialize_mc（读 jsonimport 存的原始 BB 值）。动画阶段 3
+    （2026-08-23）：pose bone 通道 → keyframe delta，懒算靠 _anim_dirty +
+    绑定结构指纹（见 serialize_mc._serialize_pose_animations）。
     """
     global _anim_dirty, _serialized_scene_id
     # 场景切换(blockblend_id 变化，重命名场景不触发)：新场景动画不同，动画
@@ -342,14 +610,15 @@ def _serialize(scene):
         _anim_dirty = True
         _serialized_scene_id = sid
     try:
-        payload, ignored = serialize_scene(
-            scene, scale=_scale(), time_mode=scene.blockblend_time_mode,
-            return_ignored=True, anim_dirty=_anim_dirty)
+        from .serialize_mc import serialize_mc_scene
+        time_mode = getattr(scene, "blockblend_time_mode", "frame") or "frame"
+        payload, ignored = serialize_mc_scene(
+            scene, scale=_scale(), time_mode=time_mode,
+            anim_dirty=_anim_dirty, return_ignored=True)
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
         print(f"[blockblend] 序列化失败: {e}\n{traceback.format_exc()}")
         return None
-    # 序列化成功：动画指纹已消费（重算或懒算复用），清脏让下轮几何编辑懒算
     _anim_dirty = False
     scene.blockblend_anim_warning = (
         f"{ignored} 个 mesh 动画未同步(Bedrock cube 不能动画)"
@@ -366,6 +635,11 @@ def _timer_callback():
         return None
     if not scene.blockblend_enabled:
         _dirty = False
+        _timer = None
+        return None
+    if _suspend_depth:
+        # 挂起中：本次防抖到期直接作废（不保留 _dirty 队列——导入完成后的
+        # ack_fingerprint(force=True) 会以 BB 内容覆盖基线，无需补发）
         _timer = None
         return None
     if not _dirty:
@@ -388,7 +662,11 @@ def _timer_callback():
     # 方向感知：内容与最后确认（BB 推来并 apply 后）一致 = 回声 → 不推
     fp = payload_fingerprint(payload)
     if fp == _last_acked_fp:
-        debuglog.log(f"[BL→BB] 回声/幂等，跳过推送 fp={fp[:8]}")
+        # 同 fp 反复触发（空场景 depsgraph 事件循环）只记一次日志，不刷屏
+        global _last_echo_fp
+        if fp != _last_echo_fp:
+            _last_echo_fp = fp
+            debuglog.log(f"[BL→BB] 回声/幂等，跳过推送 fp={fp[:8]}")
         _timer = None
         return None
     # BL→BB 增量同步（2026-08-07，与 BB→BL sentFps 对称）：
@@ -439,7 +717,8 @@ def _timer_callback():
     return max(0.001, _debounce_ms() / 1000.0)
 
 
-def _start_send(payload, port, next_fps=None, outgoing_fp=None) -> bool:
+def _start_send(payload, port, next_fps=None, outgoing_fp=None,
+                manual: bool = False) -> bool:
     """起一个发送线程；已有在途发送时返回 False。
 
     全量快照幂等，跳过不会丢数据：被跳过的变更已在 _dirty 里，
@@ -454,6 +733,11 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None) -> bool:
     _update_ui 前移 _sent_fps；失败不更新 → 重发全部未确认变化。
     outgoing_fp：ack 基线指纹。增量发送时传全量指纹（回声检测语义），
     缺省回退 payload 指纹（全量发送场景一致）。
+
+    manual=True（「推送到 Blockbench」手动按钮，2026-08-22）：同步开关
+    （blockblend_enabled）未开启也执行；成功回调不因 enabled=False 丢弃
+    结果（状态/ack/增量基线照常前移，失败照常退避重试并写错误——手动
+    推送不能静默吞失败）。
     """
     global _sending, _outgoing_fp, _pending_next_fps, _pending_next_fps_scene_id, _send_id, _active_send_id
     if _sending:
@@ -474,12 +758,14 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None) -> bool:
     threading.Thread(
         target=_send, daemon=True,
         args=(payload, port, _active_send_id, _outgoing_fp,
-              _pending_next_fps, _pending_next_fps_scene_id, _apply_epoch),
+              _pending_next_fps, _pending_next_fps_scene_id, _apply_epoch,
+              manual),
     ).start()
     return True
 
 
-def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch):
+def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch,
+          manual: bool = False):
     # shared 实例：跨发送复用 keep-alive 连接（实例内锁串行化）
     client = SyncClient.shared(port)
     ok, error, warnings = client.post_sync(payload)
@@ -501,8 +787,10 @@ def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch):
             return None
         s = bpy.context.scene
         # 已停止：丢弃飞行中线程的结果，不覆盖「已停止」状态；
-        # 仍清 in-flight 标志，避免停止后同步被永久跳过
-        if s is None or not s.blockblend_enabled:
+        # 仍清 in-flight 标志，避免停止后同步被永久跳过。
+        # manual（「推送到 Blockbench」按钮）不受开关约束：手动推送在
+        # enabled=False 时也执行，成功/失败结果必须照常回写，不能静默吞掉。
+        if s is None or (not s.blockblend_enabled and not manual):
             _sending = False
             return None
         _sending = False
@@ -561,6 +849,13 @@ def _retry_callback():
     """重试 timer 回调（主线程）。重新序列化+发送；全量快照幂等，与防抖并发无害。"""
     global _retry_timer
     _retry_timer = None
+    if _suspend_depth:
+        # 挂起中（「同步到 Blender」/导入分块）：不得推送 BB——重试会重序列化
+        # 当前（半成品）场景推过去（2026-08-23 修，与 _timer_callback/pose/
+        # 模式/可见性轮询同门）。改排下一次退避重试，恢复后补发；若导入成功
+        # 的 force ack 已覆盖基线，补发被回声/幂等判定吞掉，不会白推。
+        _schedule_retry()
+        return None
     scene = bpy.context.scene
     if scene is None:
         return None
@@ -601,11 +896,20 @@ def stop():
     global _timer, _dirty, _retry_timer, _retry_attempt, _sending, _active_send_id
     # stop 后动画可能变：重开时强制全算（懒算缓存不可信）
     global _anim_dirty
+    global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
     _anim_dirty = True
+    _pose_dirty = False
+    _last_pose_fp = None
+    _last_echo_fp = None
+    try:
+        from .serialize_mc import reset_pose_tracking
+        reset_pose_tracking()
+    except Exception:
+        pass
     # 代际作废：在途线程的 _update_ui 与本代际不符 → 直接丢弃，不碰
     # _sending/基线。否则 stop→start 快速切换时旧线程结果污染新发送状态。
     _active_send_id += 1
-    for t in (_timer, _retry_timer):
+    for t in (_timer, _retry_timer, _pose_timer):
         if t is not None:
             try:
                 bpy.app.timers.unregister(t)
@@ -613,6 +917,7 @@ def stop():
                 pass
     _timer = None
     _retry_timer = None
+    _pose_timer = None
     _dirty = False
     _sending = False
     _retry_attempt = 0
@@ -621,8 +926,14 @@ def stop():
         scene.blockblend_status = "已停止"
 
 
-def sync_now():
-    """立即推送一次全量快照（「开启」按钮/勾选启用时调用；亦作手动对齐手段）。"""
+def sync_now(manual: bool = False):
+    """立即推送一次全量快照（「开启」按钮/勾选启用时调用；亦作手动对齐手段）。
+
+    manual=True（「推送到 Blockbench」按钮，2026-08-22）：同步开关未开启
+    也执行（手动全量同步），发送完成回调不因 enabled=False 丢弃结果。
+    """
+    if _suspend_depth:
+        return
     scene = bpy.context.scene
     if scene is None:
         return
@@ -633,7 +944,7 @@ def sync_now():
     # 在途时静默跳过（在途快照即对齐快照，幂等）
     _, next_fps = to_incremental(payload, None)
     port = _port()
-    _start_send(payload, port, next_fps=next_fps)
+    _start_send(payload, port, next_fps=next_fps, manual=manual)
 
 
 _HANDLER_ATTR = "_blockblend_depsgraph_handler"
@@ -650,6 +961,7 @@ def register():
             pass
     bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
     _start_vis_poll()
+    _start_mode_poll()
 
 
 def unregister():
@@ -661,9 +973,18 @@ def unregister():
         except ValueError:
             pass
     global _timer, _retry_timer, _sending, _active_send_id, _vis_timer, _last_vis_sig
+    global _mode_timer, _last_mode
+    global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
     global _anim_dirty, _serialized_scene_id
     _anim_dirty = True
     _serialized_scene_id = None
+    _last_pose_fp = None
+    _last_echo_fp = None
+    try:
+        from .serialize_mc import reset_pose_tracking
+        reset_pose_tracking()
+    except Exception:
+        pass
     _active_send_id += 1
     for t in (_timer, _retry_timer):
         if t is not None:
@@ -671,13 +992,18 @@ def unregister():
                 bpy.app.timers.unregister(t)
             except ValueError:
                 pass
-    if _vis_timer is not None:
-        try:
-            bpy.app.timers.unregister(_vis_timer)
-        except ValueError:
-            pass
+    for t in (_vis_timer, _mode_timer, _pose_timer):
+        if t is not None:
+            try:
+                bpy.app.timers.unregister(t)
+            except ValueError:
+                pass
     _vis_timer = None
     _last_vis_sig = ()
+    _mode_timer = None
+    _last_mode = None
+    _pose_timer = None
+    _pose_dirty = False
     _timer = None
     _retry_timer = None
     _sending = False

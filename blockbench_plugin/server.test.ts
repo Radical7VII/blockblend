@@ -16,6 +16,7 @@ const callbacks = {
   onSync: () => ({ ok: true, applied: { bones: 0, cubes: 0 } }),
   onHealth: () => true,
   onSnapshot: () => ({ ok: true }),
+  onMode: (mode: 'edit' | 'animate') => ({ ok: true, applied: { mode } }),
 } as unknown as Ctor[1];
 
 /** 占一个随机空闲端口，返回端口号与释放函数。 */
@@ -44,6 +45,48 @@ function withDeadline(p: Promise<void>, ms: number): Promise<void> {
   return Promise.race([p, deadline]);
 }
 
+test('POST /pose 路由到 onPose，校验结构（2026-08-23）', async () => {
+  const received: Array<{ time: number; bones: number }> = [];
+  const cb = {
+    onSync: () => ({ ok: true, applied: { bones: 0, cubes: 0 } }),
+    onHealth: () => true,
+    onSnapshot: () => ({ ok: true }),
+    onPose: (pose: { time: number; bones: Record<string, unknown> }) => {
+      received.push({ time: pose.time, bones: Object.keys(pose.bones).length });
+      return { ok: true };
+    },
+  } as unknown as Ctor[1];
+  const server = new BlockBlendServer(netModule, cb);
+  await server.start(0);
+  const internals = server as unknown as { server: net.Server };
+  const addr = internals.server.address() as net.AddressInfo;
+  const base = `http://127.0.0.1:${addr.port}`;
+  const post = (body: string) => fetch(`${base}/pose`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+  });
+  try {
+    let r = await post(JSON.stringify({
+      frame: 30, time: 1.25,
+      bones: { b1: { rotation: [0, 1, 0], position: [0, 0, 0], scale: [1, 1, 1] } },
+    }));
+    assert.equal(r.status, 200, '合法 pose 必须放行');
+    r = await post(JSON.stringify({ frame: 1, time: 0, bones: {} }));
+    assert.equal(r.status, 200, '空 bones 也放行（无变化即空）');
+    r = await post(JSON.stringify({ frame: 1, bones: {} }));
+    assert.equal(r.status, 400, '缺 time 必须 400');
+    r = await post(JSON.stringify({ time: 0 }));
+    assert.equal(r.status, 400, '缺 bones 必须 400');
+    r = await post('not json');
+    assert.equal(r.status, 500, '非法 JSON 必须 500');
+    assert.deepEqual(received, [{ time: 1.25, bones: 1 }, { time: 0, bones: 0 }],
+      '只有合法 pose 到达 onPose');
+  } finally {
+    await server.stop();
+  }
+});
+
 test('端口被占用：start() 必须 reject（EADDRINUSE 是异步 error 事件）', async () => {
   const { port, release } = await occupyPort();
   const server = new BlockBlendServer(netModule, callbacks);
@@ -70,4 +113,40 @@ test('正常端口：start() resolve；启动后的运行期 error 不得崩溃'
   const internals = server as unknown as { server: net.Server };
   assert.doesNotThrow(() => internals.server.emit('error', new Error('运行期错误')));
   await server.stop();
+});
+
+test('POST /mode 路由到 onMode，校验 mode 取值（2026-08-22）', async () => {
+  const received: string[] = [];
+  const cb = {
+    onSync: () => ({ ok: true, applied: { bones: 0, cubes: 0 } }),
+    onHealth: () => true,
+    onSnapshot: () => ({ ok: true }),
+    onMode: (mode: 'edit' | 'animate') => {
+      received.push(mode);
+      return { ok: true };
+    },
+  } as unknown as Ctor[1];
+  const server = new BlockBlendServer(netModule, cb);
+  await server.start(0);
+  const internals = server as unknown as { server: net.Server };
+  const addr = internals.server.address() as net.AddressInfo;
+  const base = `http://127.0.0.1:${addr.port}`;
+  const post = (body: string) => fetch(`${base}/mode`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+  });
+  try {
+    let r = await post(JSON.stringify({ mode: 'animate' }));
+    assert.equal(r.status, 200, 'animate 必须放行');
+    r = await post(JSON.stringify({ mode: 'edit' }));
+    assert.equal(r.status, 200, 'edit 必须放行');
+    r = await post(JSON.stringify({ mode: 'sculpt' }));
+    assert.equal(r.status, 400, '未知模式必须 400');
+    r = await post(JSON.stringify({}));
+    assert.equal(r.status, 400, '缺 mode 必须 400');
+    assert.deepEqual(received, ['animate', 'edit'], '只有合法模式到达 onMode');
+  } finally {
+    await server.stop();
+  }
 });
