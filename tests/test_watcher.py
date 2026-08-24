@@ -1272,6 +1272,179 @@ def test_register_unregister_manage_frame_change_handler(fake_bpy):
         "unregister 必须移除 frame_change handler"
 
 
+# ── 帧轮询兜底（2026-08-24）────────────────────────────────────────
+# frame_change_post 在部分 Blender 版本/时间轴拖动（scrub）可能不触发 →
+# 常驻轮询检测 frame_current，帧稳定后触发一次（拖动完成/跳帧）。
+
+
+def test_frame_poll_settle_triggers_once(fake_bpy):
+    """帧稳定 ≥200ms → 触发一次；再次轮询（帧未变）不重复。"""
+    from blender_addon import watcher
+    watcher._last_frame_seen = None
+    watcher._last_frame_change_time = 0.0
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    scene.frame_current = 5
+    watcher.bpy.context.scene = scene
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
+            mock.patch.object(watcher, "_suspend_depth", 0), \
+            mock.patch.object(watcher, "time") as fake_time, \
+            mock.patch.object(watcher, "_send_pose_preview") as send:
+        fake_time.time.side_effect = [1.0, 1.3, 1.5]
+        watcher._on_frame_poll()  # 帧变化 → 记录
+        watcher._on_frame_poll()  # 稳定 0.3s ≥ 0.2 → 触发
+        watcher._on_frame_poll()  # 帧未变且已触发 → 不重复
+    send.assert_called_once()
+    watcher._last_frame_seen = None
+    watcher._last_frame_change_time = 0.0
+
+
+def test_frame_poll_no_trigger_while_changing(fake_bpy):
+    """帧连续变化（播放/快拖）→ 不触发（等稳定后一次性同步）。"""
+    from blender_addon import watcher
+    watcher._last_frame_seen = None
+    watcher._last_frame_change_time = 0.0
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
+            mock.patch.object(watcher, "_suspend_depth", 0), \
+            mock.patch.object(watcher, "time") as fake_time, \
+            mock.patch.object(watcher, "_send_pose_preview") as send:
+        fake_time.time.side_effect = [1.0, 1.1, 1.2]
+        scene.frame_current = 5
+        watcher._on_frame_poll()
+        scene.frame_current = 6
+        watcher._on_frame_poll()
+        scene.frame_current = 7
+        watcher._on_frame_poll()
+    send.assert_not_called()
+    watcher._last_frame_seen = None
+    watcher._last_frame_change_time = 0.0
+
+
+def test_frame_poll_disabled_or_non_animate_skips(fake_bpy):
+    """enabled=False 或非动画模式 → 帧轮询不触发。"""
+    from blender_addon import watcher
+    watcher._last_frame_seen = None
+    watcher._last_frame_change_time = 0.0
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = False
+    watcher.bpy.context.scene = scene
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
+            mock.patch.object(watcher, "_send_pose_preview") as send:
+        watcher._on_frame_poll()
+    send.assert_not_called()
+    scene.blockblend_enabled = True
+    with mock.patch.object(watcher.bpy.context, "mode", 'OBJECT'), \
+            mock.patch.object(watcher, "_send_pose_preview") as send2:
+        watcher._on_frame_poll()
+    send2.assert_not_called()
+    watcher._last_frame_seen = None
+    watcher._last_frame_change_time = 0.0
+
+
+def test_register_unregister_manage_frame_poll(fake_bpy):
+    """register 启动帧轮询、unregister 停止（生命周期对称）。"""
+    from blender_addon import watcher
+    watcher.bpy.app.handlers.depsgraph_update_post = []
+    watcher.bpy.app.handlers.frame_change_post = []
+    watcher._vis_timer = None
+    watcher._frame_poll_timer = None
+    registered = []
+    with mock.patch.object(
+            watcher.bpy.app.timers, "register",
+            side_effect=lambda cb, **kw: registered.append(cb) or object()):
+        watcher.register()
+    assert watcher._on_frame_poll in registered, "register 必须启动帧轮询"
+    fp_timer = watcher._frame_poll_timer
+    assert fp_timer is not None
+    with mock.patch.object(watcher.bpy.app.timers, "unregister") as unreg:
+        watcher.unregister()
+    unreg.assert_any_call(fp_timer), "unregister 必须停止帧轮询"
+    assert watcher._frame_poll_timer is None
+
+
+# ── 懒同步（2026-08-24）────────────────────────────────────────────
+# Preferences 开关：只同步结果、不同步过程——关闭实时预览（pose 摆动/
+# 帧变化跟随），保留结果推送（几何/动画防抖 + 手动推送）。
+
+
+def test_lazy_sync_reads_prefs(fake_bpy):
+    """_lazy_sync 读 Preferences 的 blockblend_lazy_sync（缺省 False）。"""
+    from blender_addon import watcher
+    prefs = mock.MagicMock()
+    prefs.blockblend_lazy_sync = True
+    with mock.patch.object(watcher, "_prefs", return_value=prefs):
+        assert watcher._lazy_sync() is True
+    prefs.blockblend_lazy_sync = False
+    with mock.patch.object(watcher, "_prefs", return_value=prefs):
+        assert watcher._lazy_sync() is False
+    with mock.patch.object(watcher, "_prefs", return_value=None):
+        assert watcher._lazy_sync() is False
+
+
+def test_lazy_sync_disables_pose_timer(fake_bpy):
+    """懒同步开启 → pose 预览防抖到期不发送（不同步过程）。"""
+    from blender_addon import watcher
+    watcher._pose_dirty = True
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
+            mock.patch.object(watcher, "_lazy_sync", return_value=True), \
+            mock.patch.object(watcher, "_send_pose_preview") as send:
+        watcher._on_pose_timer()
+    send.assert_not_called()
+    watcher._pose_dirty = False
+
+
+def test_lazy_sync_disables_frame_change(fake_bpy):
+    """懒同步开启 → 帧变化不实时跟随（不同步过程）。"""
+    from blender_addon import watcher
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
+            mock.patch.object(watcher, "_lazy_sync", return_value=True), \
+            mock.patch.object(watcher, "_send_pose_preview") as send:
+        watcher._on_frame_change(scene)
+    send.assert_not_called()
+
+
+def test_lazy_sync_disables_frame_poll(fake_bpy):
+    """懒同步开启 → 帧轮询不触发（不同步过程）。"""
+    from blender_addon import watcher
+    watcher._last_frame_seen = None
+    watcher._last_frame_change_time = 0.0
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    scene.frame_current = 5
+    watcher.bpy.context.scene = scene
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
+            mock.patch.object(watcher, "_lazy_sync", return_value=True), \
+            mock.patch.object(watcher, "_send_pose_preview") as send:
+        watcher._on_frame_poll()
+    send.assert_not_called()
+    watcher._last_frame_seen = None
+    watcher._last_frame_change_time = 0.0
+
+
+def test_lazy_sync_keeps_main_sync(fake_bpy):
+    """懒同步只关实时预览：主同步（几何/动画结果防抖）保留。"""
+    from blender_addon import watcher
+    watcher._timer = None
+    watcher._dirty = False
+    with mock.patch.object(watcher, "_lazy_sync", return_value=True), \
+            mock.patch.object(watcher, "_debounce_ms", return_value=80), \
+            mock.patch.object(watcher.bpy.app.timers, "register") as reg:
+        watcher._mark_dirty()
+    assert watcher._dirty is True, "懒同步下编辑仍置脏"
+    reg.assert_called_once(), "懒同步下仍调度主同步防抖 timer"
+    watcher._timer = None
+    watcher._dirty = False
+
+
 def test_serialize_passes_anim_dirty_and_clears(fake_bpy):
     """_serialize 走 mcblend 序列化器（serialize_mc_scene），成功后清脏。"""
     from blender_addon import watcher

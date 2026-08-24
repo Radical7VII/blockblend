@@ -27,12 +27,19 @@ class BlockBlendPreferences(bpy.types.AddonPreferences):
         name="调试:只同步前N个cube", default=0, min=0,
         description="调试用：仅同步前 N 个 cube（0=不限）。配合调试日志缩小排查范围",
     )
+    blockblend_lazy_sync: bpy.props.BoolProperty(
+        name="懒同步", default=False,
+        description="只同步结果、不同步过程：关闭实时预览（Pose 摆动 / 拖时间轴跟随），"
+                    "编辑完成的结果（几何/动画防抖推送）与手动「推送到 Blockbench」保留。"
+                    "默认关闭 = 实时同步",
+    )
 
     def draw(self, context):
         layout = self.layout
         layout.prop(self, "blockblend_port")
         layout.prop(self, "blockblend_scale")
         layout.prop(self, "blockblend_debounce_ms")
+        layout.prop(self, "blockblend_lazy_sync")
         layout.prop(self, "blockblend_debug")
         layout.prop(self, "blockblend_max_cubes")
 

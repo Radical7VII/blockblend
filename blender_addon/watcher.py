@@ -179,6 +179,21 @@ def _debounce_ms():
     return prefs.blockblend_debounce_ms if prefs is not None else 500
 
 
+def _lazy_sync():
+    """懒同步（2026-08-24 用户需求）：只同步结果、不同步过程。
+
+    开启后关闭**实时预览类**同步（Pose 摆动 / 拖时间轴帧变化跟随），
+    保留操作完成的**结果推送**（几何/动画防抖 `_mark_dirty` 链路）与
+    手动「推送到 Blockbench」。Preferences 全局设置，每次调用读取
+    （切换即时生效，无需监听）。
+    """
+    prefs = _prefs()
+    if prefs is None:
+        return False
+    v = getattr(prefs, "blockblend_lazy_sync", False)
+    return v is True or v == 1
+
+
 def _scale():
     prefs = _prefs()
     return prefs.blockblend_scale if prefs is not None else 16.0
@@ -370,6 +385,8 @@ def _on_pose_timer():
         return None
     if _current_bb_mode() != 'animate':
         return None
+    if _lazy_sync():
+        return None  # 懒同步：不实时预览（只同步结果不同步过程）
     _send_pose_preview(scene)
     return None
 
@@ -431,11 +448,75 @@ def _on_frame_change(scene):
         return
     if _current_bb_mode() != 'animate':
         return
+    if _lazy_sync():
+        return  # 懒同步：不实时跟随帧变化（只同步结果不同步过程）
     now = time.time()
     if now - _last_frame_pose_time < _FRAME_POSE_MIN_INTERVAL:
         return
     _last_frame_pose_time = now
     _send_pose_preview(scn)
+
+
+# 帧轮询兜底（2026-08-24 用户需求补充）：frame_change_post 在部分 Blender
+# 版本/操作（时间轴拖动 scrub）可能不触发 → 常驻轮询检测 frame_current，
+# 帧稳定 _FRAME_SETTLE_MS 后触发一次当前帧姿态同步（拖动完成/跳帧）。
+# 播放中每帧变化不触发（frame_change_post 已做播放节流跟随）；慢拖
+#（每帧停留超阈值）渐进同步。与 frame_change 共用 _send_pose_preview
+# 的内容指纹幂等，重复场景不重发。
+_FRAME_POLL_INTERVAL = 0.1
+_FRAME_SETTLE_MS = 0.2
+_frame_poll_timer = None
+_last_frame_seen: float | None = None
+_last_frame_change_time = 0.0
+
+
+def _start_frame_poll():
+    """register 时启动帧轮询（防重复注册：先清旧的 timer 再注册新的）。
+
+    基线初始化：首次轮询记录当前帧（不触发），只响应之后的帧变化。
+    """
+    global _frame_poll_timer, _last_frame_seen, _last_frame_change_time
+    _last_frame_seen = None
+    _last_frame_change_time = 0.0
+    if _frame_poll_timer is not None:
+        try:
+            bpy.app.timers.unregister(_frame_poll_timer)
+        except ValueError:
+            pass
+    _frame_poll_timer = bpy.app.timers.register(
+        _on_frame_poll, first_interval=_FRAME_POLL_INTERVAL)
+
+
+def _on_frame_poll():
+    """帧轮询回调（常驻 timer，register 启动 / unregister 停止）。
+
+    帧变化 → 记录变化时刻；帧稳定（距上次变化 ≥ _FRAME_SETTLE_MS）→ 触发
+    一次当前帧姿态同步（拖动完成/跳帧的最终帧）。持续变化（播放/快拖）
+    不触发（由 frame_change_post 节流覆盖）；慢拖（停留超阈值）渐进同步。
+    enabled=False / 挂起 / 非动画模式空转。
+    """
+    if _suspend_depth:
+        return _FRAME_POLL_INTERVAL
+    scene = bpy.context.scene
+    if scene is None:
+        return _FRAME_POLL_INTERVAL
+    if not scene.blockblend_enabled:
+        return _FRAME_POLL_INTERVAL
+    if _current_bb_mode() != 'animate':
+        return _FRAME_POLL_INTERVAL
+    if _lazy_sync():
+        return _FRAME_POLL_INTERVAL  # 懒同步：不实时跟随帧变化
+    global _last_frame_seen, _last_frame_change_time
+    frame = getattr(scene, "frame_current", None)
+    if frame != _last_frame_seen:
+        _last_frame_seen = frame
+        _last_frame_change_time = time.time()
+        return _FRAME_POLL_INTERVAL
+    if _last_frame_change_time and \
+            time.time() - _last_frame_change_time >= _FRAME_SETTLE_MS:
+        _last_frame_change_time = 0.0  # 触发一次，下次帧变化再重置
+        _send_pose_preview(scene)
+    return _FRAME_POLL_INTERVAL
 
 
 def _pose_preview_sample(pose: dict) -> str:
@@ -1013,6 +1094,7 @@ def register():
     bpy.app.handlers.frame_change_post.append(_on_frame_change)
     _start_vis_poll()
     _start_mode_poll()
+    _start_frame_poll()
 
 
 def unregister():
@@ -1034,12 +1116,15 @@ def unregister():
     global _mode_timer, _last_mode
     global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
     global _last_frame_pose_time
+    global _frame_poll_timer, _last_frame_seen, _last_frame_change_time
     global _anim_dirty, _serialized_scene_id
     _anim_dirty = True
     _serialized_scene_id = None
     _last_pose_fp = None
     _last_echo_fp = None
     _last_frame_pose_time = 0.0
+    _last_frame_seen = None
+    _last_frame_change_time = 0.0
     try:
         from .serialize_mc import reset_pose_tracking
         reset_pose_tracking()
@@ -1052,7 +1137,7 @@ def unregister():
                 bpy.app.timers.unregister(t)
             except ValueError:
                 pass
-    for t in (_vis_timer, _mode_timer, _pose_timer):
+    for t in (_vis_timer, _mode_timer, _pose_timer, _frame_poll_timer):
         if t is not None:
             try:
                 bpy.app.timers.unregister(t)
@@ -1064,6 +1149,7 @@ def unregister():
     _last_mode = None
     _pose_timer = None
     _pose_dirty = False
+    _frame_poll_timer = None
     _timer = None
     _retry_timer = None
     _sending = False
