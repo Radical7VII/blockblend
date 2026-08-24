@@ -100,12 +100,12 @@ class MockKeyframe {
 }
 class MockBoneAnimator {
   group: any;
-  rotations: any[];
+  rotation: any[];
   position: any[];
   scale: any[];
   constructor(opts: any = {}) {
     this.group = opts.group ?? null;
-    this.rotations = opts.rotations ?? [];
+    this.rotation = opts.rotation ?? [];
     this.position = opts.position ?? [];
     this.scale = opts.scale ?? [];
   }
@@ -113,11 +113,11 @@ class MockBoneAnimator {
 }
 // 无 getGroup 的 animator(模拟 EffectAnimator 等)
 class MockEffectAnimator {
-  rotations: any[];
+  rotation: any[];
   position: any[];
   scale: any[];
   constructor(opts: any = {}) {
-    this.rotations = opts.rotations ?? [];
+    this.rotation = opts.rotation ?? [];
     this.position = opts.position ?? [];
     this.scale = opts.scale ?? [];
   }
@@ -449,7 +449,7 @@ test('动画三通道 + 空通道输出空数组', () => {
     animators: {
       a1: new MockBoneAnimator({
         group: g,
-        rotations: [new MockKeyframe({ time: 0, interpolation: 'linear', values: [0, 0, 0] })],
+        rotation: [new MockKeyframe({ time: 0, interpolation: 'linear', values: [0, 0, 0] })],
         position: [],
         scale: [new MockKeyframe({ time: 0.5, interpolation: 'step', values: [1, 2, 3] })],
       }),
@@ -485,7 +485,7 @@ test('bezier→catmullrom,molang 字符串兜底 0,hold→once', () => {
     animators: {
       a1: new MockBoneAnimator({
         group: g,
-        rotations: [
+        rotation: [
           new MockKeyframe({ time: 0, interpolation: 'bezier', values: [1, 2, 3] }),
           new MockKeyframe({ time: 1, interpolation: 'linear', molang: true }),
         ],
@@ -597,13 +597,13 @@ test('projectFingerprint 覆盖动画 keyframe 值与新增动画', () => {
   Outliner.root = [g];
   const anim = new MockAnimation({
     name: 'Walk', length: 2, loop: 'loop',
-    animators: { a1: new MockBoneAnimator({ group: g, rotations: [new MockKeyframe({ time: 0, values: [0, 0, 0] })] }) },
+    animators: { a1: new MockBoneAnimator({ group: g, rotation: [new MockKeyframe({ time: 0, values: [0, 0, 0] })] }) },
   });
   AnimationItem.all = [anim];
   const fp1 = projectFingerprint();
-  anim.animators.a1.rotations[0].values = [10, 0, 0];
+  anim.animators.a1.rotation[0].values = [10, 0, 0];
   assert.notEqual(projectFingerprint(), fp1, 'keyframe 值变化 → 指纹变');
-  anim.animators.a1.rotations.push(new MockKeyframe({ time: 1, values: [1, 1, 1] }));
+  anim.animators.a1.rotation.push(new MockKeyframe({ time: 1, values: [1, 1, 1] }));
   assert.notEqual(projectFingerprint(), fp1, '新增 keyframe → 指纹变');
 });
 
@@ -617,10 +617,10 @@ test('无 getGroup 的 animator(EffectAnimator 等)跳过,group 缺失跳过', (
     loop: 'once',
     animators: {
       e1: new MockEffectAnimator({
-        rotations: [new MockKeyframe({ time: 0, interpolation: 'linear', values: [1, 0, 0] })],
+        rotation: [new MockKeyframe({ time: 0, interpolation: 'linear', values: [1, 0, 0] })],
       }),
       // group 为 null 的 BoneAnimator 也应跳过
-      b1: new MockBoneAnimator({ group: null, rotations: [new MockKeyframe({ time: 0, values: [5, 0, 0] })] }),
+      b1: new MockBoneAnimator({ group: null, rotation: [new MockKeyframe({ time: 0, values: [5, 0, 0] })] }),
     },
   });
   AnimationItem.all = [anim];
@@ -766,7 +766,7 @@ test('serializeIncremental 动画 keyframe 变化 → 增量含动画', () => {
     name: 'Walk', length: 2, loop: 'loop',
     animators: { a1: new MockBoneAnimator({
       group: g,
-      rotations: [new MockKeyframe({ time: 0, interpolation: 'linear', values: [0, 0, 0] })],
+      rotation: [new MockKeyframe({ time: 0, interpolation: 'linear', values: [0, 0, 0] })],
       position: [], scale: [],
     }) },
   });
@@ -775,7 +775,7 @@ test('serializeIncremental 动画 keyframe 变化 → 增量含动画', () => {
   const fps = (first as any).nextFps as Map<string, string>;
 
   // 改动画 keyframe（对应 BL 端编辑动画）→ 增量只含动画
-  (anim.animators.a1.rotations[0] as any).values = [0, 0, 30];
+  (anim.animators.a1.rotation[0] as any).values = [0, 0, 30];
   const r2 = serializeIncremental(fps);
   assert.equal(r2.ok, true);
   const p = (r2 as { ok: true; payload: any }).payload;

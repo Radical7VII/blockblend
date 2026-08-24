@@ -180,7 +180,7 @@ export function objectFingerprints(): Map<string, string> {
       for (const id of Object.keys(anim.animators ?? {})) {
         const at = anim.animators[id] as Partial<BoneAnimator>;
         if (typeof at.getGroup !== 'function') continue;
-        for (const ch of ['rotations', 'position', 'scale'] as const) {
+        for (const ch of ['rotation', 'position', 'scale'] as const) {
           for (const k of ((at as any)?.[ch] ?? []) as _Keyframe[]) {
             // molang 字符串/缺失轴不参与（与 extractChannel 一致：
             // 跳不可序列化帧，指纹与 payload 内容对齐，防多余回声推送）
@@ -491,7 +491,7 @@ function serializeAll(filter?: {
       if (!group) continue;
       const boneId = applier.getBoneId(group) ?? group.uuid;
       bonesByAnim[boneId] = {
-        rotation: extractChannel(animator.rotations),
+        rotation: extractChannel(animator.rotation),
         position: extractChannel(animator.position),
         scale: extractChannel(animator.scale),
       };
