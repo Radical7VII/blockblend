@@ -1125,6 +1125,153 @@ def test_pose_timer_skips_identical_payload(fake_bpy):
     watcher._last_pose_fp = None
 
 
+# ── 帧变化同步（2026-08-24）────────────────────────────────────────
+# frame_set（拖时间轴/播放）不触发 depsgraph → F3.10 只同步「操作骨骼」，
+# 帧变化靠 frame_change_post handler 节流补盲区。
+
+
+def test_frame_change_sends_current_pose(fake_bpy):
+    """frame_change_post：动画模式（POSE）帧变化 → 发送当前帧姿态到 BB。
+
+    F3.10 只同步操作骨骼（depsgraph 事件）；拖时间轴/播放（frame_set）不触发
+    depsgraph → BB 停在旧帧姿态。本 handler 补帧变化盲区。
+    """
+    from blender_addon import watcher
+    watcher._last_frame_pose_time = 0.0
+    watcher._last_pose_fp = None
+    sent = []
+    fake_client = mock.MagicMock()
+    fake_client.post_pose = lambda pose: sent.append(pose) or (True, "")
+
+    class FakeThread:
+        def __init__(self, target=None, daemon=None, args=()):
+            self.target = target
+        def start(self):
+            self.target()
+
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    pose = {"frame": 24.0, "time": 1.0, "armature": "Armature",
+            "bones": {"b1": {"rotation": [0, 0, 0], "position": [1.0, 0, 0],
+                             "scale": [1, 1, 1]}}}
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
+            mock.patch("blender_addon.serialize_mc.serialize_pose_preview",
+                       return_value=pose), \
+            mock.patch.object(watcher, "payload_fingerprint",
+                              return_value="fp-pose"), \
+            mock.patch.object(watcher, "_port", return_value=1234), \
+            mock.patch.object(watcher, "_scale", return_value=16.0), \
+            mock.patch.object(watcher.threading, "Thread", FakeThread), \
+            mock.patch.object(watcher, "_suspend_depth", 0), \
+            mock.patch.object(watcher, "time") as fake_time, \
+            mock.patch("blender_addon.client.SyncClient.shared",
+                       return_value=fake_client):
+        fake_time.time.return_value = 1.0
+        watcher._on_frame_change(scene)
+    assert len(sent) == 1, "帧变化必须发送当前帧姿态"
+    assert sent[0]["frame"] == 24.0
+    watcher._last_pose_fp = None
+    watcher._last_frame_pose_time = 0.0
+
+
+def test_frame_change_throttled(fake_bpy):
+    """节流：间隔 < 50ms 的帧变化跳过（播放中每帧触发不刷屏）。"""
+    from blender_addon import watcher
+    watcher._last_frame_pose_time = 0.0
+    watcher._last_pose_fp = None
+    sent = []
+    fake_client = mock.MagicMock()
+    fake_client.post_pose = lambda pose: sent.append(pose) or (True, "")
+
+    class FakeThread:
+        def __init__(self, target=None, daemon=None, args=()):
+            self.target = target
+        def start(self):
+            self.target()
+
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    pose = {"frame": 1.0, "time": 0.0, "armature": "A", "bones": {}}
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
+            mock.patch("blender_addon.serialize_mc.serialize_pose_preview",
+                       return_value=pose), \
+            mock.patch.object(watcher, "payload_fingerprint",
+                              side_effect=["fp1", "fp2"]), \
+            mock.patch.object(watcher, "_port", return_value=1234), \
+            mock.patch.object(watcher, "_scale", return_value=16.0), \
+            mock.patch.object(watcher.threading, "Thread", FakeThread), \
+            mock.patch.object(watcher, "_suspend_depth", 0), \
+            mock.patch.object(watcher, "time") as fake_time, \
+            mock.patch("blender_addon.client.SyncClient.shared",
+                       return_value=fake_client):
+        # t=1.0 发（距 0 是 1.0s ≥ 50ms）；t=1.02 跳过（距 1.0 是 20ms）；
+        # t=1.06 发（距 1.0 是 60ms ≥ 50ms）
+        fake_time.time.side_effect = [1.0, 1.02, 1.06]
+        watcher._on_frame_change(scene)
+        watcher._on_frame_change(scene)
+        watcher._on_frame_change(scene)
+    assert len(sent) == 2, f"节流应只发 2 次（中间 20ms 跳过）: {sent}"
+    watcher._last_pose_fp = None
+    watcher._last_frame_pose_time = 0.0
+
+
+def test_frame_change_non_animate_skips(fake_bpy):
+    """非动画模式（OBJECT）帧变化 → 不发送（BB 不在动画模式）。"""
+    from blender_addon import watcher
+    watcher._last_frame_pose_time = 0.0
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher.bpy.context.scene = scene
+    with mock.patch.object(watcher.bpy.context, "mode", 'OBJECT'), \
+            mock.patch.object(watcher, "_send_pose_preview") as send:
+        watcher._on_frame_change(scene)
+    send.assert_not_called()
+    watcher._last_frame_pose_time = 0.0
+
+
+def test_frame_change_disabled_or_suspended_skips(fake_bpy):
+    """enabled=False 或挂起 → 帧变化不发送。"""
+    from blender_addon import watcher
+    watcher._last_frame_pose_time = 0.0
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = False
+    watcher.bpy.context.scene = scene
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
+            mock.patch.object(watcher, "_send_pose_preview") as send:
+        watcher._on_frame_change(scene)
+    send.assert_not_called()
+    # 挂起
+    scene.blockblend_enabled = True
+    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
+            mock.patch.object(watcher, "_send_pose_preview") as send2, \
+            mock.patch.object(watcher, "_suspend_depth", 1):
+        watcher._on_frame_change(scene)
+    send2.assert_not_called()
+    watcher._last_frame_pose_time = 0.0
+
+
+def test_register_unregister_manage_frame_change_handler(fake_bpy):
+    """register 挂 frame_change_post handler、unregister 移除（生命周期对称）。"""
+    from blender_addon import watcher
+    watcher.bpy.app.handlers.depsgraph_update_post = []
+    watcher.bpy.app.handlers.frame_change_post = []
+    watcher._vis_timer = None
+    with mock.patch.object(
+            watcher.bpy.app.timers, "register",
+            side_effect=lambda cb, **kw: object()):
+        watcher.register()
+    assert any(getattr(h, "__name__", "") == "_on_frame_change"
+               for h in watcher.bpy.app.handlers.frame_change_post), \
+        "register 必须挂 frame_change handler"
+    with mock.patch.object(watcher.bpy.app.timers, "unregister"):
+        watcher.unregister()
+    assert not any(getattr(h, "__name__", "") == "_on_frame_change"
+                   for h in watcher.bpy.app.handlers.frame_change_post), \
+        "unregister 必须移除 frame_change handler"
+
+
 def test_serialize_passes_anim_dirty_and_clears(fake_bpy):
     """_serialize 走 mcblend 序列化器（serialize_mc_scene），成功后清脏。"""
     from blender_addon import watcher

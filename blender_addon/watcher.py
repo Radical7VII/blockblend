@@ -6,6 +6,7 @@
 """
 import bpy
 import threading
+import time
 import traceback
 from datetime import datetime
 from typing import Dict
@@ -304,6 +305,11 @@ def resume() -> None:
 _POSE_DEBOUNCE_MS = 50
 _pose_timer = None
 _pose_dirty = False
+# 帧变化同步（2026-08-24）：拖时间轴/播放（frame_set 不触发 depsgraph）→
+# frame_change_post 节流同步当前帧姿态。节流而非防抖：播放中每帧触发，
+# 防抖会等播放结束才发（播放中不跟随）。50ms 与 _POSE_DEBOUNCE_MS 一致。
+_FRAME_POSE_MIN_INTERVAL = 0.05
+_last_frame_pose_time = 0.0
 # 上次发送的 pose 预览内容指纹（2026-08-23 空场景刷屏修复）：静止/无内容时
 # depsgraph ARMATURE 事件持续触发，序列化结果每次相同——内容指纹不变就不
 # 重发（与主同步 _last_acked_fp 回声判定同构）。stop/unregister 时清零。
@@ -352,7 +358,7 @@ def _on_pose_timer():
     控制消息语义（同 /mode）：失败只记日志不重试，下次 pose 变化重发。
     enabled=False / 挂起 / 非 Pose Mode 时空转（停止后不拽 BB 姿势）。
     """
-    global _pose_timer, _pose_dirty, _last_pose_fp
+    global _pose_timer, _pose_dirty
     _pose_timer = None
     if not _pose_dirty:
         return None
@@ -364,20 +370,30 @@ def _on_pose_timer():
         return None
     if _current_bb_mode() != 'animate':
         return None
+    _send_pose_preview(scene)
+    return None
+
+
+def _send_pose_preview(scene) -> None:
+    """序列化当前帧 pose delta → POST /pose（fire-and-forget，内容指纹幂等）。
+
+    操作骨骼（_on_pose_timer 防抖）与帧变化（_on_frame_change 节流）共用。
+    调用方负责前置条件（enabled/挂起/动画模式）。幂等：内容与上次发送一致
+    （静止/空场景事件循环）→ 不重发也不刷日志；pose 变化或归零（ESC）都
+    改变 payload 指纹 → 正常发送。
+    """
+    global _last_pose_fp
     try:
         from .serialize_mc import serialize_pose_preview
         pose = serialize_pose_preview(scene, scale=_scale())
     except Exception as e:
         debuglog.log(f"[BL→BB] pose 预览序列化异常: {e}")
-        return None
+        return
     if pose is None:
-        return None
-    # 幂等：内容与上次发送一致（静止/空场景事件循环）→ 不重发，也不刷日志。
-    # 与主同步方向感知同构：序列化结果相同 = 没变 → 跳过。pose 变化（用户
-    # 操作）或归零（ESC）都会改变 payload 指纹 → 正常发送。
+        return
     fp = payload_fingerprint(pose)
     if fp == _last_pose_fp:
-        return None
+        return
     _last_pose_fp = fp
 
     def _do():
@@ -394,7 +410,32 @@ def _on_pose_timer():
         except Exception as e:
             debuglog.log(f"[BL→BB] pose 预览异常: {e}")
     threading.Thread(target=_do, daemon=True).start()
-    return None
+
+
+def _on_frame_change(scene):
+    """frame_change_post：BL 播放/拖动时间轴 → 同步当前帧姿态到 BB 动画模式。
+
+    F3.10 只同步「操作骨骼」（depsgraph 事件）；拖时间轴/播放（frame_set）
+    **完全不触发 depsgraph**（CLAUDE.md 硬边界）→ BB 停在旧帧姿态。本
+    handler 补盲区：帧变化时若动画模式（BL Pose Mode），**节流**发送当前帧
+    pose delta（BB 播放头跟随 + 姿态预览）。节流而非防抖：播放中每帧触发，
+    防抖会等播放结束才发（播放中不跟随）。帧内容不变时指纹幂等跳过。
+    """
+    global _last_frame_pose_time
+    if _suspend_depth:
+        return
+    scn = bpy.context.scene
+    if scn is None:
+        return
+    if not scn.blockblend_enabled:
+        return
+    if _current_bb_mode() != 'animate':
+        return
+    now = time.time()
+    if now - _last_frame_pose_time < _FRAME_POSE_MIN_INTERVAL:
+        return
+    _last_frame_pose_time = now
+    _send_pose_preview(scn)
 
 
 def _pose_preview_sample(pose: dict) -> str:
@@ -960,6 +1001,16 @@ def register():
         except ValueError:
             pass
     bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
+    # frame_change_post：播放/拖动时间轴 → 同步当前帧姿态（2026-08-24）。
+    # frame_set 不触发 depsgraph，只能靠这个 handler 补盲区（防重复注册）。
+    existing_fc = [h for h in bpy.app.handlers.frame_change_post
+                   if getattr(h, "__name__", "") == "_on_frame_change"]
+    for h in existing_fc:
+        try:
+            bpy.app.handlers.frame_change_post.remove(h)
+        except ValueError:
+            pass
+    bpy.app.handlers.frame_change_post.append(_on_frame_change)
     _start_vis_poll()
     _start_mode_poll()
 
@@ -972,14 +1023,23 @@ def unregister():
             bpy.app.handlers.depsgraph_update_post.remove(h)
         except ValueError:
             pass
+    fc_handlers = [h for h in bpy.app.handlers.frame_change_post
+                   if getattr(h, "__name__", "") == "_on_frame_change"]
+    for h in fc_handlers:
+        try:
+            bpy.app.handlers.frame_change_post.remove(h)
+        except ValueError:
+            pass
     global _timer, _retry_timer, _sending, _active_send_id, _vis_timer, _last_vis_sig
     global _mode_timer, _last_mode
     global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
+    global _last_frame_pose_time
     global _anim_dirty, _serialized_scene_id
     _anim_dirty = True
     _serialized_scene_id = None
     _last_pose_fp = None
     _last_echo_fp = None
+    _last_frame_pose_time = 0.0
     try:
         from .serialize_mc import reset_pose_tracking
         reset_pose_tracking()
