@@ -256,12 +256,67 @@ def _frame_range_changed(scene) -> bool:
 
 
 def _mark_dirty():
-    """置脏并调度防抖 timer。depsgraph 更新与可见性轮询共用的触发入口。"""
+    """置脏并调度防抖 timer。depsgraph 更新与可见性轮询共用的触发入口。
+
+    懒同步开启：只标记 dirty，不自动调度——等 modal 变换确认
+    （G/R/S 后左键/Enter，`_on_transform_poll` 检测结束）或手动
+    「推送到 Blockbench」才推（不同步过程）。
+    """
     global _dirty, _timer
     _dirty = True
+    if _lazy_sync():
+        return
     if _timer is None:
         delay = max(0.001, _debounce_ms() / 1000.0)
         _timer = bpy.app.timers.register(_timer_callback, first_interval=delay)
+
+
+def _schedule_sync():
+    """立即调度一次推送（变换确认后调用；有 dirty 才推）。"""
+    global _timer
+    if _dirty and _timer is None:
+        _timer = bpy.app.timers.register(_timer_callback, first_interval=0)
+
+
+# 懒同步的变换确认检测（2026-08-24 用户需求）：modal 变换（G/R/S）进行中
+# `bpy.context.active_operator` 是 `TRANSFORM_OT_*`；左键/Enter 确认或 Esc
+# 取消后变 None。轮询检测「变换中 → 结束」→ 推送一次最终结果（取消时对象
+# 弹回原状，序列化内容与 ack 基线一致 → 指纹幂等跳过，不白推）。
+_TRANSFORM_POLL_INTERVAL = 0.05
+_transform_poll_timer = None
+_in_transform = False
+
+
+def _start_transform_poll():
+    """register 时启动变换状态轮询（防重复注册：先清旧的 timer 再注册新的）。"""
+    global _transform_poll_timer, _in_transform
+    _in_transform = False
+    if _transform_poll_timer is not None:
+        try:
+            bpy.app.timers.unregister(_transform_poll_timer)
+        except ValueError:
+            pass
+    _transform_poll_timer = bpy.app.timers.register(
+        _on_transform_poll, first_interval=_TRANSFORM_POLL_INTERVAL)
+
+
+def _on_transform_poll():
+    """变换状态轮询：检测 modal 变换结束 → 懒同步时推送一次最终结果。
+
+    只认 `TRANSFORM_OT_*`（G/R/S 变换）；其他 modal 算子结束不触发。
+    非懒同步时空转（_mark_dirty 已按防抖推，无需变换确认触发）。
+    """
+    global _in_transform
+    op = getattr(bpy.context, "active_operator", None)
+    is_transform = (op is not None
+                    and str(getattr(op, "bl_idname", "")).startswith("TRANSFORM_OT_"))
+    if _in_transform and not is_transform:
+        _in_transform = False
+        if _lazy_sync():
+            _schedule_sync()
+    elif is_transform and not _in_transform:
+        _in_transform = True
+    return _TRANSFORM_POLL_INTERVAL
 
 
 def _has_action_change(depsgraph) -> bool:
@@ -1095,6 +1150,7 @@ def register():
     _start_vis_poll()
     _start_mode_poll()
     _start_frame_poll()
+    _start_transform_poll()
 
 
 def unregister():
@@ -1117,6 +1173,7 @@ def unregister():
     global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
     global _last_frame_pose_time
     global _frame_poll_timer, _last_frame_seen, _last_frame_change_time
+    global _transform_poll_timer, _in_transform
     global _anim_dirty, _serialized_scene_id
     _anim_dirty = True
     _serialized_scene_id = None
@@ -1125,6 +1182,7 @@ def unregister():
     _last_frame_pose_time = 0.0
     _last_frame_seen = None
     _last_frame_change_time = 0.0
+    _in_transform = False
     try:
         from .serialize_mc import reset_pose_tracking
         reset_pose_tracking()
@@ -1137,7 +1195,8 @@ def unregister():
                 bpy.app.timers.unregister(t)
             except ValueError:
                 pass
-    for t in (_vis_timer, _mode_timer, _pose_timer, _frame_poll_timer):
+    for t in (_vis_timer, _mode_timer, _pose_timer, _frame_poll_timer,
+              _transform_poll_timer):
         if t is not None:
             try:
                 bpy.app.timers.unregister(t)
@@ -1150,6 +1209,7 @@ def unregister():
     _pose_timer = None
     _pose_dirty = False
     _frame_poll_timer = None
+    _transform_poll_timer = None
     _timer = None
     _retry_timer = None
     _sending = False
