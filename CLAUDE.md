@@ -93,7 +93,6 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **手动全量推送**（`blockblend.push`）：`watcher.sync_now(manual=True)` 全量整包 + 增量基线重置，**不依赖 enabled**。导入挂起中按钮取消（半成品覆盖 BB 比不推更糟）。
 - **模式跟随**：BL Pose Mode → BB 动画模式、回 Object → 编辑。常驻轮询（0.25s）`POST /mode`（fire-and-forget，失败只记日志不重试）。协议不变（非 SyncPayload，旧端 404/忽略）。
 - **挂起期间所有推送路径短路**（含 `_retry_callback`；旧实现只挡防抖/pose/模式/可见性轮询与手动推送）。挂起中重试排退避，恢复后补发。
-- **懒同步（2026-08-24 用户需求）**：Preferences `blockblend_lazy_sync`（默认 False = 实时同步）。开启后**只在 modal 变换确认时同步最终结果、不同步过程**——`_mark_dirty` 只标记 dirty 不自动调度（编辑/变换过程不推）；轮询 `active_operator` 检测 `TRANSFORM_OT_*` 变换结束（G/R/S 后左键/Enter 确认或 Esc 取消）→ `_schedule_sync` 推一次（取消时对象弹回原状，序列化内容与 ack 基线一致 → 指纹幂等跳过不白推）。pose 预览/帧变化（过程性）关闭；手动「推送到 Blockbench」保留。`_lazy_sync()` 每次读 prefs（切换即时生效）；判断用 `v is True or v == 1`（BoolProperty 真值，防 MagicMock 误判）。
 
 ## 坐标系（最易错）
 

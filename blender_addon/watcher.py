@@ -179,21 +179,6 @@ def _debounce_ms():
     return prefs.blockblend_debounce_ms if prefs is not None else 500
 
 
-def _lazy_sync():
-    """懒同步（2026-08-24 用户需求）：只同步结果、不同步过程。
-
-    开启后关闭**实时预览类**同步（Pose 摆动 / 拖时间轴帧变化跟随），
-    保留操作完成的**结果推送**（几何/动画防抖 `_mark_dirty` 链路）与
-    手动「推送到 Blockbench」。Preferences 全局设置，每次调用读取
-    （切换即时生效，无需监听）。
-    """
-    prefs = _prefs()
-    if prefs is None:
-        return False
-    v = getattr(prefs, "blockblend_lazy_sync", False)
-    return v is True or v == 1
-
-
 def _scale():
     prefs = _prefs()
     return prefs.blockblend_scale if prefs is not None else 16.0
@@ -255,102 +240,13 @@ def _frame_range_changed(scene) -> bool:
     return False
 
 
-def _update_transform_state():
-    """depsgraph 更新时同步变换状态：modal 变换中 active_operator 是
-    `TRANSFORM_OT_*`，结束（确认/取消）后变非变换/None。
-
-    比轮询更可靠地捕获变换开始（depsgraph 每次更新都检查）；变换结束
-    且懒同步 → 调度推送最终结果（取消时内容未变 → 指纹幂等跳过）。
-    """
-    global _in_transform
-    op = getattr(bpy.context, "active_operator", None)
-    is_transform = (op is not None
-                    and str(getattr(op, "bl_idname", "")).startswith("TRANSFORM_OT_"))
-    if is_transform:
-        _in_transform = True
-    elif _in_transform:
-        _in_transform = False
-        if _lazy_sync():
-            _schedule_sync()
-
-
 def _mark_dirty():
-    """置脏并调度防抖 timer。depsgraph 更新与可见性轮询共用的触发入口。
-
-    懒同步开启：只标记 dirty 不自动调度（变换过程不推）——等 modal 变换
-    确认（G/R/S 后左键/Enter，`_update_transform_state`/`_on_transform_poll`
-    检测结束）或手动「推送到 Blockbench」才推（不同步过程）。
-    """
+    """置脏并调度防抖 timer。depsgraph 更新与可见性轮询共用的触发入口。"""
     global _dirty, _timer
     _dirty = True
-    _update_transform_state()
-    if _lazy_sync():
-        return
     if _timer is None:
         delay = max(0.001, _debounce_ms() / 1000.0)
         _timer = bpy.app.timers.register(_timer_callback, first_interval=delay)
-
-
-def _schedule_sync():
-    """变换确认后立即调度推送。**强制注册**：`_timer_callback` 返回间隔
-    持续轮询（Blender 内部续 timer），`_timer` 变量仍指向旧 timer（非 None）
-    ——旧实现依赖 `_timer is None` 导致懒同步下调度被跳过（用户实测没效果）。
-    先清旧 timer 再注册新（first_interval=0 立即执行）。有 dirty 才推。
-    """
-    global _timer
-    if not _dirty:
-        return
-    if _timer is not None:
-        try:
-            bpy.app.timers.unregister(_timer)
-        except ValueError:
-            pass
-        _timer = None
-    _timer = bpy.app.timers.register(_timer_callback, first_interval=0)
-
-
-# 懒同步的变换确认检测（2026-08-24 用户需求）：modal 变换（G/R/S）进行中
-# `bpy.context.active_operator` 是 `TRANSFORM_OT_*`；左键/Enter 确认或 Esc
-# 取消后变 None。轮询检测「变换中 → 结束」→ 推送一次最终结果（取消时对象
-# 弹回原状，序列化内容与 ack 基线一致 → 指纹幂等跳过，不白推）。
-_TRANSFORM_POLL_INTERVAL = 0.02
-_transform_poll_timer = None
-_in_transform = False
-
-
-def _start_transform_poll():
-    """register 时启动变换状态轮询（防重复注册：先清旧的 timer 再注册新的）。"""
-    global _transform_poll_timer, _in_transform
-    _in_transform = False
-    if _transform_poll_timer is not None:
-        try:
-            bpy.app.timers.unregister(_transform_poll_timer)
-        except ValueError:
-            pass
-    _transform_poll_timer = bpy.app.timers.register(
-        _on_transform_poll, first_interval=_TRANSFORM_POLL_INTERVAL)
-
-
-def _on_transform_poll():
-    """变换状态轮询：检测 modal 变换结束 → 懒同步时推送一次最终结果。
-
-    只认 `TRANSFORM_OT_*`（G/R/S 变换）；其他 modal 算子结束不触发。
-    非懒同步时空转（_mark_dirty 已按防抖推，无需变换确认触发）。
-    """
-    global _in_transform
-    op = getattr(bpy.context, "active_operator", None)
-    is_transform = (op is not None
-                    and str(getattr(op, "bl_idname", "")).startswith("TRANSFORM_OT_"))
-    if _in_transform and not is_transform:
-        _in_transform = False
-        debuglog.log("[BL→BB] 变换结束（确认/取消）"
-                     + ("，懒同步调度推送" if _lazy_sync() else ""))
-        if _lazy_sync():
-            _schedule_sync()
-    elif is_transform and not _in_transform:
-        _in_transform = True
-        debuglog.log("[BL→BB] 变换开始（modal）")
-    return _TRANSFORM_POLL_INTERVAL
 
 
 def _has_action_change(depsgraph) -> bool:
@@ -474,8 +370,6 @@ def _on_pose_timer():
         return None
     if _current_bb_mode() != 'animate':
         return None
-    if _lazy_sync():
-        return None  # 懒同步：不实时预览（只同步结果不同步过程）
     _send_pose_preview(scene)
     return None
 
@@ -537,8 +431,6 @@ def _on_frame_change(scene):
         return
     if _current_bb_mode() != 'animate':
         return
-    if _lazy_sync():
-        return  # 懒同步：不实时跟随帧变化（只同步结果不同步过程）
     now = time.time()
     if now - _last_frame_pose_time < _FRAME_POSE_MIN_INTERVAL:
         return
@@ -593,8 +485,6 @@ def _on_frame_poll():
         return _FRAME_POLL_INTERVAL
     if _current_bb_mode() != 'animate':
         return _FRAME_POLL_INTERVAL
-    if _lazy_sync():
-        return _FRAME_POLL_INTERVAL  # 懒同步：不实时跟随帧变化
     global _last_frame_seen, _last_frame_change_time
     frame = getattr(scene, "frame_current", None)
     if frame != _last_frame_seen:
@@ -1184,7 +1074,6 @@ def register():
     _start_vis_poll()
     _start_mode_poll()
     _start_frame_poll()
-    _start_transform_poll()
 
 
 def unregister():
@@ -1207,7 +1096,6 @@ def unregister():
     global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
     global _last_frame_pose_time
     global _frame_poll_timer, _last_frame_seen, _last_frame_change_time
-    global _transform_poll_timer, _in_transform
     global _anim_dirty, _serialized_scene_id
     _anim_dirty = True
     _serialized_scene_id = None
@@ -1216,7 +1104,6 @@ def unregister():
     _last_frame_pose_time = 0.0
     _last_frame_seen = None
     _last_frame_change_time = 0.0
-    _in_transform = False
     try:
         from .serialize_mc import reset_pose_tracking
         reset_pose_tracking()
@@ -1229,8 +1116,7 @@ def unregister():
                 bpy.app.timers.unregister(t)
             except ValueError:
                 pass
-    for t in (_vis_timer, _mode_timer, _pose_timer, _frame_poll_timer,
-              _transform_poll_timer):
+    for t in (_vis_timer, _mode_timer, _pose_timer, _frame_poll_timer):
         if t is not None:
             try:
                 bpy.app.timers.unregister(t)
@@ -1243,7 +1129,6 @@ def unregister():
     _pose_timer = None
     _pose_dirty = False
     _frame_poll_timer = None
-    _transform_poll_timer = None
     _timer = None
     _retry_timer = None
     _sending = False
