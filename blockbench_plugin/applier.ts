@@ -47,75 +47,20 @@ class Applier {
   // 必须挂 render_frame。
   private externalPose: Map<Group, PoseBone> | null = null;
 
-  // 每帧应用外部 pose（render_frame 监听调用）：动画模式且存在外部 pose →
-  // 覆盖 bone mesh 为 fix + delta（纯预览，不写 keyframe 数据；下一帧动画
-  // 刷新/复位前持续显示）。
+  // 停用：render_frame overlay 在 Animator.preview 之后把 mesh 写成
+  // rest/静态 pose，BB 播放关键帧无动作（2026-08-26 用户实测）。
   applyExternalPose(): void {
-    if (!this.externalPose || this.externalPose.size === 0) return;
-    // 只在动画模式生效（BL POSE → BB animate 由 /mode 保证）
-    if (typeof Animator === 'undefined' || !Animator.open) return;
-    const DEG = Math.PI / 180;
-    for (const [group, ext] of this.externalPose) {
-      const mesh = group.mesh;
-      if (!mesh) continue;
-      if (ext.rotation) {
-        const fix = mesh.fix_rotation;
-        mesh.rotation.set(
-          (fix ? fix.x : 0) + ext.rotation[0] * DEG,
-          (fix ? fix.y : 0) + ext.rotation[1] * DEG,
-          (fix ? fix.z : 0) + ext.rotation[2] * DEG,
-        );
-      }
-      if (ext.position) {
-        const fix = mesh.fix_position;
-        mesh.position.set(
-          (fix ? fix.x : 0) + ext.position[0],
-          (fix ? fix.y : 0) + ext.position[1],
-          (fix ? fix.z : 0) + ext.position[2],
-        );
-      }
-      if (ext.scale) {
-        mesh.scale.set(ext.scale[0], ext.scale[1], ext.scale[2]);
-      }
-    }
+    return;
   }
 
-  // 清外部 pose（BL 切出 Pose Mode → /mode edit 时调用）：避免残留旧姿势
-  // 在下次进动画模式时误显示。
   clearExternalPose(): void {
     this.externalPose = null;
   }
 
-  // BL Pose 预览应用（2026-08-23）：播放头跟随 BL 当前帧 + 存外部 pose。
-  // 控制消息语义（同 /mode）：失败只记日志不重试；BL 持续发 pose 才持续显示。
-  applyPose(pose: PosePayload): { ok: boolean; error?: string } {
-    try {
-      // 播放头跟随 BL 当前帧（用户决策 2026-08-23：BL 当前帧驱动）。
-      // 用 Timeline.setTime（驱动时间轴 UI + 刷新）而非直接赋 .time。
-      if (typeof Timeline !== 'undefined' && typeof pose.time === 'number') {
-        if (typeof Timeline.setTime === 'function') {
-          Timeline.setTime(pose.time);
-        } else {
-          Timeline.time = pose.time;
-        }
-      }
-      // 只保留已同步 bone 的通道（resolveBone 三级回退，与动画同链）
-      const resolved = new Map<Group, PoseBone>();
-      const uuidBones = this.indexUuidBones();
-      for (const id of Object.keys(pose.bones ?? {})) {
-        const g = this.resolveBone(id, uuidBones);
-        if (g) resolved.set(g, pose.bones[id]);
-      }
-      this.externalPose = resolved;
-      // 注意：**不能在这里调 Animator.preview()**——showDefaultPose 会复位
-      // 所有 bone mesh，而外部 pose 要到下一帧 render_frame 才应用 → BL 持续
-      // 发 pose（拖动中约每 50ms）时 rest↔pose 每帧交替 = 闪烁（真机验证
-      // 2026-08-23）。显示由 render_frame 钩子每帧应用外部 pose 维持。
-      return { ok: true };
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      return { ok: false, error: msg };
-    }
+  // 动画不同步实时位移：/pose 不 overlay、不写 kf。
+  applyPose(_pose: PosePayload): { ok: boolean; error?: string } {
+    this.externalPose = null;
+    return { ok: true };
   }
 
   // 反向同步反查映射:BB 对象 → Blender 上次推送的 payload id(snapshot 序列化用)
@@ -323,10 +268,29 @@ class Applier {
       }
       this.applyBones(payload, diff, uuidBones);
       this.applyCubes(diff, uuidCubes, uuidBones);
-      this.applyAnimations(diff, uuidBones);
+      const hasAnimPayload = (payload.animations?.length ?? 0) > 0;
+      const hasAnimDelete = (payload.deleted ?? []).some((id) => this.animNodes[id]);
+      if (hasAnimPayload || hasAnimDelete) {
+        this.applyAnimations(diff, uuidBones);
+      }
       this.lastPayload = payload;
       Undo.finishEdit('BlockBlend sync');
-      Canvas.updateAll();
+      this.externalPose = null;
+      // Canvas.updateAll 把 bone mesh 打回 rest。若在 preview 之后调用，
+      // 播放被钉在 rest。只在几何真有变化时 updateAll，然后如在动画模式
+      // 再 preview 一次让关键帧盖上去。
+      const geomChanged = diff.bones.added.length + diff.bones.updated.length
+        + diff.bones.removed.length + diff.cubes.added.length
+        + diff.cubes.updated.length + diff.cubes.removed.length;
+      if (geomChanged) Canvas.updateAll();
+      const animate = (typeof Animator !== 'undefined' && Animator.open)
+        || (typeof Modes !== 'undefined' && Modes && typeof Modes === 'object'
+          && 'animate' in Modes && Boolean(Modes.animate));
+      if ((hasAnimPayload || (geomChanged && animate))
+        && animate && typeof Animator !== 'undefined'
+        && typeof Animator.preview === 'function') {
+        Animator.preview();
+      }
       // 绑定建立/变更后落盘，下次会话(重启后)按 Blender id 复用同一批节点
       this.persist();
       return {
@@ -523,9 +487,6 @@ class Applier {
   }
 
   private addAnimation(a: AnimationPayload, uuidBones: Map<string, Group>) {
-    // 复用链：本会话表 → 持久化反查 → AnimationItem uuid 索引（Blender 动画
-    // id 已统一为 blockblend_id，首次拉取的 BB 原生动画 id == Animation uuid，
-    // 推送时按 uuid 复用既有 Animation，不复制；BB 原生工程/插件重启后同样命中）
     const items = typeof AnimationItem !== 'undefined' ? AnimationItem.all : [];
     const existing = this.animNodes[a.id] ?? this.findAnimById(a.id)
       ?? items.find((x) => x.uuid === a.id);
@@ -540,28 +501,21 @@ class Applier {
     this.animNodes[a.id] = anim;
     this.animIds.set(anim, a.id);
     this.fillAnimation(anim, a, uuidBones);
+    this.finalizeAnimation(anim, a.length);
   }
 
   private updateAnimation(a: AnimationPayload, uuidBones: Map<string, Group>) {
     const anim = this.animNodes[a.id];
     if (!anim) { this.addAnimation(a, uuidBones); return; }
-    // 重建:清空 animators 后按新数据填充(保持同一 Animation 对象)
     for (const uuid of Object.keys(anim.animators)) anim.removeAnimator(uuid);
     anim.extend({ name: a.name, length: a.length, loop: a.loop });
     this.fillAnimation(anim, a, uuidBones);
+    this.finalizeAnimation(anim, a.length);
   }
 
   private fillAnimation(anim: Animation, a: AnimationPayload, uuidBones: Map<string, Group>) {
     for (const boneId of Object.keys(a.bones)) {
-      // 动画通道引用**整条 action 的全部 bone**（BL 端 serialize_animations
-      // 全量序列化），增量 payload 的 bones 只含变化对象——未变化的 bone
-      // 不在 payload 里，重载后会话表也没有 → 只查 boneNodes 会把这些通道
-      // 整段跳过，keyframe 持续丢失到下次全量。走 resolveBone 三级回退
-      // （BB 端 boneNodes 只增不删，无 Blender 端那种删除竞态，可放心回退）。
       const group = this.resolveBone(boneId, uuidBones);
-      // 动画只作用于已同步的 bone(Group);bb_root 从不建 Group(一期决策),
-      // 且引用不存在 bone 时显式跳过——不能依赖 getBoneAnimator(undefined)
-      // 的返回值,真实 API 对 undefined 参数行为未定义,可能抛异常变 500。
       if (!group) {
         this.animWarnings.push(`动画 ${a.name}: bone ${boneId} 不存在,跳过通道`);
         continue;
@@ -575,7 +529,13 @@ class Applier {
     }
   }
 
+  // BB 源码：addKeyframe 若 this[channel] 未初始化则静默 return；
+  // Animation.add(false) 不 select；select 后必须 addToTimeline 关键帧才上时间轴；
+  // Modes.animate 时 Animator.preview() 才显示。
   private addChannel(animator: BoneAnimator, channel: string, kfs: KeyframePayload[]) {
+    if (channel === 'rotation' || channel === 'position' || channel === 'scale') {
+      if (!Array.isArray(animator[channel])) animator[channel] = [];
+    }
     for (const k of kfs) {
       animator.addKeyframe({
         channel,
@@ -584,6 +544,27 @@ class Applier {
         interpolation: k.interpolation,
       });
     }
+  }
+
+  private finalizeAnimation(anim: Animation, length: number): void {
+    if (typeof anim.select === 'function') anim.select();
+    const table = anim.animators ?? {};
+    for (const id of Object.keys(table)) {
+      const at = table[id];
+      if (!at || typeof at !== 'object') continue;
+      let n = 0;
+      if ('keyframes' in at && Array.isArray(at.keyframes)) n = at.keyframes.length;
+      else {
+        if ('rotation' in at && Array.isArray(at.rotation)) n += at.rotation.length;
+        if ('position' in at && Array.isArray(at.position)) n += at.position.length;
+        if ('scale' in at && Array.isArray(at.scale)) n += at.scale.length;
+      }
+      if (n && 'addToTimeline' in at && typeof at.addToTimeline === 'function') {
+        at.addToTimeline();
+      }
+    }
+    if (typeof anim.setLength === 'function' && length) anim.setLength(length);
+    // preview 放到 apply() 末尾、Canvas.updateAll 之后，避免 rest 盖住动画
   }
 
   private addCube(c: CubePayload, uuidCubes: Map<string, Cube>, uuidBones: Map<string, Group>) {
@@ -694,18 +675,9 @@ class Applier {
   }
 }
 
-// 动画模式渲染钩子（2026-08-23，BL Pose 操作同步）：注册全局 'render_frame'
-// 事件（主渲染循环每帧派发，源码 preview.js animate() 末尾）→ 每帧应用 BL
-// 外部 pose（纯预览，不写 keyframe）。返回句柄，onunload 时 delete。
-// 源码验证（2026-08-23）：Animator.preview 只在播放中（Timeline.playing →
-// Timeline.loop）或用户操作后调用；BoneAnimator.displayFrame 只作用于有
-// animator 的 bone——两者都不覆盖「未插帧摆动」，render_frame 是唯一每帧
-// 必发的全局钩子。显示被覆盖后下一帧动画刷新（showDefaultPose）复位，
-// 预览瞬时、BL 持续发 pose 才持续显示。
+// 不再挂 render_frame overlay（会盖住 Animator.preview 的关键帧播放）。
 export function installPosePreviewHook(): { delete(): void } | null {
-  if (typeof Blockbench === 'undefined'
-      || typeof Blockbench.on !== 'function') return null;
-  return Blockbench.on('render_frame', () => applier.applyExternalPose());
+  return { delete() { /* overlay 已停用 */ } };
 }
 
 export const applier = new Applier();

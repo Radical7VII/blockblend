@@ -718,6 +718,33 @@ def test_serialize_mc_pose_rotation_delta_and_parent_isolation():
         f"Leg delta 必须 0（父 pose 相消）: {lrot[1.2083]}"
 
 
+def test_serialize_mc_pose_quaternion_fcurves_map_to_rotation():
+    """rotation_quaternion 通道必须进 rotation（骨骼默认四元数，I 插的是 quat）。
+
+    用户导出 ArmatureAction 只有 position/scale 恒等、无 rotation：quat
+    fcurve 被旧 regex 丢掉，再叠加未求值 pose → 全 rest。
+    """
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    action = _FakeAction("Walk", [
+        _FakeFCurve('pose.bones["Arm"].rotation_quaternion',
+                    [(1, 0), (30, 0)]),
+    ], anim_id="aq")
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)],
+        animation_data=_FakeAnimData(action))
+    scene = _anim_scene(arm)
+    arm_pose = _pose_world([0, 25, 0], arm_head, np.eye(4))
+    scene.set_pose(30, "Arm", arm_pose)
+    out = serialize_mc_scene(scene, 16.0)
+    rot = out["animations"][0]["bones"]["b1"]["rotation"]
+    assert len(rot) == 2
+    d30 = {kf["time"]: kf["value"] for kf in rot}[1.2083]
+    assert abs(d30[1] - 25.0) < 1e-6, f"quat 通道必须采到旋转 delta: {d30}"
+
+
 def test_serialize_mc_pose_position_and_scale_delta():
     """position/scale delta：相对 rest 的差 / 相对 1 的比值（swap 内部序）。"""
     arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})

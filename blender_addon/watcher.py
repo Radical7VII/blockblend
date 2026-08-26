@@ -93,6 +93,10 @@ _anim_dirty = True
 # 上次序列化的场景 id：切场景(blockblend_id 变)时新场景动画不同，强制重算
 _serialized_scene_id: str | None = None
 
+# Pose Mode 插帧检测：不依赖 Action 数据块（5.x 按 I 可能只发 ARMATURE）。
+# 比 fcurve 点的帧/值/插值，变了才 /sync。摆骨不改 fcurve → 不同步位移。
+_last_kf_sig: tuple | None = None
+
 
 def _merge_acked(payload: Dict) -> None:
     """把 BB 推来并 apply 的对象指纹并入增量基线 _sent_fps。
@@ -279,6 +283,54 @@ def _has_action_change(depsgraph) -> bool:
     return False
 
 
+def _has_action_datablock_update(depsgraph) -> bool:
+    """depsgraph 是否含 Action 数据块本身（插帧 / 改 fcurve）。
+
+    与 `_has_action_change` 的区别：后者把「挂了 action 的 ARMATURE」也算
+    动画可能变。Pose Mode 摆骨（不插帧）每个事件都命中 → 主同步
+    `frame_set` 扫关键帧 → BL 视口跳、`frame_change_post` 把每一帧 pose
+    打到 BB，两边闪同一套动作（2026-08-26）。摆姿势只走 /pose；真正插帧
+    才有 Action 数据块事件。
+    """
+    try:
+        for upd in depsgraph.updates:
+            if isinstance(upd.id, bpy.types.Action):
+                return True
+    except Exception:
+        return True
+    return False
+
+
+def _keyframe_sig(scene) -> tuple:
+    """Action fcurve 的帧/值/插值指纹（不 frame_set）。变了 = 插了/改了 kf。"""
+    try:
+        from .serialize_mc import _anim_fcurves
+    except Exception:
+        return ()
+    sig: list = []
+    try:
+        for o in getattr(scene, "objects", ()) or ():
+            if getattr(o, "type", None) != "ARMATURE":
+                continue
+            ad = getattr(o, "animation_data", None)
+            action = getattr(ad, "action", None) if ad is not None else None
+            if action is None:
+                continue
+            for fc in _anim_fcurves(action, o):
+                pts = tuple(
+                    (round(float(kp.co[0]), 4),
+                     round(float(kp.co[1]), 4),
+                     str(getattr(kp, "interpolation", "")))
+                    for kp in (getattr(fc, "keyframe_points", []) or [])
+                )
+                sig.append((str(getattr(fc, "data_path", "")),
+                            int(getattr(fc, "array_index", 0) or 0),
+                            pts))
+    except Exception:
+        return ()
+    return tuple(sig)
+
+
 # 导入等主线程重活期间暂停 BL→BB 推送（2026-08-21）：modal 分块导入时
 # depsgraph 持续变更，不挂起会把半成品场景推给 Blockbench。计数式，
 # suspend/resume 成对调用，可嵌套；stop() 是关闭同步，与此正交。
@@ -426,80 +478,25 @@ def _stop_pose_worker() -> None:
 
 
 def _on_pose_timer():
-    """防抖到期：序列化当前帧 pose delta → POST /pose（fire-and-forget）。
-
-    控制消息语义（同 /mode）：失败只记日志不重试，下次 pose 变化重发。
-    enabled=False / 挂起 / 非 Pose Mode 时空转（停止后不拽 BB 姿势）。
-    """
+    """动画不同步实时位移：摆骨不 POST /pose。插帧走主同步 animations。"""
     global _pose_timer, _pose_dirty
     _pose_timer = None
-    if not _pose_dirty:
-        return None
     _pose_dirty = False
-    scene = bpy.context.scene
-    if scene is None:
-        return None
-    if not scene.blockblend_enabled or _suspend_depth:
-        return None
-    if _current_bb_mode() != 'animate':
-        return None
-    _send_pose_preview(scene)
     return None
 
 
 def _send_pose_preview(scene) -> None:
-    """序列化当前帧 pose delta → POST /pose（fire-and-forget，内容指纹幂等）。
-
-    操作骨骼（_on_pose_timer 防抖）与帧变化（_on_frame_change 节流）共用。
-    调用方负责前置条件（enabled/挂起/动画模式）。幂等：内容与上次发送一致
-    （静止/空场景事件循环）→ 不重发也不刷日志；pose 变化或归零（ESC）都
-    改变 payload 指纹 → 正常发送。
-    """
-    global _last_pose_fp
-    try:
-        from .serialize_mc import serialize_pose_preview
-        pose = serialize_pose_preview(scene, scale=_scale())
-    except Exception as e:
-        debuglog.log(f"[BL→BB] pose 预览序列化异常: {e}")
-        return
-    if pose is None:
-        return
-    fp = payload_fingerprint(pose)
-    if fp == _last_pose_fp:
-        return
-    _last_pose_fp = fp
-
-    # 常驻 worker + 最新值合并（替代每发一线程）：主线程只入队，worker
-    # 串行 POST；在途期间的新 pose 覆盖 pending（状态流丢帧无害）。
-    _ensure_pose_worker()
-    _queue_pose(pose)
+    """停用。实时位移会带动 bone 下 cube 错位；动画只同步 keyframe 数据。"""
     return None
 
 
 def _on_frame_change(scene):
-    """frame_change_post：BL 播放/拖动时间轴 → 同步当前帧姿态到 BB 动画模式。
+    """frame_change_post：不再发送 pose。
 
-    F3.10 只同步「操作骨骼」（depsgraph 事件）；拖时间轴/播放（frame_set）
-    **完全不触发 depsgraph**（CLAUDE.md 硬边界）→ BB 停在旧帧姿态。本
-    handler 补盲区：帧变化时若动画模式（BL Pose Mode），**节流**发送当前帧
-    pose delta（BB 播放头跟随 + 姿态预览）。节流而非防抖：播放中每帧触发，
-    防抖会等播放结束才发（播放中不跟随）。帧内容不变时指纹幂等跳过。
+    播放/拖时间轴若仍 POST /pose，动画模式会在每一帧写入 keyframe，打乱
+    BB 时间轴。摆骨只走 depsgraph → /pose。
     """
-    global _last_frame_pose_time
-    if _suspend_depth:
-        return
-    scn = bpy.context.scene
-    if scn is None:
-        return
-    if not scn.blockblend_enabled:
-        return
-    if _current_bb_mode() != 'animate':
-        return
-    now = time.time()
-    if now - _last_frame_pose_time < _FRAME_POSE_MIN_INTERVAL:
-        return
-    _last_frame_pose_time = now
-    _send_pose_preview(scn)
+    return
 
 
 # 帧轮询兜底（2026-08-24 用户需求补充）：frame_change_post 在部分 Blender
@@ -533,32 +530,7 @@ def _start_frame_poll():
 
 
 def _on_frame_poll():
-    """帧轮询回调（常驻 timer，register 启动 / unregister 停止）。
-
-    帧变化 → 记录变化时刻；帧稳定（距上次变化 ≥ _FRAME_SETTLE_MS）→ 触发
-    一次当前帧姿态同步（拖动完成/跳帧的最终帧）。持续变化（播放/快拖）
-    不触发（由 frame_change_post 节流覆盖）；慢拖（停留超阈值）渐进同步。
-    enabled=False / 挂起 / 非动画模式空转。
-    """
-    if _suspend_depth:
-        return _FRAME_POLL_INTERVAL
-    scene = bpy.context.scene
-    if scene is None:
-        return _FRAME_POLL_INTERVAL
-    if not scene.blockblend_enabled:
-        return _FRAME_POLL_INTERVAL
-    if _current_bb_mode() != 'animate':
-        return _FRAME_POLL_INTERVAL
-    global _last_frame_seen, _last_frame_change_time
-    frame = getattr(scene, "frame_current", None)
-    if frame != _last_frame_seen:
-        _last_frame_seen = frame
-        _last_frame_change_time = time.time()
-        return _FRAME_POLL_INTERVAL
-    if _last_frame_change_time and \
-            time.time() - _last_frame_change_time >= _FRAME_SETTLE_MS:
-        _last_frame_change_time = 0.0  # 触发一次，下次帧变化再重置
-        _send_pose_preview(scene)
+    """帧轮询：不再发送 pose（同 _on_frame_change）。"""
     return _FRAME_POLL_INTERVAL
 
 
@@ -586,7 +558,7 @@ def _pose_preview_sample(pose: dict) -> str:
 
 
 def _on_depsgraph_update(scene, depsgraph):
-    global _anim_dirty
+    global _anim_dirty, _last_kf_sig
     if _suspend_depth:
         return
     if not scene.blockblend_enabled:
@@ -610,18 +582,15 @@ def _on_depsgraph_update(scene, depsgraph):
         _anim_dirty = True
         _mark_dirty()
         return
-    # Pose 预览（2026-08-23）：Pose Mode 移动/旋转骨骼（不插帧）→
-    # POST /pose 动画模式操作同步。检查放在 _has_relevant_change **之前**：
-    # pose 数据块事件 type 无值，会被 MESH/EMPTY/ARMATURE 门拦截。
     if _is_pose_event(depsgraph):
-        _mark_pose_dirty()
-        # 纯 pose 事件（Pose Mode 摆骨，无 Action/几何变更）只走 /pose 通道，
-        # 不进主同步——主序列化输出（几何 rest + keyframe）不受实时 pose
-        # 影响，进了只会回声空转（空场景/无内容时每个 ARMATURE 事件都全量
-        # 序列化一次 + 回声日志刷屏，2026-08-23 用户实测）。
-        if not _has_action_change(depsgraph) \
-                and not _has_mesh_empty_update(depsgraph):
-            return
+        sig = _keyframe_sig(scene)
+        if _last_kf_sig is None:
+            _last_kf_sig = sig
+        elif sig != _last_kf_sig:
+            _last_kf_sig = sig
+            _anim_dirty = True
+            _mark_dirty()
+        return
     if not _has_relevant_change(depsgraph):
         return
     # 只有 Action 事件才可能改动画输出(keyframe/结构)；纯几何编辑(MESH/EMPTY)
@@ -787,9 +756,15 @@ def _serialize(scene):
     try:
         from .serialize_mc import serialize_mc_scene
         time_mode = getattr(scene, "blockblend_time_mode", "frame") or "frame"
-        payload, ignored = serialize_mc_scene(
-            scene, scale=_scale(), time_mode=time_mode,
-            anim_dirty=_anim_dirty, return_ignored=True)
+        # frame_set 采样会同步触发 frame_change_post；挂起避免把扫帧 pose
+        # 打到 BB（与摆姿势闪动同源）。
+        suspend()
+        try:
+            payload, ignored = serialize_mc_scene(
+                scene, scale=_scale(), time_mode=time_mode,
+                anim_dirty=_anim_dirty, return_ignored=True)
+        finally:
+            resume()
     except Exception as e:
         scene.blockblend_last_error = f"序列化失败: {e}"
         print(f"[blockblend] 序列化失败: {e}\n{traceback.format_exc()}")
@@ -1070,9 +1045,10 @@ def stop():
     """
     global _timer, _dirty, _retry_timer, _retry_attempt, _sending, _active_send_id
     # stop 后动画可能变：重开时强制全算（懒算缓存不可信）
-    global _anim_dirty
+    global _anim_dirty, _last_kf_sig
     global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
     _anim_dirty = True
+    _last_kf_sig = None
     _pose_dirty = False
     _last_pose_fp = None
     _last_echo_fp = None

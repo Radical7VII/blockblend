@@ -106,19 +106,40 @@ const lsStore = new Map();
 const animations = new Map();
 let animSeq = 0;
 
+class MockKeyframe {
+  constructor(data) {
+    this.channel = data.channel;
+    this.time = data.time;
+    this.interpolation = data.interpolation;
+    this.data_points = data.data_points ?? [{ x: 0, y: 0, z: 0 }];
+  }
+  set(axis, value) {
+    this.data_points[0][axis] = value;
+    return this;
+  }
+}
+
 class MockBoneAnimator {
   constructor(animation, name) {
     this.animation = animation;
     this.name = name;
     this.keyframes = [];
+    this.rotation = [];
+    this.position = [];
+    this.scale = [];
   }
   addKeyframe(data) {
-    this.keyframes.push(data);
-    return this;
+    const kf = data.set ? data : new MockKeyframe(data);
+    this.keyframes.push(kf);
+    const ch = kf.channel;
+    if (ch && this[ch]) this[ch].push(kf);
+    return kf;
   }
+  addToTimeline() { this.onTimeline = true; return this; }
 }
 
 class MockAnimation {
+  static selected = null;
   constructor(opts) {
     this.uuid = `anim_${++animSeq}`;
     this.name = opts.name;
@@ -129,6 +150,8 @@ class MockAnimation {
   }
   add() { return this; }
   extend(data) { Object.assign(this, data); return this; }
+  select() { this.selected = true; MockAnimation.selected = this; return this; }
+  setLength(len) { this.length = len; }
   getBoneAnimator(node) {
     if (!node) return null;
     if (!this.animators[node.uuid]) {
@@ -145,7 +168,11 @@ globalThis.Animation = MockAnimation;
 globalThis.AnimationItem = { get all() { return [...animations.values()]; } };
 
 // 清理:每次测试前重置
-function resetAnimMocks() { animations.clear(); animSeq = 0; }
+function resetAnimMocks() {
+  animations.clear();
+  animSeq = 0;
+  MockAnimation.selected = null;
+}
 // Cube.all 是 getter
 Object.defineProperty(MockCube, 'all', { get: () => [...cubes.values()] });
 
@@ -324,6 +351,8 @@ test('动画引用已存在 bone 时创建 animator 与 keyframe', () => {
   assert.equal(animator.keyframes.length, 1);
   assert.equal(animator.keyframes[0].channel, 'rotation');
   assert.equal(animator.keyframes[0].data_points[0].y, 45);
+  assert.equal(anim.selected, true, 'BB Animation.add(false) 不选中，必须 select');
+  assert.equal(animator.onTimeline, true, '必须 addToTimeline 关键帧才上时间轴');
 });
 
 test('动画 updated 重建 keyframes 不新建 Animation', () => {
@@ -348,7 +377,7 @@ test('动画 updated 重建 keyframes 不新建 Animation', () => {
   assert.equal(animator.keyframes[0].data_points[0].y, 90, 'keyframe 值应更新');
 });
 
-test('动画 removed 删除 Animation', () => {
+test('全量空 animations 不删已有 Animation（关键帧时间轴不同步）', () => {
   resetAnimMocks();
   const p1 = cubeAt(0);
   p1.version = 2;
@@ -360,7 +389,7 @@ test('动画 removed 删除 Animation', () => {
   p2.version = 2;
   p2.animations = [];
   applier.apply(p2);
-  assert.equal(animations.size, 0, 'removed 应删除 Animation');
+  assert.equal(animations.size, 1, '空 animations 不当全删');
 });
 
 test('Outliner 未就绪时 apply 返回清晰错误而非崩溃', () => {
@@ -696,87 +725,48 @@ test('cube 换父（更新路径）→ BB Cube 重挂新 bone，origin/pivot 应
   assert.equal(cubes.size, 2, '复用更新路径，不复制新 cube');
 });
 
-test('applyPose：播放头跟随 BL 帧 + 外部 pose 应用到 bone mesh', () => {
+test('applyPose 不 overlay、不写 kf（避免钉 rest 盖住播放）', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  resetAnimMocks();
   const full = fullPayload(); full.scene_id = 'pose-test';
   applier.apply(full);
-  const savedTimeline = (globalThis as any).Timeline;
-  const savedAnimator = (globalThis as any).Animator;
-  (globalThis as any).Timeline = { time: 0, setTime(t: number) { this.time = t; } };
-  (globalThis as any).Animator = { open: true, preview() {} };
+  const savedAnimator = globalThis.Animator;
+  globalThis.Animator = { open: true, preview() {} };
   try {
+    const b1 = applier.boneNodes['b1'];
+    const r0 = b1.mesh.rotation.y;
     const r = applier.applyPose({
       frame: 30, time: 1.25,
       bones: {
         b1: { rotation: [0, 10, 0], position: [1, 2, 3], scale: [1, 2, 1] },
-        no_such_bone: { rotation: [0, 0, 0], position: [0, 0, 0], scale: [1, 1, 1] },
       },
     });
     assert.equal(r.ok, true);
-    assert.equal((globalThis as any).Timeline.time, 1.25,
-      '播放头跟随 BL 当前帧（Timeline.setTime 驱动 UI 刷新）');
-    const b1 = applier.boneNodes['b1'];
-    const b2 = applier.boneNodes['b2'];
-    assert.ok(b1 && b2, 'b1/b2 已建');
-    // applyExternalPose（render_frame 钩子每帧调用）：b1 mesh = fix + delta
-    applier.applyExternalPose();
-    const DEG = Math.PI / 180;
-    assert.ok(Math.abs(b1.mesh.rotation.y - 10 * DEG) < 1e-9,
-      `b1 rotation 应用（fix=0 + delta 10°）: ${b1.mesh.rotation.y}`);
-    assert.equal(b1.mesh.position.x, 1, 'position delta 应用');
-    assert.equal(b1.mesh.scale.y, 2, 'scale delta 应用');
-    // 不存在的 bone 被过滤（resolveBone miss）→ 只有 b1 有外部 pose
-    assert.equal(b2.mesh.rotation.y, 0, '未发送的 bone 不应用');
-    // 清空后不再应用
-    applier.clearExternalPose();
-    b1.mesh.rotation.y = 0;
-    applier.applyExternalPose();
-    assert.equal(b1.mesh.rotation.y, 0, 'clear 后外部 pose 不再应用');
+    assert.equal(b1.mesh.rotation.y, r0, '不 overlay mesh');
+    assert.equal(animations.size, 0, '不写 keyframe');
   } finally {
-    (globalThis as any).Timeline = savedTimeline;
-    (globalThis as any).Animator = savedAnimator;
+    globalThis.Animator = savedAnimator;
+    resetAnimMocks();
   }
 });
 
-test('applyExternalPose 非动画模式不应用（Animator.open 守卫）', () => {
+test('applyExternalPose 为空操作', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
   const full = fullPayload(); full.scene_id = 'pose-test2';
   applier.apply(full);
-  const savedTimeline = (globalThis as any).Timeline;
-  const savedAnimator = (globalThis as any).Animator;
-  (globalThis as any).Timeline = { time: 0, setTime(t: number) { this.time = t; } };
-  try {
-    // Animator 未定义（非动画模式）→ 存了 pose 也不应用
-    delete (globalThis as any).Animator;
-    const r = applier.applyPose({
-      frame: 1, time: 0,
-      bones: { b1: { rotation: [0, 5, 0], position: [0, 0, 0], scale: [1, 1, 1] } },
-    });
-    assert.equal(r.ok, true);
-    applier.applyExternalPose();
-    const b1 = applier.boneNodes['b1'];
-    assert.equal(b1.mesh.rotation.y, 0, '非动画模式不应用外部 pose');
-  } finally {
-    (globalThis as any).Timeline = savedTimeline;
-    (globalThis as any).Animator = savedAnimator;
-  }
+  const b1 = applier.boneNodes['b1'];
+  b1.mesh.rotation.y = 0;
+  applier.applyExternalPose();
+  assert.equal(b1.mesh.rotation.y, 0);
 });
 
-test('applyPose 非法 bone 不报错（resolveBone 三级回退 miss 跳过）', () => {
+test('applyPose 非法 bone 不报错', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
-  const savedTimeline = (globalThis as any).Timeline;
-  (globalThis as any).Timeline = { time: 0, setTime(t: number) { this.time = t; } };
-  try {
-    // 无工程：resolveBone 全部 miss → 空 externalPose，仍 ok（控制消息可丢）
-    const r = applier.applyPose({
-      frame: 1, time: 0,
-      bones: { x: { rotation: [0, 0, 0], position: [0, 0, 0], scale: [1, 1, 1] } },
-    });
-    assert.equal(r.ok, true);
-    assert.equal((globalThis as any).Timeline.time, 0);
-  } finally {
-    (globalThis as any).Timeline = savedTimeline;
-  }
+  const r = applier.applyPose({
+    frame: 1, time: 0,
+    bones: { x: { rotation: [0, 0, 0], position: [0, 0, 0], scale: [1, 1, 1] } },
+  });
+  assert.equal(r.ok, true);
 });
 
 test('增量动画：只有 deleted 里的动画被删，未发送动画保留', () => {

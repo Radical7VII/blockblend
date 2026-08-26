@@ -342,9 +342,8 @@ BBPlugin.register('blockblend', {
         if (mode === 'edit') applier.clearExternalPose();
         return switchBlockbenchMode(mode);
       },
-      // BL Pose 预览（2026-08-23）：动画模式操作同步。控制消息（同 /mode）
-      // 非 SyncPayload：BL Pose Mode 移动/旋转骨骼（不插帧）→ 纯预览当前帧
-      // 姿势（不落 keyframe）。旧插件 404（BL 端只记日志不重试）。
+      // 动画模式：BL Pose 摆骨 → overlay bone mesh（不写 keyframe，不 setTime）。
+      // 落 kf 会固化错误 position，子 cube 错位。旧插件 404。
       onPose: (pose) => {
         const bones = Object.keys(pose.bones ?? {});
         // 只打 delta 非 0 的 bone（前 3 个），用户操作哪个就显示哪个

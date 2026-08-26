@@ -395,9 +395,16 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
 # 无需 frame_set 采样。通道独立帧集、插值映射、时间模式、loop/length 与旧
 # Empty 体系（serializer.serialize_animations）同构。
 
-_pose_dp_re = re.compile(r'pose\.bones\["([^"]+)"\]\.(rotation_euler|location|scale)')
-_pose_channel_map = {"rotation_euler": "rotation", "location": "position",
-                     "scale": "scale"}
+_pose_dp_re = re.compile(
+    r'pose\.bones\["([^"]+)"\]\.'
+    r'(rotation_euler|rotation_quaternion|rotation_axis_angle|location|scale)')
+_pose_channel_map = {
+    "rotation_euler": "rotation",
+    "rotation_quaternion": "rotation",
+    "rotation_axis_angle": "rotation",
+    "location": "position",
+    "scale": "scale",
+}
 
 # 懒算缓存：几何编辑不重算动画。anim_dirty=False 且绑定结构未变 → 复用
 # 上次结果（不遍历 fcurve）。keyframe 变化由 Action depsgraph 事件置
@@ -549,6 +556,28 @@ def _pose_scale_delta(pb: Any) -> List[float]:
     return [s[0], s[2], s[1]]
 
 
+def _evaluated_pose_bones(arm: Any):
+    """frame_set 后的求值 pose。未求值 arm.pose 常是 rest → 全帧 delta 0。
+
+    用户导出 ArmatureAction 每帧 position [0,0,0] / 无 rotation：采样读到 rest。
+    """
+    pose_bones = getattr(getattr(arm, "pose", None), "bones", None)
+    try:
+        import bpy
+        dg = bpy.context.evaluated_depsgraph_get()
+        if dg is None:
+            return pose_bones
+        eval_arm = dg.id_eval_get(arm) if hasattr(dg, "id_eval_get") else None
+        if eval_arm is None and hasattr(arm, "evaluated_get"):
+            eval_arm = arm.evaluated_get(dg)
+        bones = getattr(getattr(eval_arm, "pose", None), "bones", None)
+        if bones:
+            return bones
+    except Exception:
+        pass
+    return pose_bones
+
+
 # pose delta 的「视为零」阈值（2026-08-23 修）：evaluated pose 与 rest 同值
 # 也有 float32 矩阵噪声（实测 position 偏差 ~1e-7，随坐标量级增长）——旧
 # 1e-9 绝对阈值把噪声当「变化」→ 空场景（无内容）每个 ARMATURE 事件都发
@@ -646,12 +675,22 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
     try:
         for f in frames_all:
             scene.frame_set(int(f))
+            try:
+                import bpy
+                vl = getattr(bpy.context, "view_layer", None)
+                if vl is not None:
+                    vl.update()
+            except Exception:
+                pass
+            pose_bones = _evaluated_pose_bones(arm)
+            if pose_bones is None:
+                continue
             for (bname, chan) in bone_frames:
                 if f not in bone_frames[(bname, chan)]:
                     continue
                 try:
-                    pb = arm.pose.bones[bname]
-                except (KeyError, AttributeError):
+                    pb = pose_bones[bname]
+                except (KeyError, AttributeError, TypeError):
                     continue
                 if chan == "rotation":
                     val = _pose_rotation_delta(pb, rest_rot, bname)
@@ -910,6 +949,10 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
         if eval_arm is not None and hasattr(eval_arm, "pose") \
                 and getattr(eval_arm.pose, "bones", None):
             pose_bones = eval_arm.pose.bones
+        elif dg is not None:
+            # depsgraph 在但求值失败：禁止回退 rest。回退会发归零包，
+            # 与下一拍 live pose 交替 = BB 闪回 rest（2026-08-26）。
+            return None
     except Exception:
         pass
     global _pose_last_sent

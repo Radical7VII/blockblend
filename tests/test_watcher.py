@@ -997,62 +997,93 @@ def test_is_pose_event_detects_pose_movement(fake_bpy):
 
 
 def test_depsgraph_pose_only_event_skips_main_sync(fake_bpy):
-    """纯 pose 事件（Pose Mode ARMATURE，无 Action/几何）只走 /pose 通道，
-    不进主同步——空场景/无内容时不再全量序列化 + 回声日志刷屏（2026-08-23）。"""
+    """纯 pose（fcurve 未变）不进主同步。"""
     from blender_addon import watcher
     scene = mock.MagicMock()
     scene.blockblend_enabled = True
     watcher._anim_dirty = False
+    watcher._last_kf_sig = (("same",),)
     with mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
             mock.patch.object(watcher, "_is_pose_event", return_value=True), \
-            mock.patch.object(watcher, "_has_action_change", return_value=False), \
-            mock.patch.object(watcher, "_has_mesh_empty_update",
-                              return_value=False), \
-            mock.patch.object(watcher, "_mark_pose_dirty") as mpd, \
+            mock.patch.object(watcher, "_keyframe_sig",
+                              return_value=(("same",),)), \
             mock.patch.object(watcher, "_mark_dirty") as md:
         watcher._on_depsgraph_update(scene, mock.MagicMock())
-    mpd.assert_called_once(), "纯 pose 事件必须走 /pose 通道"
-    md.assert_not_called(), "纯 pose 事件不得进主同步（回声空转）"
+    md.assert_not_called()
 
 
-def test_depsgraph_pose_event_with_mesh_still_main_syncs(fake_bpy):
-    """pose 事件混入 MESH 更新 → 主同步照常（几何编辑不能丢）。"""
+def test_depsgraph_pose_keyframe_insert_main_syncs(fake_bpy):
+    """Pose Mode 按 I：fcurve 指纹变 → 主同步（不依赖 Action 数据块）。"""
     from blender_addon import watcher
     scene = mock.MagicMock()
     scene.blockblend_enabled = True
     watcher._anim_dirty = False
+    watcher._last_kf_sig = ()
     with mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
             mock.patch.object(watcher, "_is_pose_event", return_value=True), \
-            mock.patch.object(watcher, "_has_relevant_change",
-                              return_value=True), \
-            mock.patch.object(watcher, "_has_action_change", return_value=False), \
-            mock.patch.object(watcher, "_has_mesh_empty_update",
-                              return_value=True), \
-            mock.patch.object(watcher, "_mark_pose_dirty") as mpd, \
+            mock.patch.object(watcher, "_keyframe_sig",
+                              return_value=(("pose.bones[\"A\"]", 0, ((1.0, 0.0, "LINEAR"),)),)), \
             mock.patch.object(watcher, "_mark_dirty") as md:
         watcher._on_depsgraph_update(scene, mock.MagicMock())
-    mpd.assert_called_once()
-    md.assert_called_once(), "混入几何变更必须进主同步"
+    md.assert_called_once()
+    assert watcher._anim_dirty is True
 
 
-def test_depsgraph_pose_event_with_action_still_main_syncs(fake_bpy):
-    """pose 事件带 Action 变更（Pose Mode 插帧）→ 主同步照常（动画不能丢）。"""
+def test_depsgraph_pose_event_with_mesh_skips_main_sync(fake_bpy):
+    """pose 时子 cube MESH 更新不进主同步。"""
     from blender_addon import watcher
     scene = mock.MagicMock()
     scene.blockblend_enabled = True
     watcher._anim_dirty = False
+    watcher._last_kf_sig = (("same",),)
     with mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
             mock.patch.object(watcher, "_is_pose_event", return_value=True), \
-            mock.patch.object(watcher, "_has_relevant_change",
-                              return_value=True), \
-            mock.patch.object(watcher, "_has_action_change", return_value=True), \
-            mock.patch.object(watcher, "_has_mesh_empty_update",
-                              return_value=False), \
-            mock.patch.object(watcher, "_mark_pose_dirty") as mpd, \
+            mock.patch.object(watcher, "_keyframe_sig",
+                              return_value=(("same",),)), \
             mock.patch.object(watcher, "_mark_dirty") as md:
         watcher._on_depsgraph_update(scene, mock.MagicMock())
-    mpd.assert_called_once()
-    md.assert_called_once(), "Pose Mode 插帧（Action 变更）必须进主同步"
+    md.assert_not_called()
+
+
+def test_depsgraph_pose_first_event_baselines_kf_sig(fake_bpy):
+    """首次 pose 只记指纹基线，不因 None→有值误推。"""
+    from blender_addon import watcher
+    scene = mock.MagicMock()
+    scene.blockblend_enabled = True
+    watcher._anim_dirty = False
+    watcher._last_kf_sig = None
+    with mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
+            mock.patch.object(watcher, "_is_pose_event", return_value=True), \
+            mock.patch.object(watcher, "_keyframe_sig",
+                              return_value=(("x",),)), \
+            mock.patch.object(watcher, "_mark_dirty") as md:
+        watcher._on_depsgraph_update(scene, mock.MagicMock())
+    md.assert_not_called()
+    assert watcher._last_kf_sig == (("x",),)
+
+
+def test_has_action_datablock_update_only_action_id(fake_bpy):
+    """Action 数据块 → True；挂 action 的 ARMATURE → False。"""
+    from blender_addon import watcher
+
+    class FakeActionType:
+        pass
+
+    class FakeObj:
+        def __init__(self, otype, has_action):
+            self.type = otype
+            self.animation_data = (type("AD", (), {"action": object()})()
+                                   if has_action else None)
+
+    with mock.patch.object(watcher.bpy.types, "Action", FakeActionType):
+        dg = mock.MagicMock()
+        dg.updates = [mock.MagicMock(id=FakeActionType())]
+        assert watcher._has_action_datablock_update(dg) is True
+        dg.updates = [mock.MagicMock(id=FakeObj('ARMATURE', True))]
+        assert watcher._has_action_datablock_update(dg) is False, \
+            "挂 action 的 ARMATURE 不是 Action 数据块（摆骨不进主同步）"
+        dg.updates = [mock.MagicMock(id=FakeObj('EMPTY', True))]
+        assert watcher._has_action_datablock_update(dg) is False
 
 
 def test_timer_callback_echo_log_deduped(fake_bpy):
@@ -1079,40 +1110,20 @@ def test_timer_callback_echo_log_deduped(fake_bpy):
         f"同 fp 回声必须只记一次（去重）: {logs}"
 
 
-def test_pose_timer_skips_identical_payload(fake_bpy):
-    """pose 内容与上次发送一致 → 不入队（空场景事件循环不刷屏）。
-
-    2026-08-23：静止 armature 的 ARMATURE 事件持续触发，序列化结果每次
-    相同——内容指纹不变就跳过（与主同步 _last_acked_fp 回声判定同构）。
-    2026-08-23 改：发送从每发一线程改为常驻 worker 入队（_queue_pose），
-    指纹去重仍在 timer 回调——相同内容只入队一次。
-    """
+def test_pose_timer_does_not_send(fake_bpy):
+    """摆骨防抖到期也不 POST /pose（不同步实时位移）。"""
     from blender_addon import watcher
-    watcher._last_pose_fp = None
     queued = []
     scene = mock.MagicMock()
     scene.blockblend_enabled = True
     watcher.bpy.context.scene = scene
-    watcher._suspend_depth = 0
-    pose = {"frame": 1.0, "time": 0.0, "armature": "Armature",
-            "bones": {"b1": {"rotation": [0, 0, 0], "position": [1.0, 0, 0],
-                             "scale": [1, 1, 1]}}}
     with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
-            mock.patch("blender_addon.serialize_mc.serialize_pose_preview",
-                       return_value=pose), \
-            mock.patch.object(watcher, "payload_fingerprint",
-                              return_value="fp-pose"), \
-            mock.patch.object(watcher, "_scale", return_value=16.0), \
-            mock.patch.object(watcher, "_ensure_pose_worker"), \
             mock.patch.object(watcher, "_queue_pose",
                               side_effect=lambda p: queued.append(p)):
         watcher._pose_dirty = True
         watcher._on_pose_timer()
-        # 再触发一次（内容不变）→ 必须跳过入队
-        watcher._pose_dirty = True
-        watcher._on_pose_timer()
-    assert len(queued) == 1, f"相同 pose 内容只入队一次: {queued}"
-    watcher._last_pose_fp = None
+    assert queued == []
+    assert watcher._pose_dirty is False
 
 
 # ── 帧变化同步（2026-08-24）────────────────────────────────────────
@@ -1120,69 +1131,16 @@ def test_pose_timer_skips_identical_payload(fake_bpy):
 # 帧变化靠 frame_change_post handler 节流补盲区。
 
 
-def test_frame_change_sends_current_pose(fake_bpy):
-    """frame_change_post：动画模式（POSE）帧变化 → 发送当前帧姿态到 BB。
-
-    F3.10 只同步操作骨骼（depsgraph 事件）；拖时间轴/播放（frame_set）不触发
-    depsgraph → BB 停在旧帧姿态。本 handler 补帧变化盲区。
-    """
+def test_frame_change_does_not_send_pose(fake_bpy):
+    """播放/拖时间轴不 POST /pose（会在 BB 每帧写 keyframe）。"""
     from blender_addon import watcher
-    watcher._last_frame_pose_time = 0.0
-    watcher._last_pose_fp = None
-    queued = []
     scene = mock.MagicMock()
     scene.blockblend_enabled = True
     watcher.bpy.context.scene = scene
-    pose = {"frame": 24.0, "time": 1.0, "armature": "Armature",
-            "bones": {"b1": {"rotation": [0, 0, 0], "position": [1.0, 0, 0],
-                             "scale": [1, 1, 1]}}}
     with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
-            mock.patch("blender_addon.serialize_mc.serialize_pose_preview",
-                       return_value=pose), \
-            mock.patch.object(watcher, "payload_fingerprint",
-                              return_value="fp-pose"), \
-            mock.patch.object(watcher, "_ensure_pose_worker"), \
-            mock.patch.object(watcher, "_queue_pose",
-                              side_effect=lambda p: queued.append(p)), \
-            mock.patch.object(watcher, "_scale", return_value=16.0), \
-            mock.patch.object(watcher, "_suspend_depth", 0), \
-            mock.patch.object(watcher, "time") as fake_time:
-        fake_time.time.return_value = 1.0
+            mock.patch.object(watcher, "_send_pose_preview") as send:
         watcher._on_frame_change(scene)
-    assert len(queued) == 1, "帧变化必须入队当前帧姿态"
-    assert queued[0]["frame"] == 24.0
-    watcher._last_pose_fp = None
-    watcher._last_frame_pose_time = 0.0
-
-
-def test_frame_change_throttled(fake_bpy):
-    """节流：间隔 < 50ms 的帧变化跳过（播放中每帧触发不刷屏）。"""
-    from blender_addon import watcher
-    watcher._last_frame_pose_time = 0.0
-    watcher._last_pose_fp = None
-    queued = []
-    scene = mock.MagicMock()
-    scene.blockblend_enabled = True
-    watcher.bpy.context.scene = scene
-    pose = {"frame": 1.0, "time": 0.0, "armature": "A", "bones": {}}
-    with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
-            mock.patch("blender_addon.serialize_mc.serialize_pose_preview",
-                       return_value=pose), \
-            mock.patch.object(watcher, "payload_fingerprint",
-                              side_effect=["fp1", "fp2"]), \
-            mock.patch.object(watcher, "_ensure_pose_worker"), \
-            mock.patch.object(watcher, "_queue_pose",
-                              side_effect=lambda p: queued.append(p)), \
-            mock.patch.object(watcher, "_scale", return_value=16.0), \
-            mock.patch.object(watcher, "_suspend_depth", 0), \
-            mock.patch.object(watcher, "time") as fake_time:
-        # t=1.0 发（距 0 是 1.0s ≥ 50ms）；t=1.02 跳过（距 1.0 是 20ms）；
-        # t=1.06 发（距 1.0 是 60ms ≥ 50ms）
-        fake_time.time.side_effect = [1.0, 1.02, 1.06]
-        watcher._on_frame_change(scene)
-        watcher._on_frame_change(scene)
-        watcher._on_frame_change(scene)
-    assert len(queued) == 2, f"节流应只入队 2 次（中间 20ms 跳过）: {queued}"
+    send.assert_not_called()
     watcher._last_pose_fp = None
     watcher._last_frame_pose_time = 0.0
 
@@ -1247,26 +1205,18 @@ def test_register_unregister_manage_frame_change_handler(fake_bpy):
 # 常驻轮询检测 frame_current，帧稳定后触发一次（拖动完成/跳帧）。
 
 
-def test_frame_poll_settle_triggers_once(fake_bpy):
-    """帧稳定 ≥200ms → 触发一次；再次轮询（帧未变）不重复。"""
+def test_frame_poll_does_not_send_pose(fake_bpy):
+    """帧轮询不再发送 pose。"""
     from blender_addon import watcher
-    watcher._last_frame_seen = None
-    watcher._last_frame_change_time = 0.0
     scene = mock.MagicMock()
     scene.blockblend_enabled = True
     scene.frame_current = 5
     watcher.bpy.context.scene = scene
     with mock.patch.object(watcher.bpy.context, "mode", 'POSE'), \
-            mock.patch.object(watcher, "_suspend_depth", 0), \
-            mock.patch.object(watcher, "time") as fake_time, \
             mock.patch.object(watcher, "_send_pose_preview") as send:
-        fake_time.time.side_effect = [1.0, 1.3, 1.5]
-        watcher._on_frame_poll()  # 帧变化 → 记录
-        watcher._on_frame_poll()  # 稳定 0.3s ≥ 0.2 → 触发
-        watcher._on_frame_poll()  # 帧未变且已触发 → 不重复
-    send.assert_called_once()
-    watcher._last_frame_seen = None
-    watcher._last_frame_change_time = 0.0
+        watcher._on_frame_poll()
+        watcher._on_frame_poll()
+    send.assert_not_called()
 
 
 def test_frame_poll_no_trigger_while_changing(fake_bpy):
