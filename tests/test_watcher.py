@@ -301,6 +301,51 @@ def test_sync_now_resets_incremental_baseline(fake_bpy):
     assert "b:b1" in kw["next_fps"] and "b:stale" not in kw["next_fps"], "基线重置为当前全量"
 
 
+
+def test_sync_now_manual_sends_animation_data_not_full_geom(fake_bpy):
+    """「推送到 Blockbench」相对基线增量：几何未变不发 bones/cubes，动画整包。"""
+    from blender_addon import watcher
+    from blender_addon.serializer import object_fingerprints
+    watcher._sending = False
+    payload = dict(FULL_PAYLOAD, animations=[{
+        "id": "a1", "name": "Walk", "length": 1.0, "loop": "once", "fps": 24,
+        "bones": {"b1": {
+            "rotation": [{"time": 0.0, "value": [0, 10, 0],
+                          "interpolation": "linear"}],
+            "position": [], "scale": []}}}])
+    watcher._sent_fps = object_fingerprints(payload)
+    watcher._sent_fps_scene_id = payload["scene_id"]
+    sent = []
+    with mock.patch.object(watcher, "_serialize", return_value=payload), \
+            mock.patch.object(watcher, "_port", return_value=32456), \
+            mock.patch.object(watcher, "_start_send",
+                              side_effect=lambda p, port, **kw: sent.append((p, kw)) or True):
+        watcher.sync_now(manual=True)
+    assert len(sent) == 1
+    p, kw = sent[0]
+    assert "deleted" in p, "有基线 = 增量"
+    assert p["bones"] == [] and p["cubes"] == []
+    assert p["animations"][0]["id"] == "a1"
+    assert kw.get("manual") is True
+
+
+def test_sync_now_manual_first_push_is_full(fake_bpy):
+    """无基线时手动推送仍全量（BB 还没有模型）。"""
+    from blender_addon import watcher
+    watcher._sending = False
+    watcher._sent_fps = None
+    watcher._sent_fps_scene_id = None
+    sent = []
+    with mock.patch.object(watcher, "_serialize", return_value=FULL_PAYLOAD), \
+            mock.patch.object(watcher, "_port", return_value=32456), \
+            mock.patch.object(watcher, "_start_send",
+                              side_effect=lambda p, port, **kw: sent.append((p, kw)) or True):
+        watcher.sync_now(manual=True)
+    p, kw = sent[0]
+    assert "deleted" not in p
+    assert len(p["bones"]) == 2
+    assert kw.get("manual") is True
+
 def test_timer_callback_scene_switch_resets_baseline(fake_bpy):
     """场景切换（scene_id 变）→ 旧场景指纹表作废，强制全量首推。
 

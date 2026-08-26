@@ -1081,24 +1081,34 @@ def stop():
 
 
 def sync_now(manual: bool = False):
-    """立即推送一次全量快照（「开启」按钮/勾选启用时调用；亦作手动对齐手段）。
+    """立即推送一次快照。
 
-    manual=True（「推送到 Blockbench」按钮，2026-08-22）：同步开关未开启
-    也执行（手动全量同步），发送完成回调不因 enabled=False 丢弃结果。
+    manual=False（「开启」）：全量几何+动画，增量基线重置。
+    manual=True（「推送到 Blockbench」）：纯数据。相对当前基线增量，几何
+    没变不发 bones/cubes（避免 BB Canvas.updateAll 把 rest 打上去）；动画
+    整包带上（写 kf，不走 /pose 位移）。无基线则全量。开关未开启也执行。
     """
+    global _anim_dirty
     if _suspend_depth:
         return
     scene = bpy.context.scene
     if scene is None:
         return
+    if manual:
+        _anim_dirty = True
     payload = _serialize(scene)
     if payload is None:
         return
-    # 手动对齐：增量基线重置为全量（对齐语义，后续增量从此刻状态 diff）；
-    # 在途时静默跳过（在途快照即对齐快照，幂等）
-    _, next_fps = to_incremental(payload, None)
     port = _port()
-    _start_send(payload, port, next_fps=next_fps, manual=manual)
+    if manual:
+        scene_id = payload.get("scene_id")
+        prev = _sent_fps if scene_id == _sent_fps_scene_id else None
+        inc, next_fps = to_incremental(payload, prev)
+        inc["animations"] = list(payload.get("animations") or [])
+        _start_send(inc, port, next_fps=next_fps, manual=True)
+        return
+    _, next_fps = to_incremental(payload, None)
+    _start_send(payload, port, next_fps=next_fps, manual=False)
 
 
 _HANDLER_ATTR = "_blockblend_depsgraph_handler"

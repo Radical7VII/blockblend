@@ -355,8 +355,8 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
 class BlockBlendPushOperator(bpy.types.Operator):
     bl_idname = "blockblend.push"
     bl_label = "推送到 Blockbench"
-    bl_description = ("手动全量推送一次到 Blockbench（不等防抖、不依赖实时同步开关）："
-                      "序列化当前场景全部 bone/cube 整包发送，BB 端按全量对账。"
+    bl_description = ("把当前动画关键帧作为数据推到 Blockbench（不等防抖、"
+                      "不依赖实时同步开关）。几何没变只写 kf，不把 rest 打到预览。"
                       "与「同步到 Blender」配对：那是 BB→BL 拉取，这是 BL→BB 推送")
     bl_options = {'REGISTER'}
 
@@ -366,7 +366,7 @@ class BlockBlendPushOperator(bpy.types.Operator):
             self.report({'WARNING'}, "导入进行中，已取消推送（避免半成品覆盖 Blockbench）")
             return {'CANCELLED'}
         watcher.sync_now(manual=True)
-        self.report({'INFO'}, "已开始全量推送，结果见状态框")
+        self.report({'INFO'}, "已开始推送，结果见状态框")
         return {'FINISHED'}
 
 

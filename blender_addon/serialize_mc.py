@@ -742,12 +742,14 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
 
 def serialize_mc_scene(scene: Any, scale: float = 16.0,
                        anim_dirty: bool = True,
-                       return_ignored: bool = False) -> Any:
+                       return_ignored: bool = False,
+                       time_mode: Any = None) -> Any:
     """mcblend 场景 → SyncPayload（从 Blender 当前状态反推 BB 值）。
 
     scene 兼容 dict 形式（{"objects": [...], "name": ...}，离线测试用）。
     anim_dirty：动画懒算（watcher 传 _anim_dirty）。
     return_ignored=True 时返回 (payload, ignored_mesh)。
+    time_mode 已废弃（一律秒）；保留关键字以免 Blender 热重载仍跑旧 watcher。
     """
     if isinstance(scene, dict):
         objects = scene["objects"]
