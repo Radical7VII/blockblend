@@ -85,6 +85,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **applier 所有 bone 引用走 `resolveBone`**（会话表 → uuid → 持久化 idMap 三级回退），不只对象自身：父挂载/动画通道同样要回退。BB 插件重载后会话表清空而 BL 不感知 → 只查 `boneNodes` miss → 摘挂到根 + 错误层级回灌 Blender（双向污染）。
 - **BB 端 snapshot id 优先 applier 反查**，回退节点 uuid；applier apply 同样 uuid 回退（`indexUuidBones/Cubes` 全树索引），否则每次同步复制一份。
 - **apply 基线重置不得吞并发编辑**：有挂起本地编辑时不能用完成时整场景/整工程指纹覆盖基线，只把 apply payload 涉及对象并入增量基线（BL `_merge_acked` / BB `mergeAckedObjects`）。BB 侧 `hadPending` 必须在 apply 前捕获（finishEdit 会 markDirty）。
+- **不得用 BB 工程快照垫 apply 基线（seed）**：BB `serializeProject` 的 `scene_id` 是工程名（`snapshot.ts`），BL 推送的 `scene_id` 是 Blender 侧稳定 id（`blockblend_id`/自动 uuid，`serializer._scene_id`）——垫入后下一次 apply 必判 sceneChanged → clearAll 全清重建 + 反向推叠对象（2026-08-27 已回退 dcadc6e，分析见 `docs/specs/2026-08-27-blockblend-baseline-seed-analysis.md`）。
 - **apply 作废在途发送/推送（双向 epoch）**：BL `_apply_epoch` / BB `applyEpoch` 递增；在途回调发现 epoch 变 → 丢弃基线前移。apply 作废时无新发送在途，必须仍清 `_sending`（漏清 → 后续发送被永久跳过）。
 - **发送链路**：同刻至多 1 个发送线程（`_sending` 去重）；`_outgoing_fp`/`_sent_fps` 统一在 `_start_send` 设置（入口漏设 → ack 基线错位回声）；`_send` 线程捕获上下文**必须经 `Thread(args=...)` 显式传入**（漏传 → 线程 TypeError、`_sending` 永久卡 True、同步静默死）；序列化失败保留 `_dirty` + 退避重试。client 超时 3s（BB apply 大 payload >1s）。
 - **`_sent_fps` 必须绑 scene_id**（场景切换后旧指纹表当 diff 基线 → 旧对象全进 deleted 误删）。scene_id 变化强制 `_sent_fps=None` 全量首推。
@@ -110,7 +111,7 @@ mcimport/coord 已同步，round-trip 恒等保持。
 ## 常用命令
 
 ```bash
-# Python 测试（当前 371 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
+# Python 测试（当前 375 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
 # 需要 Python ≥ 3.10（代码用 `X | None` 语法；本机系统 python3.9 跑不了）。
 # 本机用 Blender 自带解释器（实测可用）：
 #   /Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13 -m pytest tests/
@@ -153,6 +154,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 | 双向同步 spec（四期 v2；2026-08-18 起架构已改，见本文件同步架构段） | `docs/specs/2026-08-04-blockblend-bidirectional-sync.md` |
 | 实现踩过的坑（改前必看） | spec §13（一期）/ 动画 spec §5-§6（二期） |
 | **功能设计总览（依据源码原理文档，含待迁移/待做/协议扩展）** | `docs/specs/2026-08-23-blockblend-features.md` |
+| seed 基线方案问题分析与回退说明（重载/全量同步后 BB 偏移的修复坑，改 apply 基线前必看） | `docs/specs/2026-08-27-blockblend-baseline-seed-analysis.md` |
 | 安装与使用 | `README.md` |
 | 任务拆分历史 | `docs/plans/2026-07-30-blockblend.md`（已执行，顶部有差异说明） |
 | **Blockbench 源码原理与算法文档（改同步前必看）** | `docs/blockbench/README.md`（索引）→ 01 数据模型 / 02 坐标变换 / 03 动画 / 04 UV / 05 纹理 / 06 文件格式 / 07 预览 / 08 网格 / 09 编辑基础设施 |

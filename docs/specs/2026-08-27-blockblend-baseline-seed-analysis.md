@@ -25,7 +25,7 @@
 
 **证据链：**
 
-- BL 端 payload `scene_id`：`scene.get("blockblend_id", "") or scene_name`（`blender_addon/serializer.py:1206`）——Blender 侧稳定 id。
+- BL 端 payload `scene_id`：dict 分支 `scene.get("blockblend_id","") or scene_name`（`serializer.py:1206`）；真实场景走 `_scene_id`（`serializer.py:622`）——`blockblend_id` 优先，**为空自动生成 uuid4 写回**（随 .blend 保存），仅只读/异常才回退场景名。均为 Blender 侧稳定 id，与 BB 工程名几乎不可能相等。
 - BB 端 seed 基线来源 `serializeProject()`：`scene_id: Project?.name ?? 'untitled'`（`blockbench_plugin/snapshot.ts:519`）——BB 工程名。`serializeIncremental` 同（`snapshot.ts:256,330`）。
 - 判定路径（三条独立代码，全部同条件）：
   - 增量推送 → `incrementalDiff`（`applier.ts`）：`sceneChanged = lastPayload !== null && lastPayload.scene_id !== payload.scene_id`
@@ -116,7 +116,7 @@
 
 | 位置 | 说明 |
 |---|---|
-| `blender_addon/serializer.py:1206,1210` | BL 端 `scene_id` 来源（`blockblend_id` 优先、场景名兜底） |
+| `blender_addon/serializer.py:622,1206,1210` | BL 端 `scene_id` 来源：`_scene_id` 优先 `blockblend_id`、为空自动生成 uuid4 写回、仅只读回退场景名 |
 | `blockbench_plugin/snapshot.ts:256,330,519` | BB 端 `scene_id` = `Project?.name` |
 | `blockbench_plugin/diff.ts` computeDiff 首行 | 全量 scene 判定 |
 | `blockbench_plugin/applier.ts` incrementalDiff / apply / clearAll | 增量 scene 判定、sceneSwitched、`clearAll(true)` 删节点+清 localStorage 分区 |
