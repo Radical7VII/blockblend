@@ -112,9 +112,9 @@ get ratio() { return this.width / this.height; }
 
 ## 9. 同步语义要点
 
-1. **贴图引用用 uuid**（运行时）或 **数组索引**（bbmodel 文件内）。同步侧应维护"纹理名 ↔ 图像"映射；nautilus 用纹理名做 Blender 材质槽名。
-2. **UV 尺寸决定归一化分母**：`Project.getUVWidth/Height`（或 per-texture 的 uv_width/uv_height）。Blender 侧 UV 归一化需除这个尺寸；nautilus 记录 `blockblend_texture_size` 到对象属性。
-3. **flipbook**：多帧纵向堆叠，`display_height = height/frameCount`。导入 Blender 时若保留动画需拆帧或做 Image Texture 序列；nautilus 传输位图时按整张 PNG。
-4. **位图传输**：nautilus 2026-08-18 起 payload 带 `textures`（PNG base64），Blender 端 `images.load` 解码 → `_ensure_material_nodes` 赋给 Image Texture 节点。位图缺失回退用户手动指定。
-5. **`face.texture` 查不到同名纹理时保持原纹理不动**（nautilus applier 语义：`uv:null` 是"别碰"不是"清空"）。
+1. **贴图引用用 uuid**（运行时）或 **数组索引**（bbmodel 文件内）。同步侧应维护"纹理名 ↔ 图像"映射；BlockBlend 用纹理名做 Blender 材质槽名。
+2. **UV 尺寸决定归一化分母**：`Project.getUVWidth/Height`（或 per-texture 的 uv_width/uv_height）。Blender 侧 UV 归一化需除这个尺寸；BlockBlend 记录 `blockblend_texture_size` 到对象属性。
+3. **flipbook**：多帧纵向堆叠，`display_height = height/frameCount`。导入 Blender 时若保留动画需拆帧或做 Image Texture 序列；BlockBlend 传输位图时按整张 PNG。
+4. **位图传输**：BlockBlend 2026-08-18 起 payload 带 `textures`（PNG base64），Blender 端 `images.load` 解码 → `_ensure_material_nodes` 赋给 Image Texture 节点。位图缺失回退用户手动指定。
+5. **`face.texture` 查不到同名纹理时保持原纹理不动**（BlockBlend applier 语义：`uv:null` 是"别碰"不是"清空"）。
 6. **图层/材质组**：`layers_enabled` 纹理的位图是合成后的（`getDataURL` 导出合成结果）；`TextureGroup` 的 PBR 材质组一般不随同步传输。

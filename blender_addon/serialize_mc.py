@@ -1,4 +1,4 @@
-"""mcblend 场景 → SyncPayload（BL→BB 推送，阶段 2：几何）。
+"""mcblend 场景 → SyncPayload（BL→BB 推送，阶段 2 几何 + 阶段 3 动画）。
 
 mcblend 场景：armature 骨骼 + cube 挂 BONE parent（keep-transform + 不翻 X
 [x,z,y]/16）。序列化**从 Blender 当前状态反推** BB 值（编辑检测）——不再只读
@@ -20,7 +20,9 @@ Blender 移动/旋转/缩放后 payload 不变、BB 无反应（2026-08-21 修�
 texture_size/visibility（阶段 2 不做 UV/可见性编辑检测），rotation_mode 非
 'XZY' 或矩阵不可解（万向锁）时 rotation 回退存值。bone/cube id 优先用
 jsonimport 存的 payload id（与 BB 端一致，增量引用命中），缺省按对象名
-sha1 生成。动画暂空（阶段 3 迁移 pose bone）。
+sha1 生成。动画（阶段 3，2026-08-23 F3）：pose bone 通道 → keyframe delta
+（_serialize_pose_animations，frame_set 采样，见 CLAUDE.md「mcblend pose bone
+动画反推」）。
 """
 import hashlib
 import math
@@ -187,6 +189,88 @@ def _bones_of(arm: Any):
     return arm.data.bones
 
 
+# ── 懒算缓存（2026-08-23 BL 稳定性）───────────────────────────────
+# rest 基准（_collect_bone_rest）是几何序列化与 pose 预览/动画的公共大头：
+# 240 bone 场景每次事件全量重算（读 matrix_local + 父逆乘 + 欧拉分解）
+# ≈ 数 ms 主线程。改为单槽内容指纹缓存——key 含 bone 集 + matrix/head 值 +
+# 存值（id/pivot/rotation）+ centered_grid，任何 rest/结构变化自动 miss。
+# 单槽足够：两次序列化之间只有最新 rest 有意义；stop/场景切换清空。
+# 注意：缓存的 dict（bone_id_by_name/rest_pivot/rest_rot/rest_pivot_local）
+# 与调用方共享，调用方只读不写；bones 列表每次重建（调用方会 append）。
+_rest_cache_key: Optional[tuple] = None
+_rest_cache_val: Optional[tuple] = None  # (bone_id_by_name, rest_pivot, rest_rot, rest_pivot_local)
+
+# 几何 size/center 缓存：_size_origin_from_verts 每 cube 读 8 verts + numpy
+# min/max，937 cube 场景每次事件的主线程大头。size/center 只依赖
+# verts（导入后静态）+ obj.scale + sign + inflate——**key 不含 verts 内容**
+#（读 verts 会吃掉缓存收益），顶点编辑由 watcher 在 MESH 数据块事件时
+# clear_size_cache 兜底（与 UV 缓存同契约）；obj 级变化（改名/缩放/
+# sign/inflate）进 key 自动 miss。
+_size_cache: Dict[tuple, tuple] = {}
+
+
+def clear_rest_cache() -> None:
+    """清 rest 基准缓存（addon stop/场景切换时调用）。"""
+    global _rest_cache_key, _rest_cache_val
+    _rest_cache_key = None
+    _rest_cache_val = None
+
+
+def clear_size_cache() -> None:
+    """清几何 size/center 缓存（MESH 数据块事件/场景切换/stop 时调用）。"""
+    _size_cache.clear()
+
+
+def _rest_cache_key_of(arm: Any, stored_bones: Dict[str, Any],
+                       centered_grid: bool) -> tuple:
+    """rest 缓存内容指纹（便宜：只读 matrix/head + 存值，不分解）。"""
+    def _flat_mat(m: Any) -> Optional[tuple]:
+        try:
+            return tuple(round(float(v), 6) for row in m for v in row)
+        except Exception:
+            return None
+
+    def _flat_seq(seq: Any) -> Optional[tuple]:
+        try:
+            return tuple(round(float(v), 6) for v in seq)
+        except Exception:
+            return None
+
+    parts: List[tuple] = [("g", centered_grid)]
+    for b in _bones_of(arm):
+        sv = stored_bones.get(getattr(b, "name", ""))
+        m = getattr(b, "matrix_local", None)
+        if m is None:
+            m = getattr(b, "matrix", None)
+        h = getattr(b, "head_local", None)
+        if h is None:
+            h = getattr(b, "head", None)
+        parts.append((
+            getattr(b, "name", ""),
+            sv.get("id") if sv else None,
+            tuple(float(x) for x in (sv.get("pivot") or [0.0, 0.0, 0.0]))
+            if sv else None,
+            tuple(float(x) for x in (sv.get("rotation") or [0.0, 0.0, 0.0]))
+            if sv else None,
+            _flat_mat(m), _flat_seq(h),
+        ))
+    return tuple(parts)
+
+
+def _size_cache_key(o: Any, data: Any, scl: tuple, size_sign: List[int],
+                    inflate: float) -> Optional[tuple]:
+    """几何 size 缓存 key（**不含 verts 内容访问**——顶点编辑由 watcher 在
+    MESH depsgraph 事件时 clear_size_cache 兜底，与 UV 缓存同契约；改名/
+    缩放/sign/inflate 进 key 自动 miss）。key 全量遍历须近零成本（937 cube
+    <0.3ms），读 verts 会吃掉缓存收益。"""
+    try:
+        return (id(data), getattr(o, "name", ""),
+                tuple(round(float(x), 6) for x in scl),
+                tuple(size_sign), round(float(inflate), 6))
+    except Exception:
+        return None
+
+
 def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
                        centered_grid: bool):
     """已同步 bone 的几何反推 + 动画 rest 基准（2026-08-23 提取，共用）。
@@ -208,6 +292,18 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
     无效（用户实测）。Edit Mode 下用 edit_bones 作为数据源（head/matrix
     与 data bone 的 head_local/matrix_local 同构，均 armature 空间）。
     """
+    # 懒算缓存：内容指纹一致 → 复用 dict 基准（bones 列表每次重建，调用方
+    # 会 append）。key 含 matrix/head 值，Edit Mode 编辑/rest 修改自动 miss。
+    global _rest_cache_key, _rest_cache_val
+    key = _rest_cache_key_of(arm, stored_bones, centered_grid)
+    if key == _rest_cache_key and _rest_cache_val is not None:
+        bone_id_by_name, rest_pivot, rest_rot, rest_pivot_local = \
+            _rest_cache_val
+        bones = [{
+            "id": BB_ROOT, "name": BB_ROOT, "parent": None,
+            "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
+        }]
+        return bones, bone_id_by_name, rest_pivot, rest_rot, rest_pivot_local
     bones_source = _bones_of(arm)
 
     def _head(b: Any):
@@ -278,6 +374,9 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
         # 动画 rest（阶段 3）与 pose 预览基准：最终 pivot/rotation
         rest_pivot[b.name] = pivot
         rest_rot[b.name] = rotation
+    _rest_cache_key = key
+    _rest_cache_val = (bone_id_by_name, rest_pivot, rest_rot,
+                       rest_pivot_local)
     return bones, bone_id_by_name, rest_pivot, rest_rot, rest_pivot_local
 
 
@@ -681,20 +780,43 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         inflate = float(sv.get("inflate") or 0.0)
         size = [float(x) for x in (sv.get("size") or [0.0, 0.0, 0.0])]
         origin = [float(x) for x in (sv.get("origin") or [0.0, 0.0, 0.0])]
-        verts = None
+        # size/center 缓存（2026-08-23 BL 稳定性）：verts 导入后静态，命中
+        # **直接跳过 8 verts 读取 + numpy min/max**。key = data id + name +
+        # scale + sign + inflate（不含 verts 内容——读 verts 吃掉收益）；
+        # 顶点内容编辑由 watcher 在 MESH depsgraph 事件时 clear_size_cache
+        # 兜底（与 UV 缓存同契约）。center 与 pivot 解耦（c_model = origin −
+        # pivot + size/2 消去 pivot），location 变化只重算 origin。
+        key = None
         try:
             data = o.data
             if data is not None and hasattr(data, "vertices"):
-                verts = [v.co for v in data.vertices]
-        except Exception:
-            verts = None
-        if verts is not None and len(verts) >= 8:
-            try:
                 scl = tuple(getattr(o, "scale", None) or (1.0, 1.0, 1.0))
-                size, origin = _size_origin_from_verts(verts, scl, pivot,
-                                                       size_sign, inflate)
+                key = _size_cache_key(o, data, scl, size_sign, inflate)
+        except Exception:
+            data = None
+        cached = _size_cache.get(key) if key is not None else None
+        if cached is not None:
+            size = list(cached[0])
+            c_model = cached[1]
+            origin = [pivot[i] + c_model[i] - size[i] / 2.0
+                      for i in range(3)]
+        else:
+            verts = None
+            try:
+                if data is not None and hasattr(data, "vertices"):
+                    verts = [v.co for v in data.vertices]
             except Exception:
-                pass
+                verts = None
+            if verts is not None and len(verts) >= 8:
+                try:
+                    size, origin = _size_origin_from_verts(verts, scl, pivot,
+                                                           size_sign, inflate)
+                    if key is not None:
+                        c_model = tuple(origin[i] - pivot[i] + size[i] / 2.0
+                                        for i in range(3))
+                        _size_cache[key] = (size, c_model)
+                except Exception:
+                    pass
         # 编辑检测：rotation 从 obj.rotation_euler（jsonimport 已设 'XZY'）
         rotation = [float(x) for x in (sv.get("rotation") or [0.0, 0.0, 0.0])]
         if getattr(o, "rotation_mode", None) == "XZY":

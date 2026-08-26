@@ -146,9 +146,9 @@ mesh.rotation.copy(mesh.fix_rotation)
 mesh.position.copy(mesh.fix_position)
 mesh.scale = (1,1,1)
 ```
-然后 `displayFrame` 把插值结果**累加**到 fix 之上。**结论（nautilus 已验证）**：Blockbench/Bedrock 动画 keyframe 值是**相对静止姿态（rest pose）的 delta，不是绝对值**。`fix_rotation/fix_position` 是元素从 outliner 变换（Group.rotation/origin）生成的静态姿态。
+然后 `displayFrame` 把插值结果**累加**到 fix 之上。**结论（BlockBlend 已验证）**：Blockbench/Bedrock 动画 keyframe 值是**相对静止姿态（rest pose）的 delta，不是绝对值**。`fix_rotation/fix_position` 是元素从 outliner 变换（Group.rotation/origin）生成的静态姿态。
 
-> 同步含义：Blender fcurve 值 = rest + 映射(delta)，逐轴；nautilus 已按此实现（reverse-sync spec §5.2）。
+> 同步含义：Blender fcurve 值 = rest + 映射(delta)，逐轴；BlockBlend 已按此实现（reverse-sync spec §5.2）。
 
 ## 3. 时间与 loop（Animation 类）
 
@@ -221,7 +221,7 @@ displayMeshDeformation()            // armature 蒙皮
 ```
 
 **关键处理**：
-- **X/Y 翻转**：`compileBedrockKeyframe` 里 `flipArray`——position 通道 `x *= -1`；rotation 通道 `x *= -1; y *= -1`。**这是 Bedrock 坐标系（右撇 X 翻转）与 Blockbench 内部 Y-up 的换算**（nautilus 同步时反向做 invertMolang）。
+- **X/Y 翻转**：`compileBedrockKeyframe` 里 `flipArray`——position 通道 `x *= -1`；rotation 通道 `x *= -1; y *= -1`。**这是 Bedrock 坐标系（右撇 X 翻转）与 Blockbench 内部 Y-up 的换算**（BlockBlend 同步时反向做 invertMolang）。
 - **bezier 烘焙**（compileAnimation 里 "Bake bezier keyframe curve"）：把 bezier 曲线按 `1/snapping` 步长采样成密集关键帧（`getBezierLerp`），再按阈值优化（scale 0.005 / rotation 0.1 / position 0.01）剔除近似共线的点。**导出时 bezier 被采样成 keyframe 数组**。
 - **单关键帧压缩**：`timecodes.length===1 && dp.length==1 && interpolation!='catmullrom'` → 值直接写成数组/标量（不嵌套时间）。
 - **scale 单值**：三轴相等时压成标量。
@@ -274,11 +274,11 @@ displayMeshDeformation()            // armature 蒙皮
 
 ## 10. 同步语义要点
 
-1. **keyframe 值是 rest delta**：播放 = showDefaultPose + 累加。Blender fcurve = rest + 映射(delta)，逐轴。这是 nautilus 动画同步的基石。
+1. **keyframe 值是 rest delta**：播放 = showDefaultPose + 累加。Blender fcurve = rest + 映射(delta)，逐轴。这是 BlockBlend 动画同步的基石。
 2. **插值映射**：linear→LINEAR、step→CONSTANT、catmullrom/bezier→BEZIER（导出时 bezier 会被烘焙成采样点，所以反向导入看到的是密集关键帧 + linear 或 catmullrom）。
 3. **时间**：`frame = scene.frame_start + time×fps`（frame 模式）；`loop:'loop'` → `action.use_cyclic=True`。normalized 模式 `frame = time×fps`（不可精确 round-trip）。
-4. **坐标翻转**：Bedrock 导出对 position 翻 x、rotation 翻 x/y（`invertMolang`）。nautilus 同步时按自身坐标系映射（`[-x,z,y]` 位置、`(-rad(rx),rad(rz),rad(ry))` 旋转）。
-5. **动画绑定**：`animators[uuid]` 绑 Group/Element uuid。同步时用稳定 id（nautilus 用 `action.blockblend_id`）而非名字（名字会被 Blender 去重成 .001）。
+4. **坐标翻转**：Bedrock 导出对 position 翻 x、rotation 翻 x/y（`invertMolang`）。BlockBlend 同步时按自身坐标系映射（`[-x,z,y]` 位置、`(-rad(rx),rad(rz),rad(ry))` 旋转）。
+5. **动画绑定**：`animators[uuid]` 绑 Group/Element uuid。同步时用稳定 id（BlockBlend 用 `action.blockblend_id`）而非名字（名字会被 Blender 去重成 .001）。
 6. **Molang**：keyframe 值可能是 Molang 表达式（`query.anim_time` 等），纯数值是最简单情形。同步工具应至少支持纯数值，复杂表达式可跳过或原样保留。
 7. **uniform scale**：scale 通道三轴相等可压成标量；导入时若 `uniform:true` 则三轴同值。
 8. **loop 语义**：`once/loop/hold` 三态；Bedrock `loop:true` ↔ Blockbench `loop=='loop'`，`hold_on_last_frame` ↔ `hold`。

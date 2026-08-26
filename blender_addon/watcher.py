@@ -352,6 +352,79 @@ def _mark_pose_dirty() -> None:
         _on_pose_timer, first_interval=_POSE_DEBOUNCE_MS / 1000.0)
 
 
+# pose 发送改为常驻 worker + 最新值合并（2026-08-23 BL 稳定性）：
+# 原实现每次发送 spawn 一个 daemon 线程——高频操作（连续拖骨）下线程堆积，
+# BB 响应慢时（POST 超时 3s）线程数无界增长。现在单一 daemon worker：主
+# 线程只入队最新 pose（在途时覆盖 pending，状态流丢中间帧语义正确），
+# worker 串行发送。stop/unregister 停 worker、清 pending。
+_pose_cond = threading.Condition()
+_pose_pending: dict | None = None
+_pose_stop = False
+_pose_worker: threading.Thread | None = None
+
+
+def _ensure_pose_worker() -> None:
+    """确保 pose worker 存活（首次入队时懒启动；stop 后重启自动换新）。"""
+    global _pose_worker, _pose_stop
+    _pose_stop = False
+    if _pose_worker is not None and _pose_worker.is_alive():
+        return
+    _pose_worker = threading.Thread(target=_pose_worker_loop, daemon=True)
+    _pose_worker.start()
+
+
+def _queue_pose(pose: dict) -> None:
+    """入队最新 pose（主线程调用）；worker 在途时覆盖为最新（丢中间帧）。"""
+    global _pose_pending
+    with _pose_cond:
+        _pose_pending = pose
+        _pose_cond.notify()
+
+
+def _pose_worker_once() -> bool:
+    """取一个待发 pose 并发送（worker 循环单元；测试可同步驱动）。
+
+    返回 False = worker 应退出（stop 信号且无待发）。发送在锁外执行；
+    stop 期间已在途的一次发送不拦截（无害：BB 多收一帧预览）。
+    """
+    global _pose_pending
+    with _pose_cond:
+        while _pose_pending is None and not _pose_stop:
+            _pose_cond.wait()
+        if _pose_stop:
+            return False
+        pose = _pose_pending
+        _pose_pending = None
+    try:
+        from .client import SyncClient
+        ok, err = SyncClient.shared(_port()).post_pose(pose)
+        if ok:
+            debuglog.log(f"[BL→BB] pose 预览已发送 帧={pose.get('frame')} "
+                         f"arm={pose.get('armature')} "
+                         f"bones={len(pose.get('bones') or {})}"
+                         + _pose_preview_sample(pose))
+        else:
+            debuglog.log(f"[BL→BB] pose 预览发送失败: {err}")
+    except Exception as e:
+        debuglog.log(f"[BL→BB] pose 预览异常: {e}")
+    return True
+
+
+def _pose_worker_loop() -> None:
+    while True:
+        if not _pose_worker_once():
+            return
+
+
+def _stop_pose_worker() -> None:
+    """停 worker 并丢弃未发送的 pending（stop/unregister 时调用）。"""
+    global _pose_stop, _pose_pending
+    with _pose_cond:
+        _pose_stop = True
+        _pose_pending = None
+        _pose_cond.notify()
+
+
 def _on_pose_timer():
     """防抖到期：序列化当前帧 pose delta → POST /pose（fire-and-forget）。
 
@@ -396,20 +469,11 @@ def _send_pose_preview(scene) -> None:
         return
     _last_pose_fp = fp
 
-    def _do():
-        try:
-            from .client import SyncClient
-            ok, err = SyncClient.shared(_port()).post_pose(pose)
-            if ok:
-                debuglog.log(f"[BL→BB] pose 预览已发送 帧={pose.get('frame')} "
-                             f"arm={pose.get('armature')} "
-                             f"bones={len(pose.get('bones') or {})}"
-                             + _pose_preview_sample(pose))
-            else:
-                debuglog.log(f"[BL→BB] pose 预览发送失败: {err}")
-        except Exception as e:
-            debuglog.log(f"[BL→BB] pose 预览异常: {e}")
-    threading.Thread(target=_do, daemon=True).start()
+    # 常驻 worker + 最新值合并（替代每发一线程）：主线程只入队，worker
+    # 串行 POST；在途期间的新 pose 覆盖 pending（状态流丢帧无害）。
+    _ensure_pose_worker()
+    _queue_pose(pose)
+    return None
 
 
 def _on_frame_change(scene):
@@ -537,7 +601,9 @@ def _on_depsgraph_update(scene, depsgraph):
         has_mesh_update = False
     if has_mesh_update:
         from .serializer import clear_uv_cache
+        from .serialize_mc import clear_size_cache
         clear_uv_cache()
+        clear_size_cache()
     # 播放范围变化(动画 length 跟随)或几何/动画变更 → 触发
     if _frame_range_changed(scene):
         # 播放范围决定动画 length 与 keyframe time 偏移：必须重算动画
@@ -710,6 +776,14 @@ def _serialize(scene):
     if sid != _serialized_scene_id:
         _anim_dirty = True
         _serialized_scene_id = sid
+        # 场景切换：rest/size 缓存按内容/对象键，新场景全 miss 也没错，
+        # 但旧场景条目残留占内存——随场景切换清空
+        try:
+            from .serialize_mc import clear_rest_cache, clear_size_cache
+            clear_rest_cache()
+            clear_size_cache()
+        except Exception:
+            pass
     try:
         from .serialize_mc import serialize_mc_scene
         time_mode = getattr(scene, "blockblend_time_mode", "frame") or "frame"
@@ -1002,9 +1076,13 @@ def stop():
     _pose_dirty = False
     _last_pose_fp = None
     _last_echo_fp = None
+    _stop_pose_worker()
     try:
-        from .serialize_mc import reset_pose_tracking
+        from .serialize_mc import (reset_pose_tracking,
+                                   clear_rest_cache, clear_size_cache)
         reset_pose_tracking()
+        clear_rest_cache()
+        clear_size_cache()
     except Exception:
         pass
     # 代际作废：在途线程的 _update_ui 与本代际不符 → 直接丢弃，不碰
@@ -1101,12 +1179,16 @@ def unregister():
     _serialized_scene_id = None
     _last_pose_fp = None
     _last_echo_fp = None
+    _stop_pose_worker()
     _last_frame_pose_time = 0.0
     _last_frame_seen = None
     _last_frame_change_time = 0.0
     try:
-        from .serialize_mc import reset_pose_tracking
+        from .serialize_mc import (reset_pose_tracking,
+                                   clear_rest_cache, clear_size_cache)
         reset_pose_tracking()
+        clear_rest_cache()
+        clear_size_cache()
     except Exception:
         pass
     _active_send_id += 1

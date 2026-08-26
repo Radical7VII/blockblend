@@ -182,7 +182,7 @@ scale_piv = slot.scale_pivot*16; scale_piv.applyEuler(rotation); position += sca
 
 ## 9. 同步语义要点
 
-1. **轴约定**：Blockbench = Three.js Y-up 右手系；+X 东、+Y 上、+Z 南、-Z 北。Blender Z-up，同步需 Y↔Z 轴交换（nautilus 用 `[-x,z,y]` + 旋转 `(-rad(rx),rad(rz),rad(ry))`）。
+1. **轴约定**：Blockbench = Three.js Y-up 右手系；+X 东、+Y 上、+Z 南、-Z 北。Blender Z-up，同步需 Y↔Z 轴交换（BlockBlend 用 `[-x,z,y]` + 旋转 `(-rad(rx),rad(rz),rad(ry))`）。
 2. **枢轴/旋转**：cube `origin` = 旋转枢轴（= mesh.position），几何顶点存 `(from-origin)`；`rotation` 度、欧拉顺序默认 ZYX。
 3. **Java `rotate_cubes + rescale` 是渲染补偿**，不写导出数据，同步忽略。
 4. **居中偏移**：`centered_grid=false` 时导出 from/to 是"角点原点"（0..16），世界坐标 `scene.position=(-8,0,-8)` 居中；`centered_grid=true` 无偏移。导入 Blender 建议以 from 为角点（或统一 +8 偏移居中）。

@@ -231,6 +231,6 @@ extend() / fromSave() 重建
 
 1. **双列表 + 引用树**：`Project.elements`/`Project.groups`（扁平、全量数据、uuid 唯一）+ `Outliner.root` 嵌套树（uuid 引用）。同步侧应维护"对象全量表 + 层级引用"，以 uuid 为锚点。
 2. **字段语义映射**：Blockbench `origin` ≈ Blender 对象/骨骼位置（location/pivot）；`rotation`（度）≈ Blender Euler rotation；Group（bone_rig）≈ Blender 骨骼/空对象；ArmatureBone ≈ Blender 蒙皮骨骼；Cube 的 `from/to` ≈ AABB（Blender 需网格化或尺寸+位置表示）。
-3. **层级变换**：`NodePreviewController.updateTransform`（outliner.js ~L294）把 `origin` 写进 `mesh.position`、`rotation`（度→rad）写进 `mesh.rotation`（order=`Format.euler_order`）、`scale` 写进 `mesh.scale`。bone_rig 下子节点挂父 Group 的 mesh；`use_absolute_position` 时子 position 减父 origin。**Blockbench 内部把"相对父的本地坐标"与"绝对位置"做了混合换算**——这是同步最容易错的地方（nautilus 用标准 parent 对应）。
+3. **层级变换**：`NodePreviewController.updateTransform`（outliner.js ~L294）把 `origin` 写进 `mesh.position`、`rotation`（度→rad）写进 `mesh.rotation`（order=`Format.euler_order`）、`scale` 写进 `mesh.scale`。bone_rig 下子节点挂父 Group 的 mesh；`use_absolute_position` 时子 position 减父 origin。**Blockbench 内部把"相对父的本地坐标"与"绝对位置"做了混合换算**——这是同步最容易错的地方（BlockBlend 用标准 parent 对应）。
 4. **reparent 补偿**：`transferOrigin`/`resolve`/`moveOutlinerSelectionTo(adjust_position)` 三处都在做"改变父子关系/枢轴时用矩阵/四元数换算补偿本地坐标，保持世界姿态不变"。同步工具做 reparent 必须复刻这套烘焙逻辑。
 5. **类型注册**：新元素类型通过 `OutlinerElement.registerType` 注册；`OutlinerElement.types[obj.type]` 决定反序列化构造器。同步工具应支持未知类型跳过而非报错。

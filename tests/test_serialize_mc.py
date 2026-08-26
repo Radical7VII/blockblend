@@ -19,7 +19,8 @@ from blender_addon.serialize_mc import (serialize_mc_scene, _pivot_from_bl,
                                         _size_origin_from_verts,
                                         _mat_to_euler_xzy,
                                         serialize_pose_preview,
-                                        reset_pose_tracking)
+                                        reset_pose_tracking,
+                                        clear_rest_cache, clear_size_cache)
 from blender_addon.loader import _flip_origin, _flip_pivot, _flip_rotation
 from blender_addon.jsonimport import (_mc_vec, _mc_set_size_positions,
                                        _mc_translate_delta,
@@ -27,11 +28,15 @@ from blender_addon.jsonimport import (_mc_vec, _mc_set_size_positions,
 
 
 @pytest.fixture(autouse=True)
-def _reset_pose_tracking():
-    """pose 归零跟踪是 serialize_mc 模块级状态，测试间隔离。"""
+def _reset_serialize_mc_state():
+    """serialize_mc 模块级状态（pose 归零跟踪/rest 缓存/size 缓存）测试间隔离。"""
     reset_pose_tracking()
+    clear_rest_cache()
+    clear_size_cache()
     yield
     reset_pose_tracking()
+    clear_rest_cache()
+    clear_size_cache()
 
 
 # ── fake（模拟 jsonimport 构建后的 Blender 对象）───────────────────
@@ -208,6 +213,77 @@ def test_size_origin_from_verts_roundtrip():
             f"size {size} != {c['size']}"
         assert all(abs(origin[i] - c["origin"][i]) < 1e-6 for i in range(3)), \
             f"origin {origin} != {c['origin']}"
+
+
+# ── 懒算缓存（2026-08-23 BL 稳定性）───────────────────────────────
+
+
+def test_rest_cache_reuses_identical_and_misses_on_change():
+    """rest 缓存：内容不变复用（共享基准），rest 矩阵变化自动 miss。
+
+    2026-08-23 BL 稳定性：_collect_bone_rest 是几何/pose/动画公共大头，
+    内容指纹一致时跳过全量重算；bones 列表每次重建（调用方会 append）。
+    """
+    from blender_addon import serialize_mc as smc
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 15, 0]})
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 15, 0]}}})
+    sb = arm.get("blockblend_bb_bones")
+    o1 = smc._collect_bone_rest(arm, sb, True)
+    # 同一内容第二次 → 命中缓存（同一 rest dict 对象），bones 列表重建
+    o2 = smc._collect_bone_rest(arm, sb, True)
+    assert o2[1] is o1[1], "内容未变必须命中缓存（共享基准 dict）"
+    assert o2[0] is not o1[0], "bones 列表必须每次重建（调用方 append）"
+    # rest 矩阵变化（Edit Mode 移动骨骼）→ key 变 → 重算
+    arm2 = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=np.eye(4))],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 15, 0]}}})
+    o3 = smc._collect_bone_rest(arm2, arm2.get("blockblend_bb_bones"), True)
+    assert o3[1] is not o1[1], "rest 矩阵变化必须 miss"
+    # head 变化同样 miss（几何 pivot 反推依赖 head）
+    arm3 = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=(1.0, 2.0, 3.0), matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 15, 0]}}})
+    o4 = smc._collect_bone_rest(arm3, arm3.get("blockblend_bb_bones"), True)
+    assert o4[1] is not o1[1], "head 变化必须 miss"
+
+
+def test_size_cache_hit_until_mesh_clear():
+    """几何 size 缓存：内容不变命中；顶点编辑需 clear_size_cache 才重算
+    （真实 Blender 由 watcher 在 MESH depsgraph 事件时清空，与 UV 缓存同
+    契约）；obj 级变化（缩放）进 key 自动 miss。
+
+    2026-08-23 BL 稳定性：verts 导入后静态，命中跳过 8 verts 读取 + numpy
+    min/max（937 cube 每事件 ≈10ms → ≈1ms）。key 不含 verts 内容（读 verts
+    会吃掉缓存收益），顶点编辑的失效完全依赖 MESH 事件清缓存。
+    """
+    c = {"origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
+         "rotation": [0, 0, 0], "inflate": 0.0, "uv": None,
+         "texture_size": None}
+    loc, e, verts = _build_cube(c)
+    arm = _FakeArm([_FakeBone("Arm")], stored={"blockblend_bb_bones": {
+        "Arm": {"pivot": [0, 0, 0], "rotation": [0, 0, 0]}}})
+    cube = _FakeCube("Hand", "Arm", dict(c), loc, e, verts)
+    out1 = serialize_mc_scene(_scene(arm, [cube]), 16.0)
+    assert out1["cubes"][0]["size"] == [4.0, 4.0, 4.0]
+    # 顶点编辑（min-x 角拉伸 −0.5 BL = 8 BB 单位）→ key 不含 verts → 命中
+    # 旧值；真实 Blender 的 MESH 事件已清缓存，这里显式清验证重算正确
+    min_idx = min(range(8), key=lambda i: verts[i][0])
+    cube.data.vertices[min_idx].co = (verts[min_idx][0] - 0.5,
+                                      verts[min_idx][1], verts[min_idx][2])
+    out2 = serialize_mc_scene(_scene(arm, [cube]), 16.0)
+    assert out2["cubes"][0]["size"][0] == 4.0, "key 不含 verts → 命中旧值"
+    clear_size_cache()
+    out3 = serialize_mc_scene(_scene(arm, [cube]), 16.0)
+    assert out3["cubes"][0]["size"][0] == 12.0, "清缓存后重算反映顶点变化"
+    # obj 级变化（缩放）→ key 变 → 自动重算（无需 clear）
+    cube.scale = (1.0, 2.0, 1.0)
+    out4 = serialize_mc_scene(_scene(arm, [cube]), 16.0)
+    assert out4["cubes"][0]["size"][2] == 8.0, "缩放进 key，自动 miss"
 
 
 def test_mat_to_euler_xzy_numpy_matches_mathutils_semantics():

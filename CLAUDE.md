@@ -42,6 +42,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 ### serialize_mc 编辑检测（BL→BB 现役）
 - 从 Blender 当前状态反推 BB 值（不再只读 jsonimport 存值）：`obj.location`（BONE 空间，相对 bone head）→ cube pivot（`(−x·16,z·16,y·16)` 相对 bone）；`obj.rotation_euler` → cube rotation（`(−deg X,deg Z,deg Y)`，依赖 cube `rotation_mode='XZY'`，非 XZY 回退存值）；8 顶点×obj.scale → size/origin（每轴 −2·inflate，负号沿用存值）；`bone.head_local` → bone pivot（绝对模型坐标）；**bone rotation = 父矩阵逆左乘（`M_parent⁻¹ @ M_self`）的 'XZY' 欧拉**——BB 端 bone rotation 是**相对父的局部**，用世界 `matrix_local` 反推会让父转 θ、子继承 θ 又被写 θ → 父子叠加持续弯曲。
 - **bone 数据源：Edit Mode 读 edit_bones**（Edit Mode 编辑未提交 data bones → 读旧值 → 指纹不变 → 编辑无效）。经 `_bones_of`/`_head`/`_matrix` 兼容两者。
+- **serialize_mc 懒算缓存（2026-08-23 BL 稳定性）**：① `_collect_bone_rest` 单槽内容指纹缓存（`_rest_cache_key_of`：key = bone 集 + matrix/head 值 + 存值 id/pivot/rotation + centered_grid，任何 rest/结构变化自动 miss，Edit Mode 编辑天然失效；命中共享 dict 基准，**bones 列表每次重建**——调用方 append，共享会重复）。② 几何 size/center 缓存（key = data id + name + scale + sign + inflate，**不含 verts 内容访问**——读 verts 会吃掉缓存收益；顶点编辑由 watcher 在 MESH depsgraph 事件 `clear_size_cache` 兜底，与 UV 缓存同契约；center 与 pivot 解耦 `c_model = origin − pivot + size/2`，location 变化只重算 origin 不重读 verts）。热路径 verts 读取 0 次（计数代理验证）；README 实测 937 cube 单次序列化 ≈11ms 中 8 verts 读取 + numpy 是主要分量，命中消除。清空点：MESH 事件 / 场景切换（`_serialize`）/ `stop` / `unregister`。改缓存 key 或失效点必须保持「顶点编辑靠 MESH 事件、obj 级变化进 key」的分工。
 
 ### cube 同步（BL→BB / applier）
 - **复用重建比几何签名不比 dims**（`_cube_geom_sig` = origin/size/pivot/UV 面矩形/旋转/纹理的 str）。BB 移动盒子只改 from/to，dims 不变 → 漏重建。UV/纹理变化同样触发。ID 属性禁嵌套 tuple，签名存 str。
@@ -62,6 +63,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **pose 预览（F3.10）**：BL Pose Mode 不插帧 → `POST /pose` → BB 动画模式**纯预览**（不落 keyframe），播放头跟随 BL 当前帧。钩子挂全局 **`render_frame`** 事件（不是 patch displayFrame——只作用于有 animator 的 bone；也不是 Animator.preview——只在播放时调用）。pose 矩阵从 **evaluated depsgraph** 读（`dg.id_eval_get(arm)`，`dg.objects.get` 不可靠回退未求值 pose → 操作全 0）。
 - **帧变化同步当前帧姿态（2026-08-24，F3.10 扩展）**：拖时间轴/播放（`frame_set`）**不触发 depsgraph** → 只同步操作骨骼时 BB 停在旧帧姿态。`watcher` 注册 `frame_change_post` handler（`_on_frame_change`）：帧变化时若动画模式（POSE→animate）**节流**（50ms，`_FRAME_POSE_MIN_INTERVAL`）发送当前帧姿态（BB 播放头跟随）。**节流而非防抖**：播放中每帧触发，防抖会等播放结束才发（播放中不跟随）。操作骨骼（`_on_pose_timer` 防抖）与帧变化（handler 节流）共用 `_send_pose_preview`（序列化 + 内容指纹幂等 + POST）。register/unregister 对称挂卸。
 - **pose 零值判定用相对 rest 的 1e-6 阈值**（float32 噪声 ~1e-7，1e-9 会把噪声当变化 → 空场景每 50ms 刷屏）。配套三层防刷屏：纯 pose 事件不进主同步 + 内容指纹幂等 + 同 fp 回声日志去重。
+- **pose 发送走常驻 worker + 最新值合并（2026-08-23 BL 稳定性）**：原每发一线程（`threading.Thread`），高频拖骨 + BB 响应慢（POST 超时 3s）时线程无界堆积。现 `watcher._ensure_pose_worker/_queue_pose/_pose_worker_once`：单一 daemon 线程消费 `_pose_pending`（在途时**覆盖为最新**，pose 是状态流不是事件流，丢中间帧语义正确）；指纹去重仍在 timer 回调（`_last_pose_fp`），相同内容不入队。`stop()`/`unregister()` → `_stop_pose_worker()` 停线程 + 清 pending。
 - **BB 端动画快照读 `animator.rotation` 单数**（不是 `rotations`，否则 extractChannel(undefined) → rotation 通道恒空 → 拉取动画只剩 position/scale）。测试 mock 属性名必须对齐真实 Blockbench。
 - **增量同步不删动画**：旧 action 差集删除只在全量执行；增量删动画走 `payload.deleted`。否则一次几何增量清掉全部动画。
 - **增量动画 bone 查找回退场景**：增量 bones 只含变化对象，动画全量序列化 → `_apply_animations` bone_objs miss 时回退 `_find_by_id`（全量不回退，避免命中删除竞态旧对象）。
@@ -109,10 +111,22 @@ mcimport/coord 已同步，round-trip 恒等保持。
 ## 常用命令
 
 ```bash
-.venv/bin/python -m pytest tests/                     # Python（359 通过/3 跳过，importer 用例需 bpy）
-cd blockbench_plugin && node --test --experimental-strip-types *.test.ts   # TS（95，无需 Blockbench）
-cd blockbench_plugin && node build.mjs                # 构建插件 → dist/blockblend.js
-node --experimental-strip-types blockbench_plugin/e2e_harness.mjs  # 跨语言联调（无需 GUI）
+# Python 测试（当前 371 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
+# 需要 Python ≥ 3.10（代码用 `X | None` 语法；本机系统 python3.9 跑不了）。
+# 本机用 Blender 自带解释器（实测可用）：
+#   /Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13 -m pytest tests/
+
+# TS 测试（95 个，无需 Blockbench；index.test 已改为验证「禁用自动推送」）
+cd blockbench_plugin && node --test --experimental-strip-types *.test.ts
+
+# 构建 Blockbench 插件 → dist/blockblend.js
+cd blockbench_plugin && node build.mjs
+
+# Blender add-on 无需打包：把 blender_addon/ 链接到 Blender addons 目录
+#（或 VSCode 扩展开发模式），改完在 Blender 里刷新即可
+
+# 跨语言联调（无需 GUI）
+node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 ```
 
 需要 Python ≥ 3.10（`X | None` 语法）。macOS 无独立新版 Python 时用 Blender 自带解释器：
@@ -139,11 +153,10 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs  # 跨语言�
 | 分域权威 spec（四期，已废弃） | `docs/specs/2026-08-04-blockblend-bb-model-authority.md` |
 | 双向同步 spec（四期 v2；2026-08-18 起架构已改，见本文件同步架构段） | `docs/specs/2026-08-04-blockblend-bidirectional-sync.md` |
 | 实现踩过的坑（改前必看） | spec §13（一期）/ 动画 spec §5-§6（二期） |
-| **功能设计总览（含待迁移/待做/协议扩展）** | `docs/specs/2026-08-23-blockblend-features.md` |
-| 安装与使用 / 验证状态 | `README.md` |
-| 任务拆分历史 | `docs/plans/2026-07-30-blockblend.md` |
-| 一期缺口优化（稳定 id / 自动重试 / 错误诊断） | `docs/plans/2026-08-01-blockblend-phase1-gaps.md` |
-| **Blockbench 源码原理与算法（改同步前必看）** | `docs/blockbench/README.md`（索引）→ 01 数据模型 / 02 坐标 / 03 动画 / 04 UV / 05 纹理 / 06 文件格式 / 07 预览 / 08 网格 / 09 编辑基础设施 |
+| **功能设计总览（依据源码原理文档，含待迁移/待做/协议扩展）** | `docs/specs/2026-08-23-blockblend-features.md` |
+| 安装与使用 | `README.md` |
+| 任务拆分历史 | `docs/plans/2026-07-30-blockblend.md`（已执行，顶部有差异说明） |
+| **Blockbench 源码原理与算法文档（改同步前必看）** | `docs/blockbench/README.md`（索引）→ 01 数据模型 / 02 坐标变换 / 03 动画 / 04 UV / 05 纹理 / 06 文件格式 / 07 预览 / 08 网格 / 09 编辑基础设施 |
 
 ## 已完成范围
 

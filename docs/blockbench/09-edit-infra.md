@@ -76,7 +76,7 @@ UndoSystem {
 - `sendEdit(entry)`：`{before: omitKeys(entry.before,['aspects']), post: omitKeys(entry.post,['aspects']), save_history, action, time}`，JSON 序列化后 `sendAll('edit', ...)`。
 - `processData`：`'edit'` → `Undo.remoteEdit`；`'init_model'` → `Codecs.project.parse`；`'command'` → undo/redo/quit_session。
 
-> **对同步**：nautilus 不需要 PeerJS，但可以借鉴"把 before/post 快照序列化为最小传输单元"的思路——不过 nautilus 采用全量快照 + 按 id diff，更简单直接。
+> **对同步**：BlockBlend 不需要 PeerJS，但可以借鉴"把 before/post 快照序列化为最小传输单元"的思路——不过 BlockBlend 采用全量快照 + 按 id diff，更简单直接。
 
 ## 4. Property 系统（js/util/property.ts）
 
@@ -138,9 +138,9 @@ target = Group.first_selected || Outliner.selected[0] || 'root'
 
 ## 9. 同步语义要点
 
-1. **Undo 快照 = 同步单元**：`Undo.finishEdit` 之后的 entry（before/post）可序列化为最小同步单元（EditSession 已示范）。nautilus 用全量快照 + 按 id diff 更简单。
+1. **Undo 快照 = 同步单元**：`Undo.finishEdit` 之后的 entry（before/post）可序列化为最小同步单元（EditSession 已示范）。BlockBlend 用全量快照 + 按 id diff 更简单。
 2. **事件桥接**：在 `Blockbench.dispatchEvent('finished_edit', {aspects, message})` 挂监听可拦截编辑流；`aspects.elements/groups` 给出受影响对象集合。
 3. **树变化走 Outliner.toJSON/loadJSON**：层级变化（拖拽/重排/重父级）一律用 uuid 引用树，避免自己遍历 children 造成不一致。
-4. **reparent 补偿**：`moveOutlinerSelectionTo(adjust_position)` 用矩阵/四元数反解补偿本地坐标保持世界姿态——同步 reparent 必须复刻（nautilus 已用标准 parent + 矩阵烘焙对应）。
+4. **reparent 补偿**：`moveOutlinerSelectionTo(adjust_position)` 用矩阵/四元数反解补偿本地坐标保持世界姿态——同步 reparent 必须复刻（BlockBlend 已用标准 parent + 矩阵烘焙对应）。
 5. **Property 驱动序列化**：字段清单 = 类型 properties 表；`copy_value:false` 的字段在复制时重置（同步时注意这类字段不应随对象复制传播）。
-6. **uuid 是唯一稳定锚点**：所有同步（Undo 差分、outliner 树、动画 animators、贴图引用、Group 层级）都以 uuid 关联。nautilus 用 `blockblend_id` 持久化跨会话稳定 id。
+6. **uuid 是唯一稳定锚点**：所有同步（Undo 差分、outliner 树、动画 animators、贴图引用、Group 层级）都以 uuid 关联。BlockBlend 用 `blockblend_id` 持久化跨会话稳定 id。

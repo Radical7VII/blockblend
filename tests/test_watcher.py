@@ -1080,29 +1080,20 @@ def test_timer_callback_echo_log_deduped(fake_bpy):
 
 
 def test_pose_timer_skips_identical_payload(fake_bpy):
-    """pose 内容与上次发送一致 → 不重发 POST（空场景事件循环不刷屏）。
+    """pose 内容与上次发送一致 → 不入队（空场景事件循环不刷屏）。
 
     2026-08-23：静止 armature 的 ARMATURE 事件持续触发，序列化结果每次
     相同——内容指纹不变就跳过（与主同步 _last_acked_fp 回声判定同构）。
+    2026-08-23 改：发送从每发一线程改为常驻 worker 入队（_queue_pose），
+    指纹去重仍在 timer 回调——相同内容只入队一次。
     """
     from blender_addon import watcher
     watcher._last_pose_fp = None
-    sent = []
-    fake_client = mock.MagicMock()
-    fake_client.post_pose = lambda pose: sent.append(pose) or (True, "")
-
-    class FakeThread:
-        def __init__(self, target=None, daemon=None, args=()):
-            self.target = target
-
-        def start(self):
-            self.target()  # 同步执行线程体（post_pose 被 mock）
-
+    queued = []
     scene = mock.MagicMock()
     scene.blockblend_enabled = True
     watcher.bpy.context.scene = scene
     watcher._suspend_depth = 0
-    from blender_addon.client import SyncClient
     pose = {"frame": 1.0, "time": 0.0, "armature": "Armature",
             "bones": {"b1": {"rotation": [0, 0, 0], "position": [1.0, 0, 0],
                              "scale": [1, 1, 1]}}}
@@ -1111,17 +1102,16 @@ def test_pose_timer_skips_identical_payload(fake_bpy):
                        return_value=pose), \
             mock.patch.object(watcher, "payload_fingerprint",
                               return_value="fp-pose"), \
-            mock.patch.object(watcher, "_port", return_value=1234), \
             mock.patch.object(watcher, "_scale", return_value=16.0), \
-            mock.patch.object(watcher.threading, "Thread", FakeThread), \
-            mock.patch.object(SyncClient, "shared",
-                              return_value=fake_client):
+            mock.patch.object(watcher, "_ensure_pose_worker"), \
+            mock.patch.object(watcher, "_queue_pose",
+                              side_effect=lambda p: queued.append(p)):
         watcher._pose_dirty = True
         watcher._on_pose_timer()
-        # 再触发一次（内容不变）→ 必须跳过
+        # 再触发一次（内容不变）→ 必须跳过入队
         watcher._pose_dirty = True
         watcher._on_pose_timer()
-    assert len(sent) == 1, f"相同 pose 内容只发一次: {sent}"
+    assert len(queued) == 1, f"相同 pose 内容只入队一次: {queued}"
     watcher._last_pose_fp = None
 
 
@@ -1139,16 +1129,7 @@ def test_frame_change_sends_current_pose(fake_bpy):
     from blender_addon import watcher
     watcher._last_frame_pose_time = 0.0
     watcher._last_pose_fp = None
-    sent = []
-    fake_client = mock.MagicMock()
-    fake_client.post_pose = lambda pose: sent.append(pose) or (True, "")
-
-    class FakeThread:
-        def __init__(self, target=None, daemon=None, args=()):
-            self.target = target
-        def start(self):
-            self.target()
-
+    queued = []
     scene = mock.MagicMock()
     scene.blockblend_enabled = True
     watcher.bpy.context.scene = scene
@@ -1160,17 +1141,16 @@ def test_frame_change_sends_current_pose(fake_bpy):
                        return_value=pose), \
             mock.patch.object(watcher, "payload_fingerprint",
                               return_value="fp-pose"), \
-            mock.patch.object(watcher, "_port", return_value=1234), \
+            mock.patch.object(watcher, "_ensure_pose_worker"), \
+            mock.patch.object(watcher, "_queue_pose",
+                              side_effect=lambda p: queued.append(p)), \
             mock.patch.object(watcher, "_scale", return_value=16.0), \
-            mock.patch.object(watcher.threading, "Thread", FakeThread), \
             mock.patch.object(watcher, "_suspend_depth", 0), \
-            mock.patch.object(watcher, "time") as fake_time, \
-            mock.patch("blender_addon.client.SyncClient.shared",
-                       return_value=fake_client):
+            mock.patch.object(watcher, "time") as fake_time:
         fake_time.time.return_value = 1.0
         watcher._on_frame_change(scene)
-    assert len(sent) == 1, "帧变化必须发送当前帧姿态"
-    assert sent[0]["frame"] == 24.0
+    assert len(queued) == 1, "帧变化必须入队当前帧姿态"
+    assert queued[0]["frame"] == 24.0
     watcher._last_pose_fp = None
     watcher._last_frame_pose_time = 0.0
 
@@ -1180,16 +1160,7 @@ def test_frame_change_throttled(fake_bpy):
     from blender_addon import watcher
     watcher._last_frame_pose_time = 0.0
     watcher._last_pose_fp = None
-    sent = []
-    fake_client = mock.MagicMock()
-    fake_client.post_pose = lambda pose: sent.append(pose) or (True, "")
-
-    class FakeThread:
-        def __init__(self, target=None, daemon=None, args=()):
-            self.target = target
-        def start(self):
-            self.target()
-
+    queued = []
     scene = mock.MagicMock()
     scene.blockblend_enabled = True
     watcher.bpy.context.scene = scene
@@ -1199,20 +1170,19 @@ def test_frame_change_throttled(fake_bpy):
                        return_value=pose), \
             mock.patch.object(watcher, "payload_fingerprint",
                               side_effect=["fp1", "fp2"]), \
-            mock.patch.object(watcher, "_port", return_value=1234), \
+            mock.patch.object(watcher, "_ensure_pose_worker"), \
+            mock.patch.object(watcher, "_queue_pose",
+                              side_effect=lambda p: queued.append(p)), \
             mock.patch.object(watcher, "_scale", return_value=16.0), \
-            mock.patch.object(watcher.threading, "Thread", FakeThread), \
             mock.patch.object(watcher, "_suspend_depth", 0), \
-            mock.patch.object(watcher, "time") as fake_time, \
-            mock.patch("blender_addon.client.SyncClient.shared",
-                       return_value=fake_client):
+            mock.patch.object(watcher, "time") as fake_time:
         # t=1.0 发（距 0 是 1.0s ≥ 50ms）；t=1.02 跳过（距 1.0 是 20ms）；
         # t=1.06 发（距 1.0 是 60ms ≥ 50ms）
         fake_time.time.side_effect = [1.0, 1.02, 1.06]
         watcher._on_frame_change(scene)
         watcher._on_frame_change(scene)
         watcher._on_frame_change(scene)
-    assert len(sent) == 2, f"节流应只发 2 次（中间 20ms 跳过）: {sent}"
+    assert len(queued) == 2, f"节流应只入队 2 次（中间 20ms 跳过）: {queued}"
     watcher._last_pose_fp = None
     watcher._last_frame_pose_time = 0.0
 
@@ -1363,6 +1333,39 @@ def test_register_unregister_manage_frame_poll(fake_bpy):
         watcher.unregister()
     unreg.assert_any_call(fp_timer), "unregister 必须停止帧轮询"
     assert watcher._frame_poll_timer is None
+
+def test_pose_worker_sends_and_coalesces_latest(fake_bpy):
+    """pose worker：串行发送 + 最新值合并（在途覆盖 pending，状态流丢帧）。
+
+    2026-08-23 BL 稳定性：原每发一线程在高频操作下堆积，BB 响应慢时
+    （POST 超时 3s）线程数无界增长。worker 单一 daemon 线程，pending 只
+    保留最新 pose——中间帧丢弃语义正确（pose 是状态流不是事件流）。
+    """
+    from blender_addon import watcher
+    from blender_addon.client import SyncClient
+    watcher._pose_pending = None
+    watcher._pose_stop = False
+    sent = []
+    fake_client = mock.MagicMock()
+    fake_client.post_pose = lambda pose: sent.append(pose) or (True, "")
+    pose_a = {"frame": 1.0, "armature": "a", "bones": {"b1": {}}}
+    pose_b = {"frame": 2.0, "armature": "a", "bones": {"b1": {}}}
+    pose_c = {"frame": 3.0, "armature": "a", "bones": {"b1": {}}}
+    with mock.patch.object(SyncClient, "shared",
+                           return_value=fake_client), \
+            mock.patch.object(watcher, "_port", return_value=1234):
+        # 入队 A → worker 消费并发送
+        watcher._queue_pose(pose_a)
+        assert watcher._pose_worker_once() is True
+        assert sent == [pose_a]
+        # worker 忙时连入 B、C → pending 覆盖为最新（丢中间帧 B）
+        watcher._queue_pose(pose_b)
+        watcher._queue_pose(pose_c)
+        assert watcher._pose_pending is pose_c, "在途期间必须只保留最新"
+        assert watcher._pose_worker_once() is True
+        assert sent == [pose_a, pose_c], f"中间帧必须丢弃: {sent}"
+    watcher._pose_pending = None
+    watcher._pose_stop = False
 
 
 def test_serialize_passes_anim_dirty_and_clears(fake_bpy):

@@ -175,7 +175,7 @@
 1. **坐标系**：Blockbench Y-up，本地坐标（相对 origin），像素单位；Blender 需 Y↔Z 交换 + 缩放。
 2. **索引网格 + 单一 UV**：一个几何顶点在所有相邻面 UV 相同。Blender 有 UV seam 时导出必须**拆顶点**；反向从 BB 导出天然无 seam。
 3. **UV 轴翻转**：BB UV 原点左上 v 向下；three.js/Blender 原点左下 v 向上。`updateUV` 写 `1-v`，OBJ 导入也 `(1-vt[1])`。同步需翻转 V 并注意纹理高度分母。
-4. **顶点/面 key 是随机串**：vkey=bbuid(4)、fkey=bbuid(8)。同步不能依赖 key 数值含义，必须按坐标/拓扑重映射（nautilus 用稳定 id + 几何指纹）。
+4. **顶点/面 key 是随机串**：vkey=bbuid(4)、fkey=bbuid(8)。同步不能依赖 key 数值含义，必须按坐标/拓扑重映射（BlockBlend 用稳定 id + 几何指纹）。
 5. **保存时面顶点重排**：`getSaveCopy` 调 `getSortedVertices()`，bbmodel 里 faces[].vertices 是凸序；读取以 vkey 关联而非下标。
 6. **权重键带 mesh.uuid 前缀**：`mesh.uuid[:6] + ':' + vkey`；导出取前 4 骨骼归一化。
 7. **seams**（'join'|'divide'）只影响 UV 展开/缝合，不改几何拓扑。

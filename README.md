@@ -116,7 +116,9 @@ cube 导入/同步修复（2026-08-18/19）：① **单部件增量推送**（38
 
 收尾与手动同步（2026-08-22）：① **cube 反推偏移修复**——jsonimport 的 keep-transform + head−tail 校正会在 cube 的 BONE 空间 location 残留 −tail（恒 0.3，与骨旋转轴无关），serialize_mc 反推 pivot 前补回 `BONE_TAIL_LENGTH`（否则推回 BB 的 pivot/origin 整体偏 −4.8px；真实 Blender 五种旋转 + 嵌套 + 镜像 + inflate 实测全等）。② **移除「检查模型」**（像素不对齐是正常现象非错误，其余提示价值低；`snap_value` 迁入 coord.py，「吸附像素网格」保留）。③ **「推送到 Blockbench」手动按钮**——`watcher.sync_now(manual=True)` 全量整包推送，不等防抖、不依赖同步开关（`_update_ui` 的 enabled 门对 manual 放行，失败不静默）。④ **模式跟随**——BL 进 Pose Mode → BB 切动画模式、回 Object 切编辑模式（0.25s 轮询 + `POST /mode` 控制消息，BB 端 `Modes.options[id].select()`）。自动化测试：Python 310 通过/3 跳过 + TypeScript 89 全过；headless 真机 round-trip 0 差异、手动推送与模式切换端到端通过。
 
-动画模式操作同步修复链（2026-08-23，用户真机逐项验证）：**F3.10 pose 预览全链路**——BL Pose Mode 移动/旋转骨骼（不插帧）→ BB 动画模式实时预览、按 I 插帧落 keyframe、播放头跟随 BL 当前帧。五处真机修复：① 父空间 position delta（绝对 head 差把父旋转位移当子移动 → 转父骨子 cube 飘移）；② evaluated depsgraph 改用 `id_eval_get`（`dg.objects.get` 不可靠 → 操作全 0）；③ Edit Mode 读 edit_bones（Edit Mode 编辑未提交 data bones → 编辑模式操作无效）；④ keep-transform 校正改 BONE 空间 location（世界平移在带 X/Z 旋转父下有 R 依赖误差 → 肩膀偏移）；⑤ 归零跟踪（ESC/复位发归零值 → BB 恢复 rest）。**空场景防刷屏（2026-08-23）**：evaluated pose 的 float32 噪声（~1e-7）被 1e-9 阈值当「变化」→ BL 无内容时每个 ARMATURE 事件都发一次噪声 pose 预览 + 主同步回声刷屏——`_pose_delta_zero` 改相对 rest 的 1e-6 阈值，纯 pose 事件不进主同步，pose 预览内容指纹幂等，同 fp 回声日志去重。自动化测试：Python 342 通过/3 跳过 + TypeScript 95 全过；真机 6 组旋转反推 pivot 精确（X/Y/Z 30°/15°）。
+动画模式操作同步修复链（2026-08-23，用户真机逐项验证）：**F3.10 pose 预览全链路**——BL Pose Mode 移动/旋转骨骼（不插帧）→ BB 动画模式实时预览、按 I 插帧落 keyframe、播放头跟随 BL 当前帧。五处真机修复：① 父空间 position delta（绝对 head 差把父旋转位移当子移动 → 转父骨子 cube 飘移）；② evaluated depsgraph 改用 `id_eval_get`（`dg.objects.get` 不可靠 → 操作全 0）；③ Edit Mode 读 edit_bones（Edit Mode 编辑未提交 data bones → 编辑模式操作无效）；④ keep-transform 校正改 BONE 空间 location（世界平移在带 X/Z 旋转父下有 R 依赖误差 → 肩膀偏移）；⑤ 归零跟踪（ESC/复位发归零值 → BB 恢复 rest）。**空场景防刷屏（2026-08-23）**：evaluated pose 的 float32 噪声（~1e-7）被 1e-9 阈值当「变化」→ BL 无内容时每个 ARMATURE 事件都发一次噪声 pose 预览 + 主同步回声刷屏——`_pose_delta_zero` 改相对 rest 的 1e-6 阈值，纯 pose 事件不进主同步，pose 预览内容指纹幂等，同 fp 回声日志去重。自动化测试：Python 343 通过/3 跳过 + TypeScript 95 全过；真机 6 组旋转反推 pivot 精确（X/Y/Z 30°/15°）。
+
+BL 侧稳定性（2026-08-23，用户决策「BL 性能稳定优先，BB 无所谓」）：**① pose 发送改常驻 worker + 最新值合并**——原每发一线程，高频拖骨 + BB 响应慢时线程无界堆积；现单一 daemon 线程消费 `_pose_pending`（在途覆盖为最新，pose 是状态流，丢中间帧语义正确），指纹去重仍在 timer 回调。**② `_collect_bone_rest` 单槽内容指纹缓存**——key 含 bone 集 + matrix/head 值 + 存值 + centered_grid，任何 rest/结构变化自动 miss（Edit Mode 编辑天然失效）；命中共享 dict 基准、bones 列表每次重建。**③ 几何 size/center 缓存**——key = data id + name + scale + sign + inflate（**不含 verts 内容访问**，读 verts 会吃掉收益），顶点编辑由 watcher 在 MESH depsgraph 事件清缓存兜底（与 UV 缓存同契约），center 与 pivot 解耦（location 变化只重算 origin）；热路径 verts 读取 0 次（计数代理验证）——README 实测 937 cube 单次序列化 ≈11ms 中，8 verts 读取 + numpy 是主要分量，命中后消除。清空点：MESH 事件 / 场景切换 / stop / unregister。**BB 侧零改动**（keep-alive/索引缓存/throttle 未做——用户不要求）。自动化测试：Python 346 通过/3 跳过 + TypeScript 95 全过。
 
 ## 已知限制
 
@@ -162,7 +164,7 @@ blockblend/
 │   ├── server.ts         # net TCP + 极简 HTTP
 │   ├── applier.ts        # 应用 diff 到 Blockbench
 │   ├── snapshot.ts       # 工程序列化 + 轻量指纹 + 静默窗口判定
-│   ├── index.ts          # BBPlugin.register 入口（变化检测推送 BB → BL）
+│   ├── index.ts          # BBPlugin.register 入口（server 路由 + apply；2026-08-18 起不再自动推送）
 │   └── build.mjs
 ├── protocol/schema.json  # 协议 JSON Schema
 ├── tests/                # Python 单测
@@ -189,7 +191,7 @@ node --test --experimental-strip-types *.test.ts
 node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 
 # 终端 2：用 Python client 打它。需 Python ≥ 3.10（serializer 用 `X | None`；
-# 仓库 .venv 是 3.9 跑不了，用 Blender 自带解释器）。构造 payload 的参考
+# 本机系统 python3.9 跑不了，用 Blender 自带解释器）。构造 payload 的参考
 # 见 tests/test_client.py::test_post_payload_reaches_server。
 /Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13 - <<'PY'
 import json, urllib.request
@@ -211,7 +213,6 @@ PY
 - [双向同步 spec（四期 v2：操作完成粒度、后改者赢）](docs/specs/2026-08-04-blockblend-bidirectional-sync.md)
 - [功能设计总览（依据 `docs/blockbench/` 源码原理文档：全功能域现状/待迁移/待做 + 协议扩展 + 分期路线）](docs/specs/2026-08-23-blockblend-features.md)
 - [实现计划](docs/plans/2026-07-30-blockblend.md)
-- [二期动画实现计划](docs/plans/2026-08-01-blockblend-animation-sync.md)
 - [Blockbench 源码原理与算法文档（改同步前必看）](docs/blockbench/README.md)（01 数据模型 / 02 坐标变换 / 03 动画 / 04 UV / 05 纹理 / 06 文件格式 / 07 预览 / 08 网格 / 09 编辑基础设施）
 
 ## 后续路线

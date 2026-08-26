@@ -51,7 +51,7 @@ from[i] = center[i] - (halfSize[i] + inflate) * stretch[i]
 to[i]   = center[i] + (halfSize[i] + inflate) * stretch[i]
 ```
 
-即 **inflate（膨胀）和 stretch（拉伸）都是绕立方体几何中心对称作用**。`stretch` 不写进导出数据（仅 `isStretched()` 时 `getSaveCopy` 才写），但影响实际渲染几何——同步工具需在读取时把 stretch/inflate 折算进有效尺寸（nautilus 的 `adjustFromAndToForInflateAndStretch` 同式）。
+即 **inflate（膨胀）和 stretch（拉伸）都是绕立方体几何中心对称作用**。`stretch` 不写进导出数据（仅 `isStretched()` 时 `getSaveCopy` 才写），但影响实际渲染几何——同步工具需在读取时把 stretch/inflate 折算进有效尺寸（BlockBlend 的 `adjustFromAndToForInflateAndStretch` 同式）。
 
 ### 2.3 Cube 的 preview_controller（cube.js:1127 起）
 
@@ -79,7 +79,7 @@ if (Format.bone_rig && parent instanceof OutlinerNode && parent.getTypeBehavior(
 mesh.updateMatrixWorld()
 ```
 
-**关键**：blockbench 内部对 `use_absolute_position` 的元素（Cube 有该 behavior），mesh.position = 自身 origin − 父 origin（绝对定位）；非 absolute 元素则 position = 自身 origin（本地定位）。同步时 Blender 用"标准 parent"（location = 父局部差）能对应这套语义（nautilus 实测结论）。
+**关键**：blockbench 内部对 `use_absolute_position` 的元素（Cube 有该 behavior），mesh.position = 自身 origin − 父 origin（绝对定位）；非 absolute 元素则 position = 自身 origin（本地定位）。同步时 Blender 用"标准 parent"（location = 父局部差）能对应这套语义（BlockBlend 实测结论）。
 
 ### 3.1 cube 世界矩阵链
 
@@ -94,7 +94,7 @@ M_mesh  = T(origin) · R(rotation, order=Format.euler_order) · S(scale)
 
 ### 3.2 旋转顺序
 
-`Format.euler_order` 默认 `'ZYX'`（format.ts:704），`mesh.rotation.order = Format.euler_order`。**ZYX 意味着先绕 Z、再绕 Y、最后绕 X**（intrinsic）。Blender 的欧拉顺序与 Three.js 互为倒序（Blender 'XYZ' ≡ Three 'ZYX'）——nautilus 已实证并用了 `rotation_mode='XZY'` 对应。
+`Format.euler_order` 默认 `'ZYX'`（format.ts:704），`mesh.rotation.order = Format.euler_order`。**ZYX 意味着先绕 Z、再绕 Y、最后绕 X**（intrinsic）。Blender 的欧拉顺序与 Three.js 互为倒序（Blender 'XYZ' ≡ Three 'ZYX'）——BlockBlend 已实证并用了 `rotation_mode='XZY'` 对应。
 
 ## 4. 变换算法（js/modeling/transform.js）
 
@@ -130,7 +130,7 @@ M_mesh  = T(origin) · R(rotation, order=Format.euler_order) · S(scale)
 
 ### 4.4 roll（cube.js:411）—— 旋转 Cube 并保持几何
 
-`roll(axis, steps, origin)` 同时旋转 from/to（绕 origin 的旋转坐标变换 `rotateCoord`）、rotation 分量交换（`rotation[temp_i] = -rotation[i]; rotation[i] = temp_rot`）、UV 面旋转（`rotateUVFace`，每步 +90°）、box_uv 的 stretch 分量交换、per-face UV 的面间交换。**这是 Cube 旋转的完整实现**——同步时若只同步 rotation 而不动 from/to，几何会错位；nautilus 用 roll 同式处理。
+`roll(axis, steps, origin)` 同时旋转 from/to（绕 origin 的旋转坐标变换 `rotateCoord`）、rotation 分量交换（`rotation[temp_i] = -rotation[i]; rotation[i] = temp_rot`）、UV 面旋转（`rotateUVFace`，每步 +90°）、box_uv 的 stretch 分量交换、per-face UV 的面间交换。**这是 Cube 旋转的完整实现**——同步时若只同步 rotation 而不动 from/to，几何会错位；BlockBlend 用 roll 同式处理。
 
 ### 4.5 flip（镜像，cube.js:565 / transform.js mirrorSelected）
 
@@ -162,7 +162,7 @@ M_mesh  = T(origin) · R(rotation, order=Format.euler_order) · S(scale)
 - 结果取整到整数（`Math.round`）；
 - bone_rig 时 group 及其子递归。
 
-> 同步关注：ModelScaler 是「绕枢轴缩放 + 取整」；nautilus 从 Blender scale 推回时需用 `obj.dimensions`（含父缩放）同口径，避免父 empty 缩放重复套用。
+> 同步关注：ModelScaler 是「绕枢轴缩放 + 取整」；BlockBlend 从 Blender scale 推回时需用 `obj.dimensions`（含父缩放）同口径，避免父 empty 缩放重复套用。
 
 ## 6. 网格与像素网格吸附
 
@@ -198,7 +198,7 @@ Shift:     16 / clamp(settings.shift_size, 1, 4096)
 
 ## 8. 同步语义要点
 
-1. **轴约定**：Blockbench Y-up，Blender Z-up。同步做 Y↔Z 交换 + 翻号（nautilus 实测用 `[-x, z, y]` 位置、`(-rad(rx), rad(rz), rad(ry))` 旋转、rotation_mode='XZY'）。
+1. **轴约定**：Blockbench Y-up，Blender Z-up。同步做 Y↔Z 交换 + 翻号（BlockBlend 实测用 `[-x, z, y]` 位置、`(-rad(rx), rad(rz), rad(ry))` 旋转、rotation_mode='XZY'）。
 2. **枢轴/旋转**：Blockbench cube 的 `origin` 是旋转枢轴（= mesh.position），几何顶点存 `(from-origin)`。等价于 Blender"物体原点 = origin，网格顶点相对原点"。`rotation` 是**度**、欧拉顺序 `Format.euler_order`（默认 ZYX）。同步需显式用 ZYX（或转四元数避免顺序歧义）。
 3. **Java `rotate_cubes + rescale` 只是渲染补偿**，不写进导出数据；同步用 rotation 本身，忽略 rescale。
 4. **居中偏移**：`centered_grid=false`（Java）时导出 from/to 是"角点原点"坐标系（0..16），世界坐标里 `scene.position=(-block_size/2,0,-block_size/2)` 居中。导入 Blender 时建议直接以 from 为角点（或统一加 -8 偏移居中），全链路一致即可。`centered_grid=true` 无额外偏移。
