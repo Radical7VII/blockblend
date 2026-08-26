@@ -67,7 +67,6 @@ BL (add-on)                    BB (plugin)
 - **开启 / 停止**：BL→BB 实时同步开关。「开启」= 启动同步并立即推送一次全量快照，之后编辑完成后自动同步（BL → BB 80ms 静默，偏好可调）；已开启时再点「开启」= 手动对齐（重推一次）。「停止」= 取消排队推送与重试、不再响应场景变更（BL→BB 停止）；BB→BL 手动拉取不受影响；未开启时置灰。
 - **同步到 Blender / 推送到 Blockbench**：手动同步方向对。**同步到 Blender**：从 Blockbench 拉取整个工程导入进当前场景（每次新建一套对象，不查重；这是 BB→BL 的唯一通道，Blockbench 为权威源）。**与导入 JSON 共用同一套构建算法**（mcblend 原版：armature 骨骼 + keep-transform parenting、SPHERE bone、UV/材质）。**modal 分块导入（2026-08-21）**：网络拉取在后台线程、bpy 构建在主线程分块执行（每 tick 一块），导入期间视口/面板照常响应、状态栏显示进度、ESC 可取消（已建对象清理干净）、完成后整个导入为单步撤销。导入期间自动挂起 BL→BB 推送，不会把半成品场景推给 Blockbench。**推送到 Blockbench**：手动全量推送一次（2026-08-22 新增）——序列化当前场景全部 bone/cube 整包发送，BB 端按全量对账；**不等防抖、不依赖实时同步开关**（关闭状态也能推，结果见状态框）。
 - **导入 JSON 模型（File > Import > BlockBlend，2026-08-23 起不在 N 面板）**：从 .bbmodel / Bedrock geometry json 离线导入（不连 BB，不开启实时同步；若已开启先停止）。与「同步到 Blender」同为 modal 分块执行（UI 不卡死、ESC 取消、单步撤销）。
-- **时间模式**：动画 keyframe 时间映射——「帧号」= 相对 Blender 播放范围起点偏移（frame_start 映射到 Blockbench 帧 0，默认）；「时间换算」= 动画首帧归一化到 0。
 - **模式跟随（2026-08-22）**：Blender 进入 **Pose Mode** → Blockbench 自动切到**动画模式**；切回 Object/其它 → 切回**编辑模式**。常驻轻量轮询（每 0.25s），只在同步开启时生效；模式切换是控制消息（`POST /mode`），失败只记日志不重试（下次切换自动重发）。依赖新版 Blockbench 插件（含 `/mode` 路由；旧插件忽略）。
 - **状态框**：「已连接 / 未连接」+ 上次同步时间；失败时显示详细错误（HTTP 错误码 / 连接失败原因）；动画警告（如「N 个 mesh 动画未同步」）也在此显示。
 - **对象 ID 自动管理**：无需手动指定。mcblend 体系下每个对象按**名字哈希**生成稳定 id（`serialize_mc._stable_id`）；从 BB 拉取导入的对象沿用 payload 里的原始 id（存在 `blockblend_bb.id`），推回 BB 时 BB 端按 id 反查命中、不会复制。两端按 id 增删改，不会因重开文件产生重复节点。
@@ -129,7 +128,7 @@ BL 侧稳定性（2026-08-23，用户决策「BL 性能稳定优先，BB 无所�
 - **cube 镜像 UV（BB `mirror_uv`）随 BB→BL 保留**：拉取/导入时按 mirror 展开 UV（与 .bbmodel 的 `mirror_uv` 同源）；无纹理 cube 的显式 UV 也保留，与 JSON 导入一致。
 - **动画 BL→BB 双体系（2026-08-23 起）**：Empty 动画（旧体系）与 armature pose bone 动画（mcblend 体系）都推送；Bedrock 格式只有 bone 能动画，mesh 的动画被忽略并在面板提示（Blockbench 官方约束）。**BB→BL 拉取动画导入搁置（2026-08-24）**：实现已休眠，拉取暂不导入动画（拉取的 armature 模型不带动画，需在 Blender 重建）。
 - 动画只读活动 action（NLA 多轨道不展开）；共享 action 的多个 Empty 合并为一个 Blockbench Animation。**动画 id = `action.blockblend_id`**（首次序列化生成 uuid 写回，随 .blend 保存）——改名不删旧建新；反向按同一 id 复用 action。无引用的插件管理 action 在动画推送时自动清理（`prune_orphan_actions`）；用户自建 action（无 blockblend_id）不碰。
-- **动画 length 跟随 Blender 播放范围**（`(frame_end−frame_start)/fps`），不是 keyframe 覆盖范围；改 Blender 时间轴起止帧会触发重新同步。keyframe 时间相对播放范围起点偏移（帧 0 < frame_start 时 clamp 到 0）。
+- **动画 length 对齐 mcblend**（`(frame_end−1)/fps`），不是 keyframe 覆盖范围；改结束帧会触发重新同步。keyframe 时间 `time=(frame−1)/场景fps`（帧 1 = 0 秒；不必 24fps）。
 - Blender BEZIER 插值降级为 Blockbench catmullrom（视觉近似，非精确贝塞尔）。
 - 动画级 diff 整条重建：在 Blockbench 手动编辑的动画会被下次同步覆盖（后改者赢语义，与几何一致）。
 - **同步触发粒度（2026-08-18 起）**：**BL→BB 实时**——操作完成后同步（BL 防抖默认 80ms，偏好可调；不是拖拽过程实时）；**BB→BL 手动**——只在 Blender 点「同步到 Blender」时拉取。BB 端不再自动推送（finished_edit 等事件监听已移除）。**冲突仲裁 = 后改者赢**：快速交替编辑同一对象可能覆盖对方未推送的改动（无冲突提示）。不走 Undo 的修改（控制台/脚本直接改属性、纹理绘制位图）不触发 BL→BB（已知限制）。

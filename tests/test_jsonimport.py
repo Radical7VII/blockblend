@@ -200,12 +200,11 @@ def test_anim_scale_swap():
     assert back == [2.0, 3.0, 4.0]
 
 
-def test_anim_frame_of_modes():
-    """时间换算：frame 模式相对播放范围起点；normalized 无偏移。"""
+def test_anim_frame_of_seconds():
+    """秒 → 帧：mcblend 0s = 帧 1。"""
     scene = _FakeScene(fps=24, frame_start=10)
-    assert _anim_frame_of(scene, 0.0, 24.0, 'frame') == 10.0
-    assert _anim_frame_of(scene, 1.0, 24.0, 'frame') == 34.0
-    assert _anim_frame_of(scene, 1.0, 24.0, 'normalized') == 24.0
+    assert _anim_frame_of(scene, 0.0, 24.0) == 1.0
+    assert _anim_frame_of(scene, 1.0, 24.0) == 25.0
 
 
 # ── _anim_write_bone：fake armature/action ────────────────────────
@@ -344,7 +343,7 @@ def test_anim_write_bone_creates_fcurves():
                    "interpolation": "catmullrom"}],
     }
     warnings = []
-    wrote = _anim_write_bone(scene, arm, action, "b1", channels, 24.0, "frame",
+    wrote = _anim_write_bone(scene, arm, action, "b1", channels, 24.0,
                              warnings)
     assert wrote is True
     assert warnings == []
@@ -377,7 +376,7 @@ def test_anim_write_bone_missing_bone_warns():
     warnings = []
     wrote = _anim_write_bone(scene, arm, action, "ghost",
                              {"rotation": [{"time": 0.0, "value": [0, 0, 0]}]},
-                             24.0, "frame", warnings)
+                             24.0, warnings)
     assert wrote is False
     assert any("ghost" in w for w in warnings)
 
@@ -391,11 +390,11 @@ def test_anim_write_bone_reuse_clears_old_keyframes():
     _anim_write_bone(scene, arm, action, "b1",
                      {"rotation": [{"time": 0.0, "value": [1.0, 0.0, 0.0],
                                     "interpolation": "linear"}]},
-                     24.0, "frame", warnings)
+                     24.0, warnings)
     _anim_write_bone(scene, arm, action, "b1",
                      {"rotation": [{"time": 0.5, "value": [5.0, 0.0, 0.0],
                                     "interpolation": "linear"}]},
-                     24.0, "frame", warnings)
+                     24.0, warnings)
     rot = next(f for f in action.fcurves
                if f.data_path == 'pose.bones["b1"].rotation_euler'
                and f.array_index == 0)
@@ -409,7 +408,7 @@ def test_anim_write_bone_empty_channels_noop():
     arm = _FakeArmature([_FakePoseBone("b1")])
     action = _FakeAction("walk", "A1")
     warnings = []
-    wrote = _anim_write_bone(scene, arm, action, "b1", {}, 24.0, "frame", warnings)
+    wrote = _anim_write_bone(scene, arm, action, "b1", {}, 24.0, warnings)
     assert wrote is False
     assert len(action.fcurves) == 0
 

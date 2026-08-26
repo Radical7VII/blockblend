@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .coord import rotation_delta_near
+from .coord import animation_length, effective_fps, frame_to_time, rotation_delta_near
 from .jsonimport import BONE_TAIL_LENGTH
 
 BB_ROOT = "bb_root"
@@ -480,17 +480,16 @@ def _anim_fcurves(action: Any, arm: Any):
 
 
 def _anim_binding(action: Any, scene: Any, scale: float, fps: float,
-                  time_mode: str, ignored_mesh: int,
-                  bone_channels: tuple) -> tuple:
+                  ignored_mesh: int, bone_channels: tuple) -> tuple:
     """动画绑定结构指纹（便宜，不读 keyframe 值）。
 
     keyframe 编辑有 Action depsgraph 事件（anim_dirty=True）单独兜底；这里
     覆盖无 Action 事件的结构变化：action 增删/改名/换 id/use_cyclic/
-    frame_range、绑定 bone 通道集、播放范围、time_mode、scale、fps。
+    frame_range、绑定 bone 通道集、播放范围、scale、fps。
     """
     fr = getattr(action, "frame_range", None) if action is not None else None
     return (
-        float(scale), float(fps), time_mode, ignored_mesh,
+        float(scale), float(fps), ignored_mesh,
         float(getattr(scene, "frame_start", 1) or 1),
         float(getattr(scene, "frame_end", 250) or 250),
         bone_channels,
@@ -602,7 +601,7 @@ def _pose_delta_zero(rot: List[float], pos: List[float], scl: List[float],
 
 
 def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
-                               time_mode: str, anim_dirty: bool,
+                               anim_dirty: bool,
                                bone_id_by_name: Dict[str, str],
                                rest_rot: Dict[str, List[float]],
                                rest_pivot: Dict[str, List[float]],
@@ -611,12 +610,11 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
 
     - 只输出已同步 bone（bone_id_by_name 命中）的通道；用户自建 bone 跳过。
     - 通道独立帧集：每个通道只输出该通道有 keyframe 的帧。
-    - time_mode：'frame' 帧号直映（相对播放范围起点偏移，负帧 clamp 0）/
-      'normalized' 时间归一化（动画首帧映射 0）。
-    - 播放长度跟随 scene.frame_start..frame_end（与几何 length 语义一致）。
+    - 时间 = mcblend 秒：`(frame−1)/fps`（帧 1 → 0s）。
+    - length = (frame_end − 1) / fps。fps 含 fps_base。
     """
     global _anim_last_binding, _anim_last_result
-    fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
+    fps = effective_fps(scene)
     ad = getattr(arm, "animation_data", None)
     action = getattr(ad, "action", None) if ad is not None else None
     # mesh 挂 action = 无法同步（Bedrock cube 不能动画），计数面板警告
@@ -636,7 +634,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             if m:
                 bone_channels.add((m.group(1), m.group(2)))
     bone_channels_t = tuple(sorted(bone_channels))
-    binding = _anim_binding(action, scene, scale, fps, time_mode,
+    binding = _anim_binding(action, scene, scale, fps,
                             ignored_mesh, bone_channels_t)
     if (not anim_dirty) and binding == _anim_last_binding \
             and _anim_last_result is not None:
@@ -667,7 +665,6 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         return result
 
     frames_all = sorted({f for fs in bone_frames.values() for f in fs})
-    first = min(frames_all)
 
     # 逐帧采样 pose（相对 rest 的 delta）
     per_bone: Dict[Tuple[str, str], Dict[float, List[float]]] = {}
@@ -720,11 +717,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 else:
                     interp_out = "catmullrom"
                 val = per_bone[(bname, chan)][f]
-                if time_mode == 'normalized':
-                    t = (f - first) / fps
-                else:
-                    t = max(f - float(getattr(scene, "frame_start", 1) or 1),
-                            0.0) / fps
+                t = frame_to_time(f, fps)
                 kfs.append({"time": round(t, 4),
                             "value": [round(v, 4) for v in val],
                             "interpolation": interp_out})
@@ -732,9 +725,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         bones_out[bone_id_by_name[bname]] = chans
 
     use_cyclic = bool(getattr(action, "use_cyclic", False))
-    lo = float(getattr(scene, "frame_start", 1) or 1)
     hi = float(getattr(scene, "frame_end", 250) or 250)
-    length = max(hi - lo, 0.0) / fps
+    length = animation_length(hi, fps)
     animations = [{
         "id": _anim_id(action),
         "name": getattr(action, "name", "animation"),
@@ -749,13 +741,13 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
 
 
 def serialize_mc_scene(scene: Any, scale: float = 16.0,
-                       time_mode: str = 'frame', anim_dirty: bool = True,
+                       anim_dirty: bool = True,
                        return_ignored: bool = False) -> Any:
     """mcblend 场景 → SyncPayload（从 Blender 当前状态反推 BB 值）。
 
     scene 兼容 dict 形式（{"objects": [...], "name": ...}，离线测试用）。
-    time_mode/anim_dirty：动画懒算（watcher 传 scene.blockblend_time_mode 与
-    _anim_dirty）。return_ignored=True 时返回 (payload, ignored_mesh)。
+    anim_dirty：动画懒算（watcher 传 _anim_dirty）。
+    return_ignored=True 时返回 (payload, ignored_mesh)。
     """
     if isinstance(scene, dict):
         objects = scene["objects"]
@@ -886,7 +878,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
 
     # 动画（阶段 3）：pose bone 通道 → keyframe delta（F3，2026-08-23）
     animations, ignored_mesh = _serialize_pose_animations(
-        scene, arm, scale, time_mode, anim_dirty,
+        scene, arm, scale, anim_dirty,
         bone_id_by_name, rest_rot, rest_pivot_local, centered_grid)
 
     payload = {
@@ -907,8 +899,8 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
     数据，见设计文档 D3 pose 预览）。返回 {frame, time, bones: {id: {...}}}；
     无 armature / 无已同步 bone 时返回 None。
 
-    time 按 frame 模式换算（BL 当前帧驱动，用户决策 2026-08-23）：
-    time = max(frame − frame_start, 0)/fps，BB 端把播放头设到此时间。
+    time 按 mcblend frame_to_t（BL 当前帧驱动）：
+    time = max(frame − 1, 0)/fps，BB 端把播放头设到此时间。
     """
     if isinstance(scene, dict):
         objects = scene["objects"]
@@ -998,11 +990,10 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
     # bone 已恢复 rest，不再记入——否则连续全 0 每 50ms 重复发归零。
     _pose_last_sent = nonzero or None
     frame = float(getattr(scene, "frame_current", 1) or 1)
-    fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
-    frame_start = float(getattr(scene, "frame_start", 1) or 1)
+    fps = effective_fps(scene)
     return {
         "frame": frame,
-        "time": round(max(frame - frame_start, 0.0) / fps, 4),
+        "time": round(frame_to_time(frame, fps), 4),
         "armature": getattr(arm, "name", "?"),
         "bones": bones_out,
     }

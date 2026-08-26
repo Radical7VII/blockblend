@@ -338,3 +338,46 @@ def payload_fingerprint(payload: Dict) -> str:
     """
     return hashlib.md5(
         json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+# ── 动画时间（对齐 mcblend `frame_to_t`）────────────────────────────
+#
+# mcblend/operator_func/animation_utils.py:
+#   timestamp = (frame - 1) / fps
+# mcblend/operator_func/__init__.py export_animation:
+#   effective_fps = scene.render.fps / scene.render.fps_base
+#   length = (frame_end - 1) / effective_fps
+#
+# Minecraft/Blockbench 动画 JSON 存**秒**，不是 24 格。Blender 不必改成 24fps：
+# 30fps 下帧 31 = 1.0s，24fps 下帧 25 = 1.0s。锚点永远是帧 1（Blender 默认
+# 起始帧），不是 scene.frame_start。
+
+
+def effective_fps(scene, default: float = 24.0) -> float:
+    """场景真实 fps（含 fps_base）。mcblend：`fps / fps_base`。"""
+    render = getattr(scene, "render", None)
+    fps = float(getattr(render, "fps", default) or default)
+    base = float(getattr(render, "fps_base", 1.0) or 1.0)
+    if fps <= 0.0:
+        fps = default
+    if base <= 0.0:
+        return fps
+    return fps / base
+
+
+def frame_to_time(frame: float, fps: float) -> float:
+    """Blender 帧号 → 秒。mcblend：帧 1 → 0s。"""
+    f = float(fps) if float(fps) > 0.0 else 24.0
+    return max((float(frame) - 1.0) / f, 0.0)
+
+
+def time_to_frame(time: float, fps: float) -> float:
+    """秒 → Blender 帧号。0s → 帧 1。"""
+    f = float(fps) if float(fps) > 0.0 else 24.0
+    return 1.0 + float(time) * f
+
+
+def animation_length(frame_end: float, fps: float) -> float:
+    """mcblend：`(frame_end − 1) / fps`。"""
+    f = float(fps) if float(fps) > 0.0 else 24.0
+    return max(float(frame_end) - 1.0, 0.0) / f

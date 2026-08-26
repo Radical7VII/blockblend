@@ -850,10 +850,10 @@ def test_frame_zero_keyframe_not_dropped():
     scene = FakeScene([e], frame_start=0)
     payload = serialize_scene(scene, scale=1.0)
     ch = payload["animations"][0]["bones"]["uE"]["position"]
-    # 帧 0 与帧 10 都在(未被裁剪);frame_start=0 时帧 0 → time 0
+    # 帧 0 与帧 10 都在(未被裁剪); mcblend 帧 1=0s → 帧 0 clamp 到 0
     assert len(ch) == 2
     assert abs(ch[0]["time"]) < 1e-9  # 帧 0 → time 0
-    assert abs(ch[1]["time"] - 10.0 / 24.0) < 1e-3  # (10−0)/24,round(…, 4) 精度
+    assert abs(ch[1]["time"] - 9.0 / 24.0) < 1e-3  # (10−1)/24
 
 
 def test_frame_zero_keyframe_survives_default_frame_start():
@@ -1185,8 +1185,8 @@ def test_animation_cache_invalidated_on_frame_range_change():
     assert len(_anim_cache) == 2, "播放范围变化应新增缓存条目"
 
 
-def test_time_mode_normalized_maps_first_frame_to_zero():
-    """归一化模式:动画首帧映射到 time 0。"""
+def test_keyframe_time_is_seconds_from_frame_one():
+    """秒 = (frame−1)/fps。帧 10 → 9/24s，帧 20 → 19/24s。"""
     e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
     e.animation_data = FakeAnimationData(FakeAction(
         "Move", [_fcurve('location', [(10, 0.0), (20, 1.0)], axis=0),
@@ -1194,51 +1194,12 @@ def test_time_mode_normalized_maps_first_frame_to_zero():
                  _fcurve('location', [(10, 0.0)], axis=2)],
         frame_range=(10, 20)))
     scene = FakeScene([e])
-    payload = serialize_scene(scene, scale=1.0, time_mode='normalized')
+    payload = serialize_scene(scene, scale=1.0)
     ch = payload["animations"][0]["bones"]["uE"]["position"]
-    assert len(ch) == 2
-    # 首帧 10 → time 0;帧 20 → (20−10)/24
-    assert abs(ch[0]["time"]) < 1e-6
-    assert abs(ch[1]["time"] - 10.0 / 24.0) < 1e-3
+    assert abs(ch[0]["time"] - 9.0 / 24.0) < 1e-3
+    assert abs(ch[1]["time"] - 19.0 / 24.0) < 1e-3
     length = payload["animations"][0]["length"]
-    assert abs(length - 39.0 / 24.0) < 1e-3  # 播放范围 (40−1)/fps,与 action 范围无关
-
-
-def test_time_mode_frame_direct_keeps_frame_number():
-    """帧号直映模式(默认):帧 N 相对播放范围起点 → time (N−frame_start)/24。"""
-    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
-    e.animation_data = FakeAnimationData(FakeAction(
-        "Move", [_fcurve('location', [(10, 0.0), (20, 1.0)], axis=0),
-                 _fcurve('location', [(10, 0.0)], axis=1),
-                 _fcurve('location', [(10, 0.0)], axis=2)],
-        frame_range=(10, 20)))
-    scene = FakeScene([e])
-    payload = serialize_scene(scene, scale=1.0, time_mode='frame')
-    ch = payload["animations"][0]["bones"]["uE"]["position"]
-    assert abs(ch[0]["time"] - 9.0 / 24.0) < 1e-3  # (10−1)/24
-    assert abs(ch[1]["time"] - 19.0 / 24.0) < 1e-3  # (20−1)/24
-    length = payload["animations"][0]["length"]
-    assert abs(length - 39.0 / 24.0) < 1e-3  # 播放范围 (40−1)/fps
-
-
-def test_time_mode_change_invalidates_cache():
-    """切换时间模式 → 指纹失效,重新采样(缓存含 time_mode)。"""
-    from blender_addon.serializer import _anim_cache
-    e = FakeObj("E", "uE", 'EMPTY', FakeMatrix((0.0, 0.0, 0.0)))
-    e.animation_data = FakeAnimationData(FakeAction(
-        "Move", [_fcurve('location', [(10, 0.0), (20, 1.0)], axis=0),
-                 _fcurve('location', [(10, 0.0)], axis=1),
-                 _fcurve('location', [(10, 0.0)], axis=2)],
-        frame_range=(10, 20)))
-    scene = FakeScene([e])
-
-    p1 = serialize_scene(scene, scale=1.0, time_mode='frame')
-    t1 = p1["animations"][0]["bones"]["uE"]["position"][0]["time"]
-    p2 = serialize_scene(scene, scale=1.0, time_mode='normalized')
-    t2 = p2["animations"][0]["bones"]["uE"]["position"][0]["time"]
-    assert abs(t1 - 9.0 / 24.0) < 1e-3  # frame 模式:(10−1)/24
-    assert abs(t2) < 1e-6
-    assert len(_anim_cache) == 2, "两种模式各占一个缓存条目"
+    assert abs(length - 39.0 / 24.0) < 1e-3
 
 
 def test_geom_cache_reuses_when_unchanged():

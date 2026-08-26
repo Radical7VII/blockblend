@@ -755,13 +755,12 @@ def _serialize(scene):
             pass
     try:
         from .serialize_mc import serialize_mc_scene
-        time_mode = getattr(scene, "blockblend_time_mode", "frame") or "frame"
         # frame_set 采样会同步触发 frame_change_post；挂起避免把扫帧 pose
         # 打到 BB（与摆姿势闪动同源）。
         suspend()
         try:
             payload, ignored = serialize_mc_scene(
-                scene, scale=_scale(), time_mode=time_mode,
+                scene, scale=_scale(),
                 anim_dirty=_anim_dirty, return_ignored=True)
         finally:
             resume()

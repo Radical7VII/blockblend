@@ -239,15 +239,10 @@ def _anim_scale_to_bl(v: Collection[float]) -> Tuple[float, float, float]:
     return (float(v[0]), float(v[2]), float(v[1]))
 
 
-def _anim_frame_of(scene: Any, time: float, fps: float, time_mode: str) -> float:
-    """payload 时间（秒）→ Blender 帧号。与 serialize_mc 正读互逆。
-
-    'frame'（默认）：相对播放范围起点偏移（frame_start + time×fps）；
-    'normalized'：time×fps（无偏移，不可精确 round-trip，已知损耗）。
-    """
-    if time_mode == 'normalized':
-        return float(time) * fps
-    return (float(getattr(scene, "frame_start", 1) or 1)) + float(time) * fps
+def _anim_frame_of(scene: Any, time: float, fps: float) -> float:
+    """payload 时间（秒）→ Blender 帧号。mcblend：0s → 帧 1。"""
+    from .coord import time_to_frame
+    return time_to_frame(time, fps)
 
 
 def _anim_fcurves_for(action: Any, arm: Any):
@@ -295,7 +290,7 @@ def _anim_clear_bone_fcurves(action: Any, arm: Any, bone_name: str) -> None:
 
 
 def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
-                     channels: Dict[str, Any], fps: float, time_mode: str,
+                     channels: Dict[str, Any], fps: float,
                      warnings: List[str]) -> bool:
     """一个 payload animation 的单个 bone 三通道 → armature action fcurve。
 
@@ -327,7 +322,7 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
             pb.rotation_mode = 'XZY'
         interp_by_frame: Dict[float, str] = {}
         for k in keys:
-            frame = _anim_frame_of(scene, float(k["time"]), fps, time_mode)
+            frame = _anim_frame_of(scene, float(k["time"]), fps)
             v = k["value"]
             if channel == "rotation":
                 pb.rotation_euler = _anim_rotation_to_bl(v)
@@ -376,9 +371,10 @@ def _anim_cleanup(scene: Any, data: Any,
     max_len = max((float(a.get("length") or 0) for a in animations),
                   default=0.0)
     if max_len > 0:
-        fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
-        frame_start = float(getattr(scene, "frame_start", 1) or 1)
-        new_end = frame_start + math.ceil(max_len * fps)
+        from .coord import effective_fps
+        fps = effective_fps(scene)
+        # length = (frame_end − 1) / fps → frame_end = length×fps + 1
+        new_end = math.ceil(max_len * fps + 1.0)
         cur_end = float(getattr(scene, "frame_end", 0) or 0)
         if new_end > cur_end:
             scene.frame_end = new_end
@@ -705,12 +701,12 @@ class GeometryImport:
         action = self._anim_action_for(anim)
         if action is None:
             return
-        fps = float(getattr(getattr(self.scene, "render", None), "fps", 24) or 24)
-        time_mode = getattr(self.scene, "blockblend_time_mode", "frame")
+        from .coord import effective_fps
+        fps = effective_fps(self.scene)
         try:
             _anim_write_bone(self.scene, self.armature, action, bname,
                              (anim.get("bones") or {}).get(bone_id) or {},
-                             fps, time_mode, self._anim_warnings)
+                             fps, self._anim_warnings)
         except Exception as e:  # noqa: BLE001
             self._anim_warnings.append(
                 f"动画 {anim.get('name')}: bone {bname} 写入失败: {e}")

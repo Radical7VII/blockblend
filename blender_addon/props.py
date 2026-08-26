@@ -67,15 +67,6 @@ def register():
     )
     # 偏好设置（Preferences > Add-ons > BlockBlend）
     bpy.utils.register_class(BlockBlendPreferences)
-    bpy.types.Scene.blockblend_time_mode = bpy.props.EnumProperty(
-        name="时间模式",
-        items=(
-            ('frame', "帧号", "相对播放范围起点偏移（frame_start 映射到 0，负帧 clamp）"),
-            ('normalized', "时间换算", "动画首帧归一化到 0（time=(frame−首帧)/fps）"),
-        ),
-        default='frame',
-        description="keyframe 时间映射方式",
-    )
     bpy.types.Scene.blockblend_status = bpy.props.StringProperty(default="未连接")
     bpy.types.Scene.blockblend_last_sync = bpy.props.StringProperty(default="")
     bpy.types.Scene.blockblend_last_error = bpy.props.StringProperty(
@@ -99,7 +90,7 @@ def register():
 
 def unregister():
     for prop in (
-        "blockblend_enabled", "blockblend_time_mode",
+        "blockblend_enabled",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
         "blockblend_anim_warning",
     ):

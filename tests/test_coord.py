@@ -5,6 +5,7 @@ from blender_addon.coord import (
     cube_origin_from_pivot_size, cube_origin_from_bbox, cube_size_from_dims,
     rotation_delta_near, to_bl_vec, rotation_to_blender_euler,
     dims_from_bb_size, snap_value,
+    effective_fps, frame_to_time, time_to_frame, animation_length,
 )
 
 
@@ -312,3 +313,20 @@ def test_snap_non_numeric_returns_input():
 def test_snap_with_scale_one_rounds_to_meters():
     assert snap_value(1.4, 1.0) == pytest.approx(1.0)
     assert snap_value(1.6, 1.0) == pytest.approx(2.0)
+
+
+def test_frame_to_time_is_mcblend_frame_minus_one_over_fps():
+    """mcblend：帧 1 = 0s。不必 24fps：30fps 帧 31 = 1s。"""
+    assert frame_to_time(1, 24) == 0.0
+    assert abs(frame_to_time(25, 24) - 1.0) < 1e-9
+    assert abs(frame_to_time(31, 30) - 1.0) < 1e-9
+    assert frame_to_time(0, 24) == 0.0  # 负秒 clamp
+    assert abs(time_to_frame(1.0, 30) - 31.0) < 1e-9
+    assert abs(animation_length(250, 24) - 249.0 / 24.0) < 1e-9
+
+
+def test_effective_fps_divides_fps_base():
+    scene = type("S", (), {"render": type("R", (), {"fps": 24, "fps_base": 1.001})()})()
+    assert abs(effective_fps(scene) - 24 / 1.001) < 1e-12
+    scene24 = type("S", (), {"render": type("R", (), {"fps": 24})()})()
+    assert effective_fps(scene24) == 24.0

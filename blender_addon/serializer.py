@@ -402,8 +402,7 @@ def _frame_interpolation(action: Any, channel: str, frame: float, obj: Any = Non
 
 
 def _anim_fingerprint(scene: Any, scale: float, fps: float,
-                      by_action: Dict[str, List], ignored_mesh: int,
-                      time_mode: str) -> tuple:
+                      by_action: Dict[str, List], ignored_mesh: int) -> tuple:
     """动画输出的只读指纹(不 frame_set,无副作用)。
 
     覆盖所有影响 animations 输出的因素:scale/fps/时间模式/播放范围
@@ -413,7 +412,7 @@ def _anim_fingerprint(scene: Any, scale: float, fps: float,
     切时间模式、改播放范围)指纹即变。纯几何变更(旋转/移动未插帧的物体)
     不影响指纹。
     """
-    parts: List = [float(scale), float(fps), time_mode, ignored_mesh]
+    parts: List = [float(scale), float(fps), ignored_mesh]
     # 播放范围参与 length(跟随起始/结束帧)与 frame 模式 keyframe time 偏移
     parts.append(float(getattr(scene, "frame_start", 1) or 1))
     parts.append(float(getattr(scene, "frame_end", 250) or 250))
@@ -456,7 +455,7 @@ _anim_last_result: tuple = None
 
 
 def _anim_binding_from(by_action: Dict[str, List], scene: Any, scale: float,
-                       fps: float, time_mode: str, ignored_mesh: int) -> tuple:
+                       fps: float, ignored_mesh: int) -> tuple:
     """动画绑定结构指纹（便宜，不遍历 fcurve）。
 
     覆盖动画输出的「结构」依赖：全局参数(scale/fps/time_mode/播放范围/
@@ -467,7 +466,7 @@ def _anim_binding_from(by_action: Dict[str, List], scene: Any, scale: float,
     兜底，懒算才不会漏同步。
     """
     parts: List = [
-        float(scale), float(fps), time_mode, ignored_mesh,
+        float(scale), float(fps), ignored_mesh,
         float(getattr(scene, "frame_start", 1) or 1),
         float(getattr(scene, "frame_end", 250) or 250),
     ]
@@ -1024,7 +1023,6 @@ def _serialize_bones_cubes(objects: Any, scale: float):
 
 
 def serialize_animations(scene: Any, scale: float = 16.0,
-                         time_mode: str = 'frame',
                          anim_dirty: bool = True) -> tuple:
     """序列化场景中 Empty 的动画为 animations 数组。
 
@@ -1033,10 +1031,7 @@ def serialize_animations(scene: Any, scale: float = 16.0,
     2. rest pose:frame_set(首帧−1)采样每个 Empty 的局部变换(动画开始前静止)。
     3. 逐 keyframe 帧 frame_set 重采样,相对 rest 算 delta,套 [-x,z,y] 映射。
     4. 通道独立帧集:每个通道只输出该通道有 keyframe 的帧(spec §4.3)。
-
-    time_mode:
-    - 'frame'(默认):帧号直映,time=frame/fps(Blender 帧 N ↔ Blockbench 帧 N)
-    - 'normalized':时间归一化,time=(frame−first)/fps(动画首帧映射到 0)
+    时间 = (frame−1)/fps 秒。
 
     返回 (animations_list, ignored_mesh_count)。
     """
@@ -1044,7 +1039,7 @@ def serialize_animations(scene: Any, scale: float = 16.0,
         return [], 0
     global _anim_last_binding, _anim_last_result
     objects = getattr(scene, "objects", [])
-    fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
+    fps = coord.effective_fps(scene)
 
     # 按 action 名分组:action -> [(obj, bone_id), ...]
     by_action: Dict[str, List] = {}
@@ -1065,8 +1060,7 @@ def serialize_animations(scene: Any, scale: float = 16.0,
     # keyframe 变化由 Action depsgraph 事件置 anim_dirty；无 Action 事件的
     # 结构变化(增删挂动画对象/换父/改播放范围/time_mode/scale)由
     # _anim_binding_from 兜底，懒算才不会漏。
-    binding = _anim_binding_from(by_action, scene, scale, fps, time_mode,
-                                 ignored_mesh)
+    binding = _anim_binding_from(by_action, scene, scale, fps, ignored_mesh)
     if (not anim_dirty) and binding == _anim_last_binding \
             and _anim_last_result is not None:
         return _anim_last_result
@@ -1077,8 +1071,7 @@ def serialize_animations(scene: Any, scale: float = 16.0,
         return result
 
     # 指纹缓存:动画结构未变时复用上次采样结果,避免 frame_set 打断交互
-    fp = _anim_fingerprint(scene, scale, fps, by_action, ignored_mesh,
-                            time_mode)
+    fp = _anim_fingerprint(scene, scale, fps, by_action, ignored_mesh)
     cached = _anim_cache.get(fp)
     if cached is not None:
         _anim_last_binding, _anim_last_result = binding, cached
@@ -1160,12 +1153,7 @@ def serialize_animations(scene: Any, scale: float = 16.0,
                     for f in _channel_frames(action, channel, entries[0][0]):
                         interp = _frame_interpolation(action, channel, f, entries[0][0])
                         val = per_bone[bid][channel][f]
-                        if time_mode == 'normalized':
-                            t = (f - first) / fps
-                        else:
-                            # 帧号直映:Blender 帧 N 对应 Blockbench 帧 N,
-                            # 相对播放范围起点偏移,负帧(帧 0 < frame_start)clamp 到 0
-                            t = max(f - scene.frame_start, 0.0) / fps
+                        t = coord.frame_to_time(f, fps)
                         chans[channel].append({
                             "time": round(t, 4),
                             "value": [round(v, 4) for v in val],
@@ -1174,11 +1162,9 @@ def serialize_animations(scene: Any, scale: float = 16.0,
                 bones_out[bid] = chans
 
             use_cyclic = bool(getattr(action, "use_cyclic", False))
-            # 播放长度跟随 Blender 时间轴起始/结束帧(scene.frame_start..frame_end),
-            # 两种模式统一;keyframe time 已相对播放范围起点偏移,首帧映射到 0
-            lo = float(getattr(scene, "frame_start", 1) or 1)
+            # 播放长度对齐 mcblend：(frame_end − 1) / fps
             hi = float(getattr(scene, "frame_end", 250) or 250)
-            length = max(hi - lo, 0.0) / fps
+            length = coord.animation_length(hi, fps)
             animations.append({
                 "id": _action_id(action),
                 "name": action_name,
@@ -1199,7 +1185,6 @@ def serialize_animations(scene: Any, scale: float = 16.0,
 
 
 def serialize_scene(scene: Any, scale: float = 16.0,
-                    time_mode: str = 'frame',
                     return_ignored: bool = False,
                     anim_dirty: bool = True):
     """序列化一个 Blender 场景为 BlockBlend payload（全量：几何 + 动画）。
@@ -1207,7 +1192,7 @@ def serialize_scene(scene: Any, scale: float = 16.0,
     scale 为 Blender 米 → Blockbench 像素的换算系数，默认 16（1m=16px=1 格）。
     所有坐标（pivot、size、origin）在序列化时统一乘入 scale，接收端无需再乘。
 
-    time_mode 见 serialize_animations：'frame'(帧号直映,默认) / 'normalized'(归一化)。
+    动画时间一律秒（mcblend：帧 1 = 0s）。
 
     return_ignored=True 时返回 (payload, ignored_mesh)——watcher 面板警告
     需要 ignored 计数，单独再调 serialize_animations 会重复算动画指纹
@@ -1244,7 +1229,7 @@ def serialize_scene(scene: Any, scale: float = 16.0,
         _geom_cache[fp] = (bones, cubes)
 
     animations, ignored_mesh = serialize_animations(
-        scene, scale, time_mode, anim_dirty=anim_dirty)
+        scene, scale, anim_dirty=anim_dirty)
     payload = {
         "protocol": "blockblend",
         "version": 3,

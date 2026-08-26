@@ -969,20 +969,14 @@ def _fcurves_for(action: Any, obj: Any):
     return getattr(cb, "fcurves", None)
 
 
-def _frame_of(scene: Any, time: float, fps: float, time_mode: str) -> float:
-    """payload 时间（秒）→ Blender 帧号。
-
-    'frame'（默认）：相对播放范围起点偏移（frame_start + time*fps）；
-    'normalized'：time*fps（无偏移）。
-    """
-    if time_mode == 'normalized':
-        return time * fps
-    return (getattr(scene, "frame_start", 1) or 1) + time * fps
+def _frame_of(scene: Any, time: float, fps: float) -> float:
+    """payload 时间（秒）→ Blender 帧号。对齐 mcblend：0s → 帧 1。"""
+    return coord.time_to_frame(time, fps)
 
 
 def _write_bone_channels(scene: Any, empty: Any, action: Any,
                          channels: Dict[str, Any], scale: float,
-                         fps: float, time_mode: str) -> None:
+                         fps: float) -> None:
     """把一个 payload animation 的 bone 通道写入 Empty 的 action。
 
     fcurve 值 = rest（Empty 静态变换）+ 映射(delta)：
@@ -1014,7 +1008,7 @@ def _write_bone_channels(scene: Any, empty: Any, action: Any,
             continue
         interp_by_frame: Dict[float, str] = {}
         for k in keys:
-            frame = _frame_of(scene, float(k["time"]), fps, time_mode)
+            frame = _frame_of(scene, float(k["time"]), fps)
             v = k["value"]
             if channel == "rotation":
                 delta = coord.rotation_to_blender_euler(v)
@@ -1107,8 +1101,7 @@ def _apply_animations(scene: Any, data: Any, animations: List[Dict[str, Any]],
     _delete_named_actions）；全量模式才差集删除（BB 增量总是带 animations
     字段，无动画变化时为空数组——若增量也删，一次几何推送就清掉全部动画）。
     """
-    fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
-    time_mode = getattr(scene, "blockblend_time_mode", "frame")
+    fps = coord.effective_fps(scene)
     warnings: List[str] = []
 
     if not is_incremental:
@@ -1156,7 +1149,7 @@ def _apply_animations(scene: Any, data: Any, animations: List[Dict[str, Any]],
                 action = _find_or_create_action(data, anim)
             try:
                 _write_bone_channels(scene, empty, action, channels,
-                                     scale, fps, time_mode)
+                                     scale, fps)
             except Exception as e:
                 warnings.append(f"动画 {anim_name}: bone {bone_id} 写入失败: {e}")
                 continue
@@ -1327,14 +1320,13 @@ def apply_snapshot(scene: Any, payload: Dict[str, Any], scale: float,
     stats["animations"] = applied
     warnings.extend(warns)
 
-    # 7. 播放范围只扩不缩：保证拉取的动画可完整播放（frame 模式首帧=frame_start）
+    # 7. 播放范围只扩不缩：length=(frame_end−1)/fps → frame_end=length*fps+1
     if animations:
         import math
-        fps = float(getattr(getattr(scene, "render", None), "fps", 24) or 24)
+        fps = coord.effective_fps(scene)
         max_len = max((float(a.get("length") or 0.0) for a in animations), default=0.0)
         if max_len > 0:
-            lo = float(getattr(scene, "frame_start", 1) or 1)
-            need = lo + max_len * fps
+            need = 1.0 + max_len * fps
             cur = float(getattr(scene, "frame_end", 250) or 250)
             if need > cur:
                 scene.frame_end = math.ceil(need)

@@ -56,9 +56,9 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 ### 动画
 - **keyframe 值是 rest delta**（BB 播放 = showDefaultPose 复位 + 累加）。Blender fcurve = rest + 映射(delta)，逐轴。见 reverse-sync spec §5.2。
 - **rest 检测用记录值不读属性**（`blockblend_rest_loc/rot`）。挂 action 对象被求值驱动，读属性把动画姿态当 rest → fcurve 累积漂移。
-- **keyframe 帧号不做 scene.frame range 裁剪**（默认 frame_start=1 吞帧 0，动画整个丢失）。播放范围只决定 length 与 time 偏移。**length 跟随播放范围** `(frame_end−frame_start)/fps`，指纹含 frame_start/end；watcher 识别播放范围变化（scene id 是 type None 会被 MESH/EMPTY 过滤吞）。
+- **keyframe 时间对齐 mcblend `frame_to_t`**：`time=(frame−1)/effective_fps`（`fps/fps_base`），**帧 1 = 0 秒**。Minecraft JSON 存秒，Blender 不必改成 24fps（30fps 下帧 31 = 1.0s）。`length=(frame_end−1)/fps`。`frame_start` 不进换算。keyframe 帧号不做 scene.frame range 裁剪（默认 frame_start=1 吞帧 0）。指纹含 frame_start/end；watcher 识别播放范围变化。
 - **`_has_action_change` 同时认 Action 事件和挂 action 的对象事件**（EMPTY/MESH/ARMATURE 带 `animation_data.action`）。实测 keyframe 编辑（API 路径）只发对象事件不发 Action，只认 Action 漏同步。不挂动画的事件是纯几何，动画一定没变。
-- **动画指纹懒算**：`_anim_dirty` 标记 + `_anim_binding`（action 头 + bone 通道集 + 播放范围/time_mode/scale/fps），绑定结构没变直接复用 `_anim_last_result`（不遍历 fcurve）。保持「Action 事件 + 挂动画对象事件 + 绑定指纹」三重一致。
+- **动画指纹懒算**：`_anim_dirty` 标记 + `_anim_binding`（action 头 + bone 通道集 + 播放范围/scale/fps），绑定结构没变直接复用 `_anim_last_result`（不遍历 fcurve）。保持「Action 事件 + 挂动画对象事件 + 绑定指纹」三重一致。无时间模式开关：keyframe 时间永远是秒。
 - **mcblend pose bone 动画反推（F3）**：rotation delta = `M_parent⁻¹ @ M_self`（pose 矩阵链）'XZY' → `rotation_delta_near`；position = 父空间位移；scale = `pb.scale` swap。**采样必须读 evaluated pose**（`id_eval_get` / `evaluated_get`，frame_set 后 `view_layer.update`）——未求值 `arm.pose` 是 rest，导出全帧 [0,0,0]。**fcurve 含 `rotation_quaternion` / `rotation_axis_angle`**（骨骼默认四元数，只认 `rotation_euler` 会丢掉旋转通道）。rest 用静态 matrix_local/head_local。
 - **动画播放钉 rest（2026-08-26）**：`render_frame` overlay 在 `Animator.preview` 之后把 bone mesh 写成 rest；`Canvas.updateAll` 在 preview 之后同样打回 rest。overlay 已停；几何没变时不 `updateAll`，动画模式再 `preview`。摆骨不发 `/pose`。按 I 用 fcurve 指纹 `/sync` 关键帧。
 - **pose 零值判定用相对 rest 的 1e-6 阈值**（float32 噪声 ~1e-7，1e-9 会把噪声当变化 → 空场景每 50ms 刷屏）。配套三层防刷屏：纯 pose 事件不进主同步 + 内容指纹幂等 + 同 fp 回声日志去重。

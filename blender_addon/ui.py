@@ -208,9 +208,6 @@ class BlockBlendPanel(bpy.types.Panel):
         # 离线导入（.bbmodel / Bedrock geometry json）在 File > Import 菜单
         #（2026-08-23 起不再占面板按钮，见 menu_func_import）
 
-        # 连接：端口在偏好设置
-        # 动画时间映射：帧号直映（默认）/ 时间归一化
-        layout.prop(scene, "blockblend_time_mode")
         # 状态框：状态 + 错误，错误 tooltip 全量
         box = layout.box()
         icon = 'LINKED' if scene.blockblend_status == "已连接" else 'UNLINKED'

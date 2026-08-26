@@ -780,8 +780,8 @@ def test_serialize_mc_pose_position_and_scale_delta():
                for i in range(3)), f"scale: {scl}"
 
 
-def test_serialize_mc_pose_interpolation_and_time_mode():
-    """插值映射（LINEAR/CONSTANT/其它）+ normalized 时间模式。"""
+def test_serialize_mc_pose_interpolation_maps_constant_to_step():
+    """插值映射 CONSTANT → step；时间 = (frame−1)/fps 秒。"""
     arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
     action = _FakeAction("Walk", [
         _FakeFCurve('pose.bones["Arm"].rotation_euler', [(10, 0), (20, 0)],
@@ -794,16 +794,35 @@ def test_serialize_mc_pose_interpolation_and_time_mode():
         pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)],
         animation_data=_FakeAnimData(action))
     scene = _anim_scene(arm, frame_start=5, fps=24)
-    out = serialize_mc_scene(scene, 16.0, time_mode='normalized')
-    kfs = out["animations"][0]["bones"]["b1"]["rotation"]
-    # normalized：首帧 10 → time 0；帧 20 → (20−10)/24
-    assert kfs[0]["time"] == 0.0
-    assert abs(kfs[1]["time"] - round(10 / 24, 4)) < 1e-9
+    kfs = serialize_mc_scene(scene, 16.0)["animations"][0]["bones"]["b1"]["rotation"]
     assert kfs[0]["interpolation"] == "step", "CONSTANT → step"
-    # frame 模式：相对播放范围起点（frame_start=5），帧 10 → (10−5)/24
-    out2 = serialize_mc_scene(scene, 16.0, time_mode='frame')
-    kfs2 = out2["animations"][0]["bones"]["b1"]["rotation"]
-    assert abs(kfs2[0]["time"] - round(5 / 24, 4)) < 1e-9, kfs2[0]
+    assert abs(kfs[0]["time"] - round(9 / 24, 4)) < 1e-9, kfs[0]
+    assert abs(kfs[1]["time"] - round(19 / 24, 4)) < 1e-9, kfs[1]
+
+
+def test_serialize_mc_pose_time_is_mcblend_frame_to_t():
+    """秒 = (frame−1)/场景 fps，不必 24fps；length=(frame_end−1)/fps。
+
+    mcblend frame_to_t：30fps 帧 31 = 1.0s。frame_start 不进换算。
+    """
+    arm_head, arm_m = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    action = _FakeAction("Walk", [
+        _FakeFCurve('pose.bones["Arm"].rotation_euler', [(1, 0), (31, 0)]),
+    ], anim_id="t1")
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m)],
+        stored={"blockblend_bb_bones": {
+            "Arm": {"id": "b1", "pivot": [0, 8, 0], "rotation": [0, 0, 0]}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=arm_m)],
+        animation_data=_FakeAnimData(action))
+    scene = _anim_scene(arm, frame_start=10, frame_end=250, fps=30)
+    out = serialize_mc_scene(scene, 16.0)
+    anim = out["animations"][0]
+    times = [kf["time"] for kf in anim["bones"]["b1"]["rotation"]]
+    assert times[0] == 0.0, times
+    assert abs(times[1] - 1.0) < 1e-9, times
+    assert abs(anim["length"] - 249.0 / 30.0) < 1e-4, anim["length"]
+    assert anim["fps"] == 30.0
 
 
 def test_serialize_mc_pose_animation_lazy_cache():

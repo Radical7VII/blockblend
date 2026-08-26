@@ -1017,23 +1017,6 @@ def test_animation_loop_sets_use_cyclic():
     assert action.use_cyclic is True
 
 
-def test_normalized_time_mode_frames():
-    scene = FakeScene(fps=24, frame_start=1)
-    scene.blockblend_time_mode = 'normalized'
-    data = FakeData()
-    payload = _payload(
-        bones=[_bone("bb_root"), _bone("b1")],
-        animations=[_animation("A1", bones={
-            "b1": {"position": [{"time": 1.0, "value": [16.0, 0.0, 0.0],
-                                 "interpolation": "linear"}],
-                   "rotation": [], "scale": []}})])
-    apply_snapshot(scene, payload, 16.0, data=data)
-    empty = next(o for o in scene.objects if o.blockblend_id == "b1")
-    action = empty.animation_data.action
-    loc = _fcurve(action, "location", 0)
-    assert loc.keyframe_points[0].co[0] == 24.0  # time*fps，无 frame_start 偏移
-
-
 def test_stale_action_removed():
     scene = FakeScene()
     data = FakeData()
