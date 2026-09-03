@@ -1,6 +1,10 @@
 """N 面板「BlockBlend」。
 
-布局：控制按钮（开启/停止，同行紧凑）→ 状态框 → 工具行。控件量小，不做折叠。端口/缩放/防抖在偏好设置（Preferences > Add-ons > BlockBlend）。
+布局：控制按钮（开启/停止，同行紧凑）→ 手动同步方向对 → 状态框 → 工具行。
+控件量小，不做折叠。端口/缩放/防抖/实验性实时同步在偏好设置
+（Preferences > Add-ons > BlockBlend）。
+2026-09-03：核心 = 编辑完成增量推送（几何+动画关键帧，插帧自动推）；
+实时附加项（模式跟随）为实验性，默认关；可见性同步（按 H 隐藏）是核心。
 """
 import threading
 
@@ -192,7 +196,8 @@ class BlockBlendPanel(bpy.types.Panel):
         layout = self.layout
         scene = context.scene
 
-        # 控制：开启 / 停止（双向同步开关；停止 = 双向全停）
+        # 控制：开启 / 停止（核心同步开关 = 编辑完成增量推送 + 插帧自动推）。
+        # 实时附加项（模式跟随）是实验性，默认关，在偏好设置开；可见性同步是核心。
         row = layout.row(align=True)
         row.operator("blockblend.start", text="开启", icon='PLAY')
         sub = row.row(align=True)
@@ -200,10 +205,22 @@ class BlockBlendPanel(bpy.types.Panel):
         sub.operator("blockblend.stop", text="停止", icon='CANCEL')
 
         # 手动同步方向对：拉取（BB→BL，mcblend 式导入）与
-        # 全量推送（BL→BB，不等防抖、不依赖实时同步开关）
+        # 全量推送（BL→BB，不等防抖、不依赖核心同步开关）
         row = layout.row(align=True)
         row.operator("blockblend.pull", text="同步到 Blender", icon='IMPORT')
         row.operator("blockblend.push", text="推送到 Blockbench", icon='EXPORT')
+
+        # 实验性实时同步提示（2026-09-03，默认关）：核心 = 编辑完成增量推送
+        # + 插帧自动推动画 + 可见性同步（按 H 隐藏）；实验性附加项只有模式
+        # 跟随（Pose Mode ↔ BB 动画模式自动切换），在偏好设置里开
+        prefs = _prefs()
+        if prefs is not None and not getattr(
+                prefs, "blockblend_experimental_realtime", False):
+            box = layout.box()
+            box.label(text="实验性实时同步: 关（偏好设置开启）",
+                      icon='INFO')
+            box.label(text="核心: 编辑完成增量推送 + 插帧自动推动画 + 可见性同步",
+                      icon='KEYFRAME')
 
         # 离线导入（.bbmodel / Bedrock geometry json）在 File > Import 菜单
         #（2026-08-23 起不再占面板按钮，见 menu_func_import）
@@ -247,7 +264,10 @@ class BlockBlendPanel(bpy.types.Panel):
 class BlockBlendStartOperator(bpy.types.Operator):
     bl_idname = "blockblend.start"
     bl_label = "开启"
-    bl_description = "开启同步并立即推送一次全量快照；已开启时点击 = 手动对齐"
+    bl_description = ("开启核心同步：立即推送一次全量快照，之后编辑完成后"
+                      "增量推送（几何+动画关键帧，插帧自动推；按 H 隐藏/"
+                      "显示自动同步可见性）。已开启时点击 = 手动对齐。"
+                      "实时附加项（模式跟随）在偏好设置单独开启")
 
     def execute(self, context):
         scene = context.scene
@@ -263,7 +283,7 @@ class BlockBlendStartOperator(bpy.types.Operator):
 class BlockBlendStopOperator(bpy.types.Operator):
     bl_idname = "blockblend.stop"
     bl_label = "停止"
-    bl_description = "停止同步：取消排队推送与重试，不再响应场景变更（BL→BB 实时停止）；BB→BL 手动拉取不受影响"
+    bl_description = "停止核心同步：取消排队推送与重试，不再响应场景变更；BB→BL 手动拉取与手动推送不受影响"
 
     def execute(self, context):
         scene = context.scene
@@ -278,8 +298,8 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
     bl_label = "同步到 Blender"
     bl_description = ("从 Blockbench 拉取快照，用 mcblend 式导入（armature 骨骼、"
                       "不翻 X 坐标）合并进场景；拉取后保持在线，Blender 编辑"
-                      "实时同步回 Blockbench。modal 分块导入：UI 不卡死，"
-                      "ESC 取消")
+                      "编辑完成增量同步回 Blockbench。modal 分块导入："
+                      "UI 不卡死，ESC 取消")
     bl_options = {'REGISTER', 'UNDO'}
 
     _op_label = "拉取导入"
@@ -355,9 +375,9 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
 class BlockBlendPushOperator(bpy.types.Operator):
     bl_idname = "blockblend.push"
     bl_label = "推送到 Blockbench"
-    bl_description = ("把当前动画关键帧作为数据推到 Blockbench（不等防抖、"
-                      "不依赖实时同步开关）。几何没变只写 kf，不把 rest 打到预览。"
-                      "与「同步到 Blender」配对：那是 BB→BL 拉取，这是 BL→BB 推送")
+    bl_description = ("把当前几何+动画关键帧作为数据推到 Blockbench（不等防抖、"
+                      "不依赖核心同步开关）。与「同步到 Blender」配对："
+                      "那是 BB→BL 拉取，这是 BL→BB 推送")
     bl_options = {'REGISTER'}
 
     def execute(self, context):
