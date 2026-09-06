@@ -630,17 +630,27 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                                rest_rot: Dict[str, List[float]],
                                rest_pivot: Dict[str, List[float]],
                                centered_grid: bool) -> Tuple[list, int]:
-    """armature pose bone 动画 → (animations, ignored_mesh)。
+    """armature pose 动画整库 → (animations, ignored_mesh)。
 
-    - 只输出已同步 bone（bone_id_by_name 命中）的通道；用户自建 bone 跳过。
-    - 通道独立帧集：每个通道只输出该通道有 keyframe 的帧。
-    - 时间 = mcblend 秒：`(frame−1)/fps`（帧 1 → 0s）。
-    - length = (frame_end − 1) / fps。fps 含 fps_base。
+    BL→BB 要表示**整条动作库**而不是只有当前 active 那条，否则把当前切成
+    另一条/新建空动画时，增量 diff 会把其它动画当「被删」→ BB 全删
+    （2026-09-06 用户实测：新建动画把 BB 里导入的动画清空）。
+
+    - 候选 = 当前 active（managed，空也带出，让 BB 见到/保留这条）+ 其它
+      managed action 中**含已同步 bone 关键帧**的（逐条临时挂载采样）。
+    - 空且有内容的多库、切 active、删动画都靠「整库在 payload」反映：被删
+      action 退出候选 → 增量 diff 产 deleted。
+    - 空但非当前、内容里只有未同步 bone（如 molang-only 无法数值化）的
+      一律不发（避免空转把 BB 侧这些关键帧清掉）。
+    - 只输出已同步 bone 通道；通道独立帧集；时间=(frame−1)/fps；
+      length=(frame_end−1)/fps。
     """
     global _anim_last_binding, _anim_last_result
+    from .animlib import is_managed
     fps = effective_fps(scene)
     ad = getattr(arm, "animation_data", None)
-    action = getattr(ad, "action", None) if ad is not None else None
+    active = getattr(ad, "action", None) if ad is not None else None
+    managed_active = active is not None and is_managed(active)
     # mesh 挂 action = 无法同步（Bedrock cube 不能动画），计数面板警告
     ignored_mesh = 0
     for o in getattr(scene, "objects", ()) or ():
@@ -650,117 +660,160 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         if oad is not None and getattr(oad, "action", None) is not None:
             ignored_mesh += 1
 
-    # 绑定结构指纹（便宜）：action 头信息 + bone 通道集（data_path，不读 keyframe）
-    bone_channels = set()
-    if action is not None:
-        for fc in _anim_fcurves(action, arm):
+    # 候选动作（managed）：active 恒进；其余从 bpy.data.actions 收 managed
+    #（离线 dict 场景无 bpy.data → 只有 active，行为同旧单条）。
+    candidates = []
+    seen = set()
+    if active is not None:
+        candidates.append(active)
+        seen.add(id(active))
+    try:
+        import bpy as _b
+        for a in _b.data.actions:
+            if id(a) in seen:
+                continue
+            if is_managed(a):
+                candidates.append(a)
+                seen.add(id(a))
+    except Exception:
+        pass
+    if not candidates:
+        result = ([], ignored_mesh)
+        _anim_last_binding, _anim_last_result = None, None
+        return result
+
+    # 采样单条 action（调用前已把 arm ad.action 设成它，fcurve/slot 一致）
+    def sample_one(cand: Any, allow_empty: bool):
+        bone_frames: Dict[Tuple[str, str], set] = {}
+        interp_at: Dict[Tuple[str, str, float], str] = {}
+        for fc in _anim_fcurves(cand, arm):
+            m = _pose_dp_re.match(getattr(fc, "data_path", ""))
+            if not m:
+                continue
+            bname = m.group(1)
+            if bname not in bone_id_by_name:
+                continue  # 用户自建/未同步 bone 的通道不参与
+            chan = _pose_channel_map[m.group(2)]
+            for kp in getattr(fc, "keyframe_points", []):
+                f = float(kp.co[0])
+                bone_frames.setdefault((bname, chan), set()).add(f)
+                interp_at[(bname, chan, f)] = getattr(kp, "interpolation",
+                                                      "LINEAR")
+        if not bone_frames:
+            return None if not allow_empty else {
+                "id": _anim_id(cand),
+                "name": getattr(cand, "name", "animation"),
+                "length": round(animation_length(
+                    float(getattr(scene, "frame_end", 250) or 250), fps), 4),
+                "loop": _anim_loop(cand),
+                "fps": fps,
+                "bones": {},
+            }
+        frames_all = sorted({f for fs in bone_frames.values() for f in fs})
+        per_bone: Dict[Tuple[str, str], Dict[float, List[float]]] = {}
+        original_frame = getattr(scene, "frame_current", 1)
+        try:
+            for f in frames_all:
+                scene.frame_set(int(f))
+                try:
+                    import bpy
+                    vl = getattr(bpy.context, "view_layer", None)
+                    if vl is not None:
+                        vl.update()
+                except Exception:
+                    pass
+                pose_bones = _evaluated_pose_bones(arm)
+                if pose_bones is None:
+                    continue
+                for (bname, chan) in bone_frames:
+                    if f not in bone_frames[(bname, chan)]:
+                        continue
+                    try:
+                        pb = pose_bones[bname]
+                    except (KeyError, AttributeError, TypeError):
+                        continue
+                    if chan == "rotation":
+                        val = _pose_rotation_delta(pb, rest_rot, bname)
+                    elif chan == "position":
+                        val = _pose_position_delta(pb, rest_pivot, bname,
+                                                   centered_grid)
+                    else:
+                        val = _pose_scale_delta(pb)
+                    per_bone.setdefault((bname, chan), {})[f] = val
+        finally:
+            scene.frame_set(original_frame)
+        bones_out: Dict[str, Any] = {}
+        for bname in sorted({k[0] for k in bone_frames}):
+            chans: Dict[str, List[Any]] = {}
+            for chan in ("rotation", "position", "scale"):
+                kfs: List[Any] = []
+                for f in sorted(bone_frames.get((bname, chan), set())):
+                    if (bname, chan) not in per_bone or \
+                            f not in per_bone[(bname, chan)]:
+                        continue
+                    interp = interp_at.get((bname, chan, f), "LINEAR")
+                    interp_out = ("step" if interp == "CONSTANT"
+                                  else "linear" if interp == "LINEAR"
+                                  else "catmullrom")
+                    val = per_bone[(bname, chan)][f]
+                    t = frame_to_time(f, fps)
+                    kfs.append({"time": round(t, 4),
+                                "value": [round(v, 4) for v in val],
+                                "interpolation": interp_out})
+                chans[chan] = kfs
+            bones_out[bone_id_by_name[bname]] = chans
+        return {
+            "id": _anim_id(cand),
+            "name": getattr(cand, "name", "animation"),
+            "length": round(animation_length(
+                float(getattr(scene, "frame_end", 250) or 250), fps), 4),
+            "loop": _anim_loop(cand),
+            "fps": fps,
+            "bones": bones_out,
+        }
+
+    # 单条（只有 active 且带内容）走原懒缓存：指纹不变跳过重采样
+    single_content = (len(candidates) == 1 and candidates[0] is active)
+    if single_content:
+        bone_channels = set()
+        for fc in _anim_fcurves(active, arm):
             m = _pose_dp_re.match(getattr(fc, "data_path", ""))
             if m:
                 bone_channels.add((m.group(1), m.group(2)))
-    bone_channels_t = tuple(sorted(bone_channels))
-    binding = _anim_binding(action, scene, scale, fps,
-                            ignored_mesh, bone_channels_t)
-    if (not anim_dirty) and binding == _anim_last_binding \
-            and _anim_last_result is not None:
-        return _anim_last_result
-    if action is None:
-        result = ([], ignored_mesh)
+        binding = _anim_binding(active, scene, scale, fps, ignored_mesh,
+                                tuple(sorted(bone_channels)))
+        if (not anim_dirty) and binding == _anim_last_binding \
+                and _anim_last_result is not None:
+            return _anim_last_result
+        orig = getattr(ad, "action", None)
+        try:
+            if ad is not None:
+                ad.action = active
+            e = sample_one(active, allow_empty=managed_active)
+            anims = [e] if e is not None else []
+        finally:
+            if ad is not None:
+                ad.action = orig
+        result = (anims, ignored_mesh)
         _anim_last_binding, _anim_last_result = binding, result
         return result
 
-    # fcurve → 通道帧集 + 插值索引
-    bone_frames: Dict[Tuple[str, str], set] = {}
-    interp_at: Dict[Tuple[str, str, float], str] = {}
-    for fc in _anim_fcurves(action, arm):
-        m = _pose_dp_re.match(getattr(fc, "data_path", ""))
-        if not m:
-            continue
-        bname = m.group(1)
-        if bname not in bone_id_by_name:
-            continue  # 用户自建（未同步）bone 的通道不参与
-        chan = _pose_channel_map[m.group(2)]
-        for kp in getattr(fc, "keyframe_points", []):
-            f = float(kp.co[0])
-            bone_frames.setdefault((bname, chan), set()).add(f)
-            interp_at[(bname, chan, f)] = getattr(kp, "interpolation", "LINEAR")
-    if not bone_frames:
-        result = ([], ignored_mesh)
-        _anim_last_binding, _anim_last_result = binding, result
-        return result
-
-    frames_all = sorted({f for fs in bone_frames.values() for f in fs})
-
-    # 逐帧采样 pose（相对 rest 的 delta）
-    per_bone: Dict[Tuple[str, str], Dict[float, List[float]]] = {}
-    original_frame = getattr(scene, "frame_current", 1)
+    # 整库：逐条临时挂载采样，恢复原当前
+    orig = getattr(ad, "action", None)
+    out: list = []
     try:
-        for f in frames_all:
-            scene.frame_set(int(f))
-            try:
-                import bpy
-                vl = getattr(bpy.context, "view_layer", None)
-                if vl is not None:
-                    vl.update()
-            except Exception:
-                pass
-            pose_bones = _evaluated_pose_bones(arm)
-            if pose_bones is None:
-                continue
-            for (bname, chan) in bone_frames:
-                if f not in bone_frames[(bname, chan)]:
-                    continue
-                try:
-                    pb = pose_bones[bname]
-                except (KeyError, AttributeError, TypeError):
-                    continue
-                if chan == "rotation":
-                    val = _pose_rotation_delta(pb, rest_rot, bname)
-                elif chan == "position":
-                    val = _pose_position_delta(pb, rest_pivot, bname,
-                                               centered_grid)
-                else:
-                    val = _pose_scale_delta(pb)
-                per_bone.setdefault((bname, chan), {})[f] = val
+        for cand in candidates:
+            if ad is not None:
+                ad.action = cand
+            e = sample_one(cand,
+                                 allow_empty=(managed_active and cand is active))
+            if e is not None:
+                out.append(e)
     finally:
-        scene.frame_set(original_frame)
-
-    # 通道独立帧集输出（bone id 与几何一致：拉取透传/名字哈希）
-    bones_out: Dict[str, Any] = {}
-    for bname in sorted({k[0] for k in bone_frames}):
-        chans: Dict[str, List[Any]] = {}
-        for chan in ("rotation", "position", "scale"):
-            kfs: List[Any] = []
-            for f in sorted(bone_frames.get((bname, chan), set())):
-                if (bname, chan) not in per_bone or f not in per_bone[(bname, chan)]:
-                    continue
-                interp = interp_at.get((bname, chan, f), "LINEAR")
-                if interp == "CONSTANT":
-                    interp_out = "step"
-                elif interp == "LINEAR":
-                    interp_out = "linear"
-                else:
-                    interp_out = "catmullrom"
-                val = per_bone[(bname, chan)][f]
-                t = frame_to_time(f, fps)
-                kfs.append({"time": round(t, 4),
-                            "value": [round(v, 4) for v in val],
-                            "interpolation": interp_out})
-            chans[chan] = kfs
-        bones_out[bone_id_by_name[bname]] = chans
-
-    hi = float(getattr(scene, "frame_end", 250) or 250)
-    length = animation_length(hi, fps)
-    animations = [{
-        "id": _anim_id(action),
-        "name": getattr(action, "name", "animation"),
-        "length": round(length, 4),
-        "loop": _anim_loop(action),
-        "fps": fps,
-        "bones": bones_out,
-    }]
-    result = (animations, ignored_mesh)
-    _anim_last_binding, _anim_last_result = binding, result
-    return result
+        if ad is not None:
+            ad.action = orig
+    _anim_last_binding, _anim_last_result = None, None
+    return (out, ignored_mesh)
 
 
 def serialize_mc_scene(scene: Any, scale: float = 16.0,
