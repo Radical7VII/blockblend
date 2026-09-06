@@ -135,3 +135,17 @@ def test_animlib_create_duplicate_remove():
     da.items.append(orphan)
     animlib.remove_managed_action(data, orphan)
     assert orphan in da.items
+
+
+def test_animlib_order_sorts_like_bb():
+    """managed_actions 按 blockblend_order(BB 展示序)排;无 order 排最后按名。"""
+    da = FakeDataActions()
+    data = _data(da)
+    run = animlib.create_managed_action(data, "Run", order=1)
+    walk = animlib.create_managed_action(data, "Walk", order=0)
+    idle = animlib.create_managed_action(data, "Idle")  # 无 order
+    got = [a.name for a in animlib.managed_actions(data.actions.items)]
+    # Walk(0) Run(1) 在前; Idle 无 order → 末尾
+    assert got[0] == "Walk" and got[1] == "Run", got
+    assert got[-1] == "Idle", got
+    assert animlib.order_of(walk) == 0
