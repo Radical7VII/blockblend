@@ -218,17 +218,11 @@ class BlockBlendPanel(bpy.types.Panel):
         row.operator("blockblend.pull", text="同步到 Blender", icon='IMPORT')
         row.operator("blockblend.push", text="推送到 Blockbench", icon='EXPORT')
 
-        # 实验性实时同步提示（2026-09-03，默认关）：核心 = 编辑完成增量推送
-        # + 插帧自动推动画 + 可见性同步（按 H 隐藏）；实验性附加项只有模式
-        # 跟随（Pose Mode ↔ BB 动画模式自动切换），在偏好设置里开
-        prefs = _prefs()
-        if prefs is not None and not getattr(
-                prefs, "blockblend_experimental_realtime", False):
-            box = layout.box()
-            box.label(text="实验性实时同步: 关（偏好设置开启）",
-                      icon='INFO')
-            box.label(text="核心: 编辑完成增量推送 + 插帧自动推动画 + 可见性同步",
-                      icon='KEYFRAME')
+        # 模式跟随（2026-09-06 起常开）：Pose Mode ↔ Blockbench 动画模式
+        box = layout.box()
+        box.label(text="模式跟随: Pose Mode ↔ Blockbench 动画模式", icon='PLAY')
+        box.label(text="核心: 编辑完成增量推送 + 插帧自动推动画 + 可见性同步",
+                  icon='KEYFRAME')
 
         # 离线导入（.bbmodel / Bedrock geometry json）在 File > Import 菜单
         #（2026-08-23 起不再占面板按钮，见 menu_func_import）

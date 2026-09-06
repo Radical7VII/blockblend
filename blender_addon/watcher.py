@@ -178,21 +178,6 @@ def _prefs():
     return addon.preferences if addon is not None else None
 
 
-def _realtime_enabled() -> bool:
-    """实验性实时同步附加项开关（偏好设置，默认关）。
-
-    2026-09-03 架构调整：实时同步降级为实验性。核心 = 编辑完成增量推送
-    （几何 + 动画关键帧，depsgraph 事件驱动，插帧自动推）+ 可见性同步
-    （按 H 隐藏是核心行为，_on_vis_poll 不受本开关影响）——**都不受本开关
-    影响**。本开关只门控「实时」附加项：模式跟随（Pose Mode ↔ BB 动画
-    模式轮询 _on_mode_poll）。
-    """
-    prefs = _prefs()
-    if prefs is None:
-        return False
-    return bool(getattr(prefs, "blockblend_experimental_realtime", False))
-
-
 def _debounce_ms():
     prefs = _prefs()
     return prefs.blockblend_debounce_ms if prefs is not None else 500
@@ -750,7 +735,7 @@ def _on_vis_poll():
     **可见性同步是核心行为（2026-09-03 用户澄清）**：按 H 隐藏/显示必须
     默认自动同步，且只同步该可见性变化——走增量链路（to_incremental 只
     upsert 指纹变化的对象，visibility 在对象指纹里），不推全量、不连带
-    其它对象。实验性实时开关（_realtime_enabled）只管模式跟随，不影响本轮询。
+    其它对象。模式跟随（Pose↔动画）走独立轮询，不影响本轮询。
     """
     global _vis_timer, _last_vis_sig
     scene = bpy.context.scene
@@ -823,9 +808,7 @@ def _on_mode_poll():
     enabled=False / 导入挂起时空转（不更新基线也不发送——停止后不应再把
     BB 的模式拽来拽去，导入期间模式切换是噪音）。
 
-    实验性实时同步附加项（2026-09-03，默认关）：关闭时此轮询整体空转——
-    不再自动切 BB 动画/编辑模式（动画关键帧数据照常同步，只是不跟随模式；
-    需要时在 BB 手动切）。核心的编辑完成增量推送不受影响。
+    模式跟随常开（2026-09-06）：Pose Mode → BB 动画模式、其它 → 编辑模式。
     """
     global _mode_timer, _last_mode
     scene = bpy.context.scene
@@ -833,8 +816,6 @@ def _on_mode_poll():
         _mode_timer = None
         return None
     if not scene.blockblend_enabled:
-        return _MODE_POLL_INTERVAL
-    if not _realtime_enabled():
         return _MODE_POLL_INTERVAL
     if _suspend_depth:
         return _MODE_POLL_INTERVAL
