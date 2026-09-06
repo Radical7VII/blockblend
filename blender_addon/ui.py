@@ -578,6 +578,7 @@ def _draw_anim_box(layout, scene):
     box = layout.box()
     row = box.row()
     row.label(text="动画（动作库）", icon='ACTION')
+    row.operator("blockblend.anim_import", text="从BB导入", icon='IMPORT')
     row.operator("blockblend.anim_new", text="新建", icon='ADD')
     if arm is None:
         box.label(text="无 blockblend armature（先导入模型）", icon='INFO')
@@ -743,6 +744,54 @@ class BlockBlendAnimDeleteOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
+
+class BlockBlendAnimImportOperator(bpy.types.Operator):
+    """从 Blockbench 拉取快照，把 BB 已有动画导入 Blender 动作库（不重建几何）。
+
+    受控 BB→BL 一次性（仅动画、仅按钮）：每条 BB 动画 → 带 blockblend_id 的
+    action，导入后可点选为当前编辑、改 loop/帧长并随 BL→BB 推回。
+    """
+    bl_idname = "blockblend.anim_import"
+    bl_label = "从 Blockbench 导入动画"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        import bpy as _b
+        scene = context.scene
+        arm = _mcblend_arm(scene)
+        if arm is None:
+            self.report({'ERROR'}, "无 blockblend armature（先导入模型）")
+            return {'CANCELLED'}
+        prefs = _prefs()
+        port = prefs.blockblend_port if prefs is not None else 32456
+        try:
+            from .client import SyncClient
+            payload, err = SyncClient.shared(port).get_snapshot()
+        except Exception as e:  # noqa: BLE001
+            self.report({'ERROR'}, f"拉取失败: {e}")
+            return {'CANCELLED'}
+        if payload is None:
+            self.report({'ERROR'}, f"拉取失败: {err}")
+            return {'CANCELLED'}
+        anims = payload.get("animations") or []
+        if not anims:
+            self.report({'WARNING'}, "Blockbench 里没有动画可导入")
+            return {'FINISHED'}
+        warnings: list = []
+        try:
+            from .jsonimport import import_animations_into
+            n = import_animations_into(scene, _b.data, arm, anims,
+                                       warnings=warnings)
+        except Exception as e:  # noqa: BLE001
+            self.report({'ERROR'}, f"导入动画失败: {e}")
+            return {'CANCELLED'}
+        msg = f"已导入 {n} 条动画到动作库"
+        if warnings:
+            msg += f"；{len(warnings)} 条提示（首条: {warnings[0]}）"
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendPushOperator,
             BlockBlendImportJsonOperator,
@@ -751,6 +800,7 @@ _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendAnimUseOperator, BlockBlendAnimLoopOperator,
             BlockBlendAnimNewOperator, BlockBlendAnimDupOperator,
             BlockBlendAnimRenameOperator, BlockBlendAnimDeleteOperator,
+            BlockBlendAnimImportOperator,
             BlockBlendPanel)
 
 

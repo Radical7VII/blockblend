@@ -867,3 +867,106 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
     while not runner.done:
         runner.step(1 << 30)
     return runner.armature, runner.stats
+
+
+def import_animations_into(scene: Any, data: Any, arm: Any,
+                           animations: List[Dict[str, Any]],
+                           id2name: Optional[Dict[str, str]] = None,
+                           warnings: Optional[List[str]] = None) -> int:
+    """BB→BL 动画导入（受控按钮，2026-09-06）：把 payload.animations 灌进
+    **既有** mcblend armature 的动作库，不重建几何。
+
+    每条 payload 动画 = 一个带 blockblend_id 的 action（见 animlib 模型）：
+    find_or_create 按 id 复用/新建，写 loop/长度/帧范围，再逐 bone 用
+    _anim_write_bone 落 fcurve（pose bone basis，rest 隐式 0/0/1）。upsert
+    语义：不删除本地已有的动作库 action（可能有 BL 新建、BB 还没有的）；
+    只按 payload 覆盖同名(id)动画。结束恢复导入前的当前编辑动画。
+
+    返回导入条数；id2name 缺省从 arm.blockblend_bb_bones（name→{id}）反查
+    （BB 动画 bone 键是 id）。未知 bone 记 warning 跳过。
+    """
+    if id2name is None:
+        id2name = {}
+        # 从 arm 存值（name → {id,pivot,rotation}）反查 bone id → name。存值在
+        # 真 bpy 是 IDPropertyGroup（arm.get(...) 或其嵌套值都支持 []/keys），
+        # 离线是 dict；逐层健壮取 id，避免依赖某个模块的 _as_dict（jsonimport
+        # 未定义，直接 import serialize_mc 会成环）。
+        try:
+            raw = arm.get("blockblend_bb_bones")
+        except Exception:
+            raw = None
+        items = []
+        if raw is not None:
+            try:
+                items = list(raw.items())
+            except Exception:
+                try:
+                    items = list(raw.keys())
+                    items = [(k, raw[k]) for k in items]
+                except Exception:
+                    items = []
+        for name, sv in items:
+            iid = None
+            try:
+                iid = sv["id"]
+            except Exception:
+                try:
+                    iid = sv.get("id")
+                except Exception:
+                    iid = None
+            if iid:
+                id2name[str(iid)] = str(name)
+    warnings = warnings if warnings is not None else []
+    from .coord import effective_fps
+    fps = effective_fps(scene)
+    from .importer import _find_or_create_action
+    from . import animlib
+    # 记录并摘除当前编辑，避免构建过程 ad.action 反复切换污染
+    orig_action = None
+    try:
+        ad = getattr(arm, "animation_data", None)
+        orig_action = getattr(ad, "action", None) if ad is not None else None
+    except Exception:
+        pass
+    count = 0
+    try:
+        for a in animations:
+            aid = a.get("id")
+            if aid is None:
+                continue
+            try:
+                action = _find_or_create_action(data, a)
+            except Exception as e:  # noqa: BLE001
+                warnings.append(f"动画 {a.get('name')}: 建 action 失败 {e}")
+                continue
+            fe = None
+            try:
+                fe = int(round(float(a.get("length") or 0.0) * fps)) + 1
+            except (TypeError, ValueError):
+                fe = None
+            animlib.init_managed_action(action, str(a.get("name") or action.name),
+                                        str(aid),
+                                        loop=str(a.get("loop") or "once"),
+                                        frame_end=fe)
+            bones = (a.get("bones") or {}) if isinstance(a.get("bones"), dict) else {}
+            for bone_id, channels in bones.items():
+                bname = id2name.get(str(bone_id))
+                if bname is None:
+                    warnings.append(
+                        f"动画 {a.get('name')}: bone {bone_id} 不在 armature，跳过")
+                    continue
+                try:
+                    _anim_write_bone(scene, arm, action, bname, channels,
+                                     fps, warnings)
+                except Exception as e:  # noqa: BLE001
+                    warnings.append(
+                        f"动画 {a.get('name')}: bone {bname} 写入失败 {e}")
+            count += 1
+    finally:
+        try:
+            ad = getattr(arm, "animation_data", None)
+            if ad is not None:
+                ad.action = orig_action
+        except Exception:
+            pass
+    return count
