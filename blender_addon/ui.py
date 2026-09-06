@@ -185,6 +185,14 @@ def _mesh_objects(scene):
             yield obj
 
 
+def _mcblend_arm(scene):
+    """场景里 blockblend mcblend 导入的 armature（动画载体）。"""
+    for o in getattr(scene, "objects", ()) or ():
+        if getattr(o, "type", None) == 'ARMATURE'                 and o.get("blockblend_bb_bones"):
+            return o
+    return None
+
+
 class BlockBlendPanel(bpy.types.Panel):
     bl_label = "BlockBlend"
     bl_idname = "VIEW3D_PT_blockblend"
@@ -248,6 +256,8 @@ class BlockBlendPanel(bpy.types.Panel):
         # 2026-08-22 移除「检查模型」（像素不对齐是正常现象，其余提示价值低）。
         row = layout.row(align=True)
         row.operator("blockblend.snap_grid", text="吸附像素网格", icon='SNAP_GRID')
+
+        _draw_anim_box(layout, scene)
 
         # 活动 cube 的 Bedrock 专属属性：inflate 在 Blender 里没有原生载体，
         # 存对象自定义属性并在这里给入口——否则用户根本改不到，正向同步等于
@@ -528,11 +538,219 @@ class BlockBlendInflateOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
+
+# ── 动画管理（动作库，2026-09-06）────────────────────────────
+# 见 docs/specs/2026-09-06 动画管理：每条 BB 动画 = 一个带 blockblend_id 的
+# action；「当前编辑动画」= mcblend armature 的 active action。动作库逻辑在
+# animlib（纯、可 offline 测），这里只是薄算子 + 面板。
+
+def _action_by_id(anim_id: str):
+    """按 blockblend_id 找 action（动作库）。"""
+    import bpy as _b
+    for a in _b.data.actions:
+        try:
+            if str(a.get("blockblend_id", "")) == anim_id:
+                return a
+        except Exception:
+            continue
+    return None
+
+
+def _push_if_current(action, context):
+    """若该 action 正是当前编辑动画 → 手动推一次（loop/改名要落 BB）。"""
+    from . import animlib, watcher
+    arm = _mcblend_arm(context.scene)
+    cur = animlib.current_action(arm) if arm else None
+    if cur is not None and cur is action and not watcher._suspend_depth:
+        try:
+            watcher.sync_now(manual=True)
+        except Exception:
+            pass
+
+
+def _draw_anim_box(layout, scene):
+    from . import animlib
+    import bpy as _b
+    actions = animlib.managed_actions(_b.data.actions)
+    arm = _mcblend_arm(scene)
+    cur = animlib.current_action(arm) if arm else None
+    cur_id = animlib._g(cur, "blockblend_id") if cur is not None else None
+    box = layout.box()
+    row = box.row()
+    row.label(text="动画（动作库）", icon='ACTION')
+    row.operator("blockblend.anim_new", text="新建", icon='ADD')
+    if arm is None:
+        box.label(text="无 blockblend armature（先导入模型）", icon='INFO')
+        return
+    if not actions:
+        box.label(text="动作库为空：新建或在 Blender 建 action 并登记", icon='INFO')
+    for a in actions:
+        aid = animlib._g(a, "blockblend_id")
+        lp = animlib._g(a, "blockblend_loop", "once") or "once"
+        iscur = aid == cur_id
+        r = box.row(align=True)
+        use = r.operator("blockblend.anim_use", text="",
+                         icon='PLAY' if iscur else 'BLANK1', depress=iscur)
+        use.anim_id = aid
+        r.label(text=(a.name + ("  ●当前" if iscur else "")))
+        lop = r.operator("blockblend.anim_loop",
+                         text=_LOOP_TEXTS.get(lp, lp))
+        lop.anim_id = aid
+    crow = box.row(align=True)
+    if cur is not None:
+        crow.label(text=f"当前编辑: {cur.name}")
+    else:
+        crow.label(text="当前编辑: 无")
+    d = crow.operator("blockblend.anim_dup", text="复制当前")
+    d.anim_id = cur_id or ""
+    ren = crow.operator("blockblend.anim_rename", text="改名当前")
+    ren.anim_id = cur_id or ""
+    dele = crow.operator("blockblend.anim_delete", text="删除当前")
+    dele.anim_id = cur_id or ""
+
+
+class BlockBlendAnimUseOperator(bpy.types.Operator):
+    """把动作库里某条动画设为当前编辑（切 armature active action + 恢复帧长）。"""
+    bl_idname = "blockblend.anim_use"
+    bl_label = "设为当前编辑动画"
+    bl_options = {'REGISTER', 'UNDO'}
+    anim_id: bpy.props.StringProperty()
+
+    def execute(self, context):
+        from . import animlib
+        arm = _mcblend_arm(context.scene)
+        if arm is None:
+            self.report({'ERROR'}, "无 blockblend armature")
+            return {'CANCELLED'}
+        a = _action_by_id(self.anim_id)
+        if a is None:
+            self.report({'ERROR'}, f"找不到动画 id={self.anim_id}")
+            return {'CANCELLED'}
+        animlib.activate_action(context.scene, arm, a)
+        self.report({'INFO'}, f"当前编辑动画: {a.name}")
+        return {'FINISHED'}
+
+
+class BlockBlendAnimLoopOperator(bpy.types.Operator):
+    """轮换动画 loop：once→loop→hold→once。当前动画改完即推给 BB。"""
+    bl_idname = "blockblend.anim_loop"
+    bl_label = "循环形式"
+    bl_options = {'REGISTER', 'UNDO'}
+    anim_id: bpy.props.StringProperty()
+
+    def execute(self, context):
+        from . import animlib
+        a = _action_by_id(self.anim_id)
+        if a is None:
+            self.report({'ERROR'}, "找不到动画")
+            return {'CANCELLED'}
+        lp = animlib.cycle_loop(a)
+        _push_if_current(a, context)
+        self.report({'INFO'}, f"{a.name} loop -> {lp}")
+        return {'FINISHED'}
+
+
+class BlockBlendAnimNewOperator(bpy.types.Operator):
+    """新建一条动画（动作库新 action），设为当前编辑。"""
+    bl_idname = "blockblend.anim_new"
+    bl_label = "新建动画"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        import bpy as _b
+        from . import animlib
+        arm = _mcblend_arm(context.scene)
+        if arm is None:
+            self.report({'ERROR'}, "无 blockblend armature")
+            return {'CANCELLED'}
+        a = animlib.create_managed_action(_b.data, "Animation")
+        animlib.activate_action(context.scene, arm, a)
+        self.report({'INFO'}, f"新建动画: {a.name}（已设为当前，插帧后自动推）")
+        return {'FINISHED'}
+
+
+class BlockBlendAnimDupOperator(bpy.types.Operator):
+    """复制当前动画（含关键帧）为新动画并设为当前。"""
+    bl_idname = "blockblend.anim_dup"
+    bl_label = "复制动画"
+    bl_options = {'REGISTER', 'UNDO'}
+    anim_id: bpy.props.StringProperty()
+
+    def execute(self, context):
+        import bpy as _b
+        from . import animlib
+        arm = _mcblend_arm(context.scene)
+        if arm is None:
+            self.report({'ERROR'}, "无 blockblend armature")
+            return {'CANCELLED'}
+        src = _action_by_id(self.anim_id) if self.anim_id else animlib.current_action(arm)
+        if src is None:
+            self.report({'ERROR'}, "无当前动画可复制")
+            return {'CANCELLED'}
+        n = animlib.duplicate_managed_action(_b.data, src)
+        animlib.activate_action(context.scene, arm, n)
+        self.report({'INFO'}, f"已复制为: {n.name}")
+        return {'FINISHED'}
+
+
+class BlockBlendAnimRenameOperator(bpy.types.Operator):
+    """重命名动画（BB name = action name）。"""
+    bl_idname = "blockblend.anim_rename"
+    bl_label = "重命名动画"
+    bl_options = {'REGISTER', 'UNDO'}
+    anim_id: bpy.props.StringProperty()
+    new_name: bpy.props.StringProperty(name="新名字")
+
+    def invoke(self, context, event):
+        from . import animlib
+        arm = _mcblend_arm(context.scene)
+        cur = animlib.current_action(arm) if arm else None
+        if cur is None:
+            self.report({'ERROR'}, "无当前动画可改名")
+            return {'CANCELLED'}
+        self.anim_id = animlib._g(cur, "blockblend_id") or ""
+        self.new_name = cur.name
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        from . import animlib
+        a = _action_by_id(self.anim_id)
+        if a is None:
+            self.report({'ERROR'}, "找不到动画")
+            return {'CANCELLED'}
+        a.name = self.new_name
+        _push_if_current(a, context)
+        self.report({'INFO'}, f"已改名: {a.name}")
+        return {'FINISHED'}
+
+
+class BlockBlendAnimDeleteOperator(bpy.types.Operator):
+    """删除动画（动作库移除 action；若是当前先摘除）。"""
+    bl_idname = "blockblend.anim_delete"
+    bl_label = "删除动画"
+    bl_options = {'REGISTER', 'UNDO'}
+    anim_id: bpy.props.StringProperty()
+
+    def execute(self, context):
+        import bpy as _b
+        from . import animlib
+        a = _action_by_id(self.anim_id) if self.anim_id else None
+        if a is None:
+            self.report({'ERROR'}, "无当前动画可删除")
+            return {'CANCELLED'}
+        animlib.remove_managed_action(_b.data, a, _mcblend_arm(context.scene))
+        self.report({'INFO'}, f"已删除动画: {a.name if hasattr(a,'name') else self.anim_id}（BB 侧删除见回推切片）")
+        return {'FINISHED'}
+
+
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendPushOperator,
             BlockBlendImportJsonOperator,
             BlockBlendSnapOperator,
             BlockBlendInflateOperator,
+            BlockBlendAnimUseOperator, BlockBlendAnimLoopOperator,
+            BlockBlendAnimNewOperator, BlockBlendAnimDupOperator,
+            BlockBlendAnimRenameOperator, BlockBlendAnimDeleteOperator,
             BlockBlendPanel)
 
 

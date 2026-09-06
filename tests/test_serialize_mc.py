@@ -1230,3 +1230,25 @@ def test_serialize_mc_bone_reparent_roundtrip():
     got_p = ob["Leg"]["pivot"]
     assert all(abs(got_p[i] - [0, 4, 0][i]) < 1e-6 for i in range(3)), \
         f"bone pivot 是绝对模型坐标，重挂不变: {got_p}"
+
+
+def test_serialize_mc_anim_loop_priority():
+    """动画 loop：action 自定义属性 blockblend_loop(once/loop/hold) 优先，
+    缺省回落 use_cyclic。hold 随同步发给 BB（面板写入 > 旧 use_cyclic）。"""
+    from blender_addon.serialize_mc import _anim_loop
+    # hold（动画管理面板写入）优先于 use_cyclic
+    a = _FakeAction("A", [], use_cyclic=False)
+    a["blockblend_loop"] = "hold"
+    assert _anim_loop(a) == "hold"
+    # once 显式覆盖旧 use_cyclic=True 环路
+    b = _FakeAction("B", [], use_cyclic=True)
+    b["blockblend_loop"] = "once"
+    assert _anim_loop(b) == "once"
+    # loop 显式
+    c = _FakeAction("C", [], use_cyclic=False)
+    c["blockblend_loop"] = "loop"
+    assert _anim_loop(c) == "loop"
+    # 无面板属性 → 回落 use_cyclic
+    assert _anim_loop(_FakeAction("D", [], use_cyclic=True)) == "loop"
+    assert _anim_loop(_FakeAction("E", [], use_cyclic=False)) == "once"
+    assert _anim_loop(_FakeAction("F", [])) == "once"

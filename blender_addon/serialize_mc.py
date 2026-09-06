@@ -497,7 +497,7 @@ def _anim_binding(action: Any, scene: Any, scale: float, fps: float,
         None if action is None else (
             getattr(action, "name", ""),
             _anim_id(action),
-            bool(getattr(action, "use_cyclic", False)),
+            _anim_loop(action),
             tuple(float(x) for x in fr) if fr else None,
         ),
     )
@@ -599,6 +599,29 @@ def _pose_delta_zero(rot: List[float], pos: List[float], scl: List[float],
         if abs(v - 1.0) > _POSE_DELTA_EPS:
             return False
     return True
+
+
+_LOOP_VALUES = ("once", "loop", "hold")
+
+
+def _anim_loop(action) -> str:
+    """action 的 loop 形式（once/loop/hold），对齐 Blockbench 枚举。
+
+    优先读 action 自定义属性 `blockblend_loop`（动画管理面板写入）；缺省回退
+    `use_cyclic`（True → loop，False → once）。hold = 播一次停在末帧（BB
+    loop:hold；Blender 无原生逐动画载体，存属性随同步发给 BB）。
+    """
+    v = None
+    try:
+        v = action["blockblend_loop"]  # item 访问兼容真 bpy 与测试假 action
+    except Exception:
+        try:
+            v = getattr(action, "blockblend_loop", None)
+        except Exception:
+            v = None
+    if v in _LOOP_VALUES:
+        return v
+    return "loop" if bool(getattr(action, "use_cyclic", False)) else "once"
 
 
 def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
@@ -725,14 +748,13 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             chans[chan] = kfs
         bones_out[bone_id_by_name[bname]] = chans
 
-    use_cyclic = bool(getattr(action, "use_cyclic", False))
     hi = float(getattr(scene, "frame_end", 250) or 250)
     length = animation_length(hi, fps)
     animations = [{
         "id": _anim_id(action),
         "name": getattr(action, "name", "animation"),
         "length": round(length, 4),
-        "loop": "loop" if use_cyclic else "once",
+        "loop": _anim_loop(action),
         "fps": fps,
         "bones": bones_out,
     }]
