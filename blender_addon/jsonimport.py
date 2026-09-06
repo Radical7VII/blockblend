@@ -697,7 +697,8 @@ class GeometryImport:
                     fe = None
             animlib.init_managed_action(
                 action, str(anim.get("name") or action.name), str(aid),
-                loop=str(anim.get("loop") or "once"), frame_end=fe)
+                loop=str(anim.get("loop") or "once"), frame_end=fe,
+                origin="bb")
         except Exception:
             pass
         self._anim_actions[aid] = action
@@ -964,7 +965,8 @@ def import_animations_into(scene: Any, data: Any, arm: Any,
             animlib.init_managed_action(action, str(a.get("name") or action.name),
                                         str(aid),
                                         loop=str(a.get("loop") or "once"),
-                                        frame_end=fe)
+                                        frame_end=fe,
+                                        origin="bb")
             bones = (a.get("bones") or {}) if isinstance(a.get("bones"), dict) else {}
             for bone_id, channels in bones.items():
                 bname = id2name.get(str(bone_id))

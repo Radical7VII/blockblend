@@ -697,7 +697,9 @@ class BlockBlendAnimNewOperator(bpy.types.Operator):
             return {'CANCELLED'}
         a = animlib.create_managed_action(_b.data, "Animation")
         animlib.activate_action(context.scene, arm, a)
-        self.report({'INFO'}, f"新建动画: {a.name}（已设为当前，插帧后自动推）")
+        # 立即手动推一次：整库序列化会让这条新动画(空)出现在 BB，不等插帧
+        _sync_now_guarded(context)
+        self.report({'INFO'}, f"新建动画: {a.name}（已设为当前并推 BB）")
         return {'FINISHED'}
 
 
@@ -721,7 +723,8 @@ class BlockBlendAnimDupOperator(bpy.types.Operator):
             return {'CANCELLED'}
         n = animlib.duplicate_managed_action(_b.data, src)
         animlib.activate_action(context.scene, arm, n)
-        self.report({'INFO'}, f"已复制为: {n.name}")
+        _sync_now_guarded(context)
+        self.report({'INFO'}, f"已复制为: {n.name}（已推 BB）")
         return {'FINISHED'}
 
 

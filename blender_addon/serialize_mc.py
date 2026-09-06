@@ -604,6 +604,22 @@ def _pose_delta_zero(rot: List[float], pos: List[float], scl: List[float],
 _LOOP_VALUES = ("once", "loop", "hold")
 
 
+def _is_bl_created(action) -> bool:
+    """该 action 是否为 BL 端新建（blockblend_origin=='blender'）。
+
+    空动画只有 BL 新建的才同步（BB 那边没有待保护内容）；从 BB 导入但 BL
+    因无法数值化而空（origin='bb'/缺失）的不发空，避免把 BB 侧 molang 等
+    内容清掉。
+    """
+    try:
+        return action["blockblend_origin"] == "blender"
+    except Exception:
+        try:
+            return getattr(action, "blockblend_origin", None) == "blender"
+        except Exception:
+            return False
+
+
 def _anim_loop(action) -> str:
     """action 的 loop 形式（once/loop/hold），对齐 Blockbench 枚举。
 
@@ -789,7 +805,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         try:
             if ad is not None:
                 ad.action = active
-            e = sample_one(active, allow_empty=managed_active)
+            e = sample_one(active, allow_empty=(managed_active or _is_bl_created(active)))
             anims = [e] if e is not None else []
         finally:
             if ad is not None:
@@ -806,7 +822,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             if ad is not None:
                 ad.action = cand
             e = sample_one(cand,
-                                 allow_empty=(managed_active and cand is active))
+                                 allow_empty=((managed_active and cand is active)
+                                             or _is_bl_created(cand)))
             if e is not None:
                 out.append(e)
     finally:

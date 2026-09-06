@@ -65,9 +65,12 @@ def new_animation_id() -> str:
 def init_managed_action(action: Any, name: str, anim_id: str,
                         loop: str = "once",
                         frame_start: Optional[int] = None,
-                        frame_end: Optional[int] = None) -> Any:
-    """把 action 登记为 BlockBlend 动画(写 id/loop/帧范围)。就地改并返回。"""
+                        frame_end: Optional[int] = None,
+                        origin: Optional[str] = None) -> Any:
+    """把 action 登记为 BlockBlend 动画(写 id/loop/帧范围/来源)。就地改返回。"""
     _s(action, "blockblend_id", anim_id)
+    if origin is not None:
+        _s(action, "blockblend_origin", origin)
     set_loop(action, loop if loop in LOOP_VALUES else "once")
     if frame_start is not None:
         _s(action, "blockblend_frame_start", int(frame_start))
@@ -168,7 +171,8 @@ def create_managed_action(bpy_data: Any, name: str,
     """新建一个登记的 action(bpy.data.actions.new + 登记)。"""
     a = bpy_data.actions.new(name)
     return init_managed_action(a, name,
-                               anim_id or new_animation_id(), loop=loop)
+                               anim_id or new_animation_id(), loop=loop,
+                               origin="blender")
 
 
 def duplicate_managed_action(bpy_data: Any, src: Any,
@@ -177,7 +181,8 @@ def duplicate_managed_action(bpy_data: Any, src: Any,
     a = src.copy()
     a.name = new_name or f"{_g(src, 'name', 'animation')} copy"
     return init_managed_action(a, a.name, new_animation_id(),
-                               loop=_g(src, "blockblend_loop", "once") or "once")
+                               loop=_g(src, "blockblend_loop", "once") or "once",
+                               origin="blender")
 
 
 def remove_managed_action(bpy_data: Any, action: Any, arm: Any = None) -> None:
