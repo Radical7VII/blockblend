@@ -678,27 +678,120 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         if oad is not None and getattr(oad, "action", None) is not None:
             ignored_mesh += 1
 
-    # 候选动作（managed）：active 恒进；其余从 bpy.data.actions 收 managed
-    #（离线 dict 场景无 bpy.data → 只有 active，行为同旧单条）。
-    candidates = []
-    seen = set()
-    if active is not None:
-        candidates.append(active)
-        seen.add(id(active))
+    # 候选动画（2026-09-06 v2）：
+    # - arm 有注册表(blockblend_anims) → 逐 entry 解析内容 action；缺失时
+    #   blender/缺失来源轨重建空 action 不丢轨；origin=bb 的空轨跳过(molang
+    #   保护)；active 未登记但带已同步内容 → 收养进注册表(编辑即推,同旧语义)。
+    # - legacy(无注册表,旧文件迁移前/离线单测) → active + 扫描 managed action。
+    # 候选顺序 = 注册表序 = BB 展示序。
     try:
-        import bpy as _b
-        for a in _b.data.actions:
-            if id(a) in seen:
-                continue
-            if is_managed(a):
-                candidates.append(a)
-                seen.add(id(a))
+        import bpy as _b  # noqa: F401
     except Exception:
-        pass
-    if not candidates:
+        _b = None
+    from . import animlib as _al
+    registry_arm = _al.has_registry(arm) and _b is not None
+    pairs = []  # [(entry|None, action)]
+    meta = {}   # id(action) -> entry
+    if registry_arm:
+        seen = set()
+        for e in _al.entries(arm):
+            a = _al.entry_action(_b.data, e)
+            if a is None:
+                if e.get("origin") == "bb":
+                    continue
+                try:
+                    a = _b.data.actions.new(e.get("name") or "Animation")
+                except Exception:
+                    a = None
+                if a is not None:
+                    _al.init_managed_action(
+                        a, e.get("name") or a.name, e["id"],
+                        loop=e.get("loop") or "once",
+                        frame_start=e.get("frame_start"),
+                        frame_end=e.get("frame_end"),
+                        origin=e.get("origin") or "blender")
+                    e["action"] = str(getattr(a, "name", ""))
+            if a is None:
+                continue
+            pairs.append((e, a))
+            seen.add(id(a))
+            meta[id(a)] = e
+        if active is not None and id(active) not in seen:
+            has_synced = is_managed(active)
+            if not has_synced:
+                for fc in _anim_fcurves(active, arm):
+                    m = _pose_dp_re.match(getattr(fc, "data_path", ""))
+                    if m and m.group(1) in bone_id_by_name:
+                        has_synced = True
+                        break
+            if has_synced:
+                try:
+                    aid = active["blockblend_id"]
+                except Exception:
+                    try:
+                        aid = getattr(active, "blockblend_id", None)
+                    except Exception:
+                        aid = None
+                if not aid:
+                    aid = _al.new_animation_id()
+                e = _al.upsert_entry(
+                    _b.data, arm,
+                    {"id": str(aid),
+                     "name": str(getattr(active, "name", "animation")),
+                     "loop": _al._g(active, "blockblend_loop", "once") or "once",
+                     "origin": "blender",
+                     "action": str(getattr(active, "name", "")),
+                     "frame_start": None, "frame_end": None})
+                pairs.append((e, active))
+                meta[id(active)] = e
+    else:
+        seen = set()
+        if active is not None:
+            pairs.append((None, active))
+            seen.add(id(active))
+        try:
+            for a in _b.data.actions:
+                if id(a) in seen:
+                    continue
+                if is_managed(a):
+                    pairs.append((None, a))
+                    seen.add(id(a))
+        except Exception:
+            pass
+    if not pairs:
         result = ([], ignored_mesh)
         _anim_last_binding, _anim_last_result = None, None
         return result
+
+    def _cand_frames(action: Any):
+        """该条动画自己的帧范围：注册表 entry 优先,action 镜像次之。
+        legacy(meta 空)返回 (None,None) → 长度用场景范围(旧行为不变)。"""
+        e = meta.get(id(action))
+        if e is None:
+            return (None, None)
+        fs, fe = e.get("frame_start"), e.get("frame_end")
+        if fs is None and fe is None:
+            try:
+                fs = action["blockblend_frame_start"]
+            except Exception:
+                fs = getattr(action, "blockblend_frame_start", None)
+            try:
+                fe = action["blockblend_frame_end"]
+            except Exception:
+                fe = getattr(action, "blockblend_frame_end", None)
+        return (fs, fe)
+
+    def _anim_length(action: Any) -> float:
+        _fs, _fe = _cand_frames(action)
+        fe = _fe if _fe is not None \
+            else float(getattr(scene, "frame_end", 250) or 250)
+        return round(animation_length(fe, fps), 4)
+
+    def _cand_loop(action: Any) -> str:
+        e = meta.get(id(action))
+        if e is not None and e.get("loop") in _LOOP_VALUES:
+            return e["loop"]
+        return _anim_loop(action)
 
     # 采样单条 action（调用前已把 arm ad.action 设成它，fcurve/slot 一致）
     def sample_one(cand: Any, allow_empty: bool):
@@ -721,9 +814,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             return None if not allow_empty else {
                 "id": _anim_id(cand),
                 "name": getattr(cand, "name", "animation"),
-                "length": round(animation_length(
-                    float(getattr(scene, "frame_end", 250) or 250), fps), 4),
-                "loop": _anim_loop(cand),
+                "length": _anim_length(cand),
+                "loop": _cand_loop(cand),
                 "fps": fps,
                 "bones": {},
             }
@@ -783,15 +875,16 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         return {
             "id": _anim_id(cand),
             "name": getattr(cand, "name", "animation"),
-            "length": round(animation_length(
-                float(getattr(scene, "frame_end", 250) or 250), fps), 4),
-            "loop": _anim_loop(cand),
+            "length": _anim_length(cand),
+            "loop": _cand_loop(cand),
             "fps": fps,
             "bones": bones_out,
         }
 
-    # 单条（只有 active 且带内容）走原懒缓存：指纹不变跳过重采样
-    single_content = (len(candidates) == 1 and candidates[0] is active)
+    # 单条（只有 active 且带内容）走原懒缓存：指纹不变跳过重采样。
+    # 注册表场景没有 active 单条(注册表在 → 至少按 entries 走整库)；
+    single_content = (not registry_arm and len(pairs) == 1
+                      and pairs[0][1] is active)
     if single_content:
         bone_channels = set()
         for fc in _anim_fcurves(active, arm):
@@ -816,16 +909,22 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         _anim_last_binding, _anim_last_result = binding, result
         return result
 
-    # 整库：逐条临时挂载采样，恢复原当前
+    # 整库：逐条临时挂载采样，恢复原当前。空判定：active 恒带出；注册表轨
+    # 只有明确 origin=bb 的空跳过(molang 保护)，缺失来源按 blender 带出；
+    # legacy 同旧(_is_bb_origin 读 action 镜像)。
     orig = getattr(ad, "action", None)
     out: list = []
     try:
-        for cand in candidates:
+        for (cand_e, cand) in pairs:
             if ad is not None:
                 ad.action = cand
-            e = sample_one(cand,
-                                 allow_empty=((managed_active and cand is active)
-                                             or not _is_bb_origin(cand)))
+            if cand_e is not None:
+                allow_empty = ((managed_active and cand is active)
+                               or cand_e.get("origin", "blender") != "bb")
+            else:
+                allow_empty = ((managed_active and cand is active)
+                               or not _is_bb_origin(cand))
+            e = sample_one(cand, allow_empty)
             if e is not None:
                 out.append(e)
     finally:

@@ -350,13 +350,17 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
 
 
 def _anim_cleanup(scene: Any, data: Any,
-                  animations: List[Dict[str, Any]]) -> None:
+                  animations: List[Dict[str, Any]],
+                  arm: Any = None) -> None:
     """动画全量对齐收尾：删除差集 + frame_end 只扩不缩。
 
     拉取/导入是**全量快照**语义（与几何对齐）：blockblend_id 不在新 payload
     的插件 action 删除（先解绑再 remove，真实 bpy users>0 会抛）。用户自建
     action（无 blockblend_id）不碰。frame_end 只扩不缩（reverse-sync spec
     §5.2）：保证动画可完整播放；用户已有更长的播放范围不被压缩。
+
+    arm 传入时同步注册表：origin=bb 且不在 payload 的 entry 一并移除
+    （2026-09-06 v2,注册表=库身份;action 删除后 entry 不留幽灵轨）。
     """
     from .importer import _get_action_id, _unassign_action
     new_ids = {a.get("id") for a in animations}
@@ -382,6 +386,18 @@ def _anim_cleanup(scene: Any, data: Any,
                 data.actions.remove(action)
             except (TypeError, RuntimeError):
                 pass
+
+    # 注册表对齐(仅 arm 场景)：bb 且 payload 没有 → 摘 entry
+    if arm is not None:
+        try:
+            from . import animlib
+            if animlib.has_registry(arm):
+                keep = [e for e in animlib.entries(arm)
+                        if e.get("origin") != "bb"
+                        or e.get("id") in new_ids]
+                animlib.store(arm, keep)
+        except Exception:
+            pass
 
     max_len = max((float(a.get("length") or 0) for a in animations),
                   default=0.0)
@@ -754,9 +770,34 @@ class GeometryImport:
                 f"动画 {anim.get('name')}: bone {bname} 写入失败: {e}")
 
     def _finish_animations(self) -> None:
-        """动画全量对齐收尾（删除差集 + frame_end 扩展），见 _anim_cleanup。"""
+        """动画全量对齐收尾：删除差集 + frame_end 扩展 + 注册表登记。
+
+        _anim_cleanup(带 arm)先把 BB 已删/缺失的 bb 轨清掉;再把建出的
+        action 按 payload 序登记进 arm 注册表,顺序=BB 展示序,BL 已有轨
+        (blender origin,全量导入不清)排在其后。
+        """
         if self.animations:
-            _anim_cleanup(self.scene, self._bpy.data, self.animations)
+            arm = getattr(self, "armature", None)
+            _anim_cleanup(self.scene, self._bpy.data, self.animations,
+                          arm=arm)
+            try:
+                from . import animlib
+                if arm is not None:
+                    # 首次:把建出的 action(origin=bb)迁成注册表
+                    animlib.ensure_entries(arm, self._bpy.data.actions)
+                    if animlib.has_registry(arm):
+                        payload_ids = [str(a.get("id")) for a in
+                                       self.animations if a.get("id")]
+                        es = animlib.entries(arm)
+                        ordered = []
+                        rest = []
+                        for e in es:
+                            (ordered if e["id"] in payload_ids
+                             else rest).append(e)
+                        ordered.sort(key=lambda e: payload_ids.index(e["id"]))
+                        animlib.store(arm, ordered + rest)
+            except Exception:
+                pass
 
     # ── 各工作项实现（mcblend 构建序列逐项复刻）──────────────────
 
@@ -963,6 +1004,14 @@ def import_animations_into(scene: Any, data: Any, arm: Any,
     fps = effective_fps(scene)
     from .importer import _find_or_create_action
     from . import animlib
+    # 注册表(2026-09-06 v2):先迁移旧动作库到 arm 注册表,导入按 payload 序
+    # upsert;已存在的 entry(如 BL 新建并已推给 BB 的同 id)保留其 origin,
+    # 新的记 origin=bb。
+    try:
+        import bpy as _b
+        animlib.ensure_entries(arm, _b.data.actions)
+    except Exception:
+        pass
     # 记录并摘除当前编辑，避免构建过程 ad.action 反复切换污染
     orig_action = None
     try:
@@ -972,7 +1021,7 @@ def import_animations_into(scene: Any, data: Any, arm: Any,
         pass
     count = 0
     try:
-        for _order_idx, a in enumerate(animations):
+        for a in animations:
             aid = a.get("id")
             if aid is None:
                 continue
@@ -986,11 +1035,22 @@ def import_animations_into(scene: Any, data: Any, arm: Any,
                 fe = int(round(float(a.get("length") or 0.0) * fps)) + 1
             except (TypeError, ValueError):
                 fe = None
+            old = animlib.entry_for_id(arm, str(aid))
+            origin = (old.get("origin") if old is not None else None) or "bb"
             animlib.init_managed_action(action, str(a.get("name") or action.name),
                                         str(aid),
                                         loop=str(a.get("loop") or "once"),
                                         frame_end=fe,
-                                        origin="bb", order=_order_idx)
+                                        origin=origin)
+            animlib.upsert_entry(data, arm, {
+                "id": str(aid),
+                "name": str(a.get("name") or action.name),
+                "loop": str(a.get("loop") or "once"),
+                "origin": origin,
+                "action": str(getattr(action, "name", "")),
+                "frame_start": None,
+                "frame_end": fe,
+            }, action=action)
             bones = (a.get("bones") or {}) if isinstance(a.get("bones"), dict) else {}
             for bone_id, channels in bones.items():
                 bname = id2name.get(str(bone_id))

@@ -33,17 +33,26 @@ geo=payload_to_geometry(payload)
 r=GeometryImport(scene, geo, with_armature=True, animations=payload["animations"])
 while not r.done: r.step(1<<30)
 arm=next(o for o in scene.objects if o.type=='ARMATURE')
-# BL 新建 3 条空(origin=blender)
+# 注册表(2026-09-06 v2):BL 新建走 add_entry(末尾追加,origin=blender)
+ids={}
 for nm in ("New1","New2","New3"):
-    animlib.create_managed_action(bpy.data, nm)
-# 一条「从BB导入但BL空」: origin=bb 非当前
-bbempty=bpy.data.actions.new("BBOnly"); animlib.init_managed_action(bbempty,"BBOnly","x_bbonly",origin="bb")
-# 设当前 = New3
-animlib.activate_action(scene, arm, bpy.data.actions.get("New3"))
+    ids[nm]=animlib.add_entry(bpy.data, arm, name=nm)["id"]
+# 一条「从BB导入但BL空」: origin=bb 非当前(注册表里有轨,序列化不带内容)
+animlib.add_entry(bpy.data, arm, name="BBOnly", anim_id="x_bbonly",
+                  origin="bb")
+# 设当前 = New3(注册表 id)
+assert animlib.activate(scene, arm, ids["New3"])
 pl,_=serialize_mc_scene(scene,16.0,anim_dirty=True,return_ignored=True)
 names=[a["name"] for a in pl.get("animations") or []]
-print("serialized:", sorted(names))
-for a in (pl.get("animations") or []): print("  ", a["name"],"origin? bones", list(a["bones"].keys()))
-assert {"Walk","Run","New1","New2","New3"} <= set(names), names
+print("serialized:", names)
+# 顺序 = 注册表序 = BB 导入序(Walk/Run)+ BL 新建追加
+assert names==["Walk","Run","New1","New2","New3"], names
 assert "BBOnly" not in names, "origin=bb 空不应带出: %s" % names
+# 每条动画用自己的帧范围算 length(导入=1.0s;BL 空新建=场景 48 帧)
+by={a["name"]:a for a in (pl.get("animations") or [])}
+assert by["Walk"]["length"]==1.0, by["Walk"]["length"]
+assert by["Run"]["length"]==1.0, by["Run"]["length"]
+assert abs(by["New1"]["length"]-(48-1)/24.0)<1e-3, by["New1"]["length"]
+# BBOnly 轨还在注册表(面板可见、BB 无内容不被清)
+assert "x_bbonly" in [e["id"] for e in animlib.entries(arm)]
 print("=== ANIM ORIGIN LIBRARY ASSERTIONS PASSED ===")
