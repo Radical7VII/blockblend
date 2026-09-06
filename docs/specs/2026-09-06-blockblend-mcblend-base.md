@@ -1,69 +1,41 @@
-# BlockBlend 以 mcblend 为基座（vendor + 复用路线，2026-09-06）
+# BlockBlend 以 mcblend 为参考，不内嵌（2026-09-06，修订）
 
-用户决定：轨道功能当前正确可用，此后本项目以 **mcblend 插件为基地**——
-mcblend 已做好的建模/导入/导出代码尽可能直接用，不再"逐项复刻"。
+用户决定：**mcblend 只作为本项目的代码参考**——研究其已实现的建模/导入/导出
+思路，在本项目自己的数据结构/协议上移植可用算法；**不把 mcblend 打包进插件、
+不进运行路径、不做运行依赖**。本项目保持自研、可离线 pytest（不依赖真 bpy）。
 
-## 决策
-- 依赖方式：**内嵌** `blender_addon/vendor/mcblend`（MIT，可分发），后续可抽外部。
-- 复用次序（每块独立真机验收，C 最大放最后）：
-  **B 模型导入 → A 动画导出采样 → C 属性模型对齐**。
+## 定位
+- mcblend（Nusiq，MIT）源码 = 参考实现：读它了解"某个 Bedrock 模型/动画操作该
+  怎么做才算对"（空体↔armature 构建、pivot/UV 语义、pose 采样与第 0 帧基准、
+  插值检测、属性存哪）。
+- 用法：需要时本地 `git clone`（或已有 /tmp/mcblend）查阅 → 提炼可移植算法 →
+  用本项目的数据结构（blockblend_* 属性、animlib 注册表、serialize_mc / payload）
+  实现为**纯、可离线测**的模块。
+- 现状已如此：`jsonimport`/`serializer`/`serialize_mc`/`mcimport` 的注释即标注了
+  "mcblend 式/原版"血统，是移植不是拷贝。
 
-## Vendor 布局与版本
-- `blender_addon/vendor/mcblend`：Nusiq/mcblend master（2026-09-06，tree 3c603712），
-  含顶层 `mcblend/` 运行时包 + LICENSE。
-- 子模块（原仓库 git submodule，clone 须递归；此处已 materialize）：
-  - `mcblend/operator_func/sqlite_bedrock_packs`（sqlite_bedrock_packs_core @b4380ad）
-  - `…/sqlite_bedrock_packs/better_json_tools`（better_json_tools_core @c0c9598）
-- 无绝对 `import mcblend`（全相对导入）；注册只在 `register()` 里 → 顶层 import
-  无副作用。Blender 5.2 headless 冒烟通过（见 tests 命令）。
-- 冒烟命令：
-  `/Applications/Blender.app/Contents/MacOS/Blender --background --factory-startup --python <脚本>`，
-  脚本里 `import blender_addon.vendor.mcblend` + ModelLoader 解析 payload 包装 dict。
+## 已从参考得到的对齐（沿此继续）
+1. **动画库 = armature 上的注册表**（对 mcblend `armature.mcblend.animations`
+   的实现；我们实现为 armature `blockblend_anims` JSON）→ 已落地
+   `animlib` v2（见 commit 426bfb6）。
+2. **切换/帧范围语义**：切走存 scene 范围回 entry、切回套 stored frames
+   （对 mcblend save/load_animation_properties）；我们加了 scene-owner 规则防
+   盖导入帧长。
+3. 待移植候选（需要时对照参考实现增量做，逐个加 headless RT）：
+   - **pose→BB 动画采样**：参考 mcblend `AnimationExport` 的"第 0 帧基准 +
+     视口 pose 采样 + 插值检测/强制模式"，看我们 `serialize_mc` 采样还缺什么
+     （IK/物理/平滑）；在自己的采样里补齐，不引入 mcblend 包。
+   - **模型导入**：参考 mcblend `ImportGeometry.build_with_armature` 的空体→
+     armature 转换与 UV 语义，核对我们的 `GeometryImport` 是否一致。
+   - 长期：属性/数据模型是否进一步贴近 mcblend 官方模型（非移植目标则保持
+     blockblend_* 自研存储）。
 
-## B 接缝：模型导入走 mcblend 本体
-现状：`jsonimport.GeometryImport`（分块 modal）+ `importer.py`/`serializer.py` 复刻。
-目标：payload（我们的 BB 快照）→ mcblend 文件形状 dict：
-```
-{"format_version": "1.16.0",
- "minecraft:geometry": [ {description:{identifier,texture_width/height,
-   visible_bounds_*}, bones:[{name,parent,pivot,rotation,cubes:[...]}]} ]}
-```
-→ `ModelLoader(data, "geometry.<name>")`（已 headless 验证解析）
-→ `ImportGeometry(loader).build_with_armature(context)` → 返回 armature。
-
-mcblend 导入完成后由我们补挂：
-- armature/objects 上的 BlockBlend 身份（blockblend_id / bb_bones 侧记；最终随 C 消除）；
-- 动画：payload.animations → animlib 注册表（现有 `import_animations_into` 逻辑保留做这层）。
-
-开放接缝（B 落地时逐个确认）：
-- geometry_name/identifier 约定与 model_name 命名；
-- 分块防卡（mcblend 官方导入是全量 build，需要大模型时再议 modal 化/后台线程）；
-- 纹理：mcblend loader 期望的 data 纹理形状 vs 我们的纹理快照通道；
-- 单步撤销/现有 headless RT 断言迁移到 mcblend 结果对象。
-
-## A 接缝：动画导出采样走 mcblend 本体
-现状：`serialize_mc._serialize_pose_animations` 自采样（第 0 帧基准、插值检测为
-复刻子集；缺 IK/物理/平滑插值细节）。
-目标：插帧推送时逐条动画（animlib 注册表 entries）临时挂载后调用
-`mcblend.operator_func` 的 `AnimationExport`（同 batch export 语义：每条 entry
-配 name/loop/frame 范围 + `load_poses_and_bone_states` 采样当前视口状态），把
-产出的 bedrock 动画 dict 再映射回我们 payload 单条：
-`{id, name, length=(fe−1)/fps, loop, fps, bones:{BB骨id:[{time,value,interpolation}]}}`。
-
-前置条件：mcblend 采样/导出读的是 mcblend 属性模型的对象状态（McblendObjectGroup
-从 mcblend props 取骨骼/空体）→ **A 需要 B（导入已产出 mcblend 属性）或 C 的属性
-迁移**之后才成立；旧工程（blockblend_* props）继续走现有 fallback 采样。
-
-保留语义（由我们注册表层保证，不随 A 丢失）：
-- 空轨只删显式；origin=bb 空不推（molang 保护）；每动画独立帧长；
-- BL 新建空动画出现在 BB；BB 不反向自动推。
-
-## C 路线（后续单独切）
-blockblend_* 属性模型（bb_bones / mesh bb / animlib 注册表）迁到 mcblend 官方
-属性（object_data 的 mcblend_*、armature.mcblend.animations + save/load 切换），
-删除自研平行存储；动画列表复用 mcblend.animations（需补 BB id 侧记）。
+## 不做
+- 不 vendor、不 git submodule、不要求用户装 mcblend、不在 blender_addon 里
+  新增可运行依赖。
+- 不整段拷贝 mcblend 文件进项目（含其子模块 sqlite_bedrock_packs /
+  better_json_tools）。
 
 ## 测试策略
-- offline pytest：不 import vendor（需真 bpy），现有 399 例继续守协议/注册表纯逻辑。
-- headless：每块 B/A 落地新增 RT（导入产物断言、动画 payload 形状断言），
-  vendor 冒烟脚本入库防回退。
+- 保持 offline 纯逻辑可测（无 bpy）；headless 真 Blender 只在验证
+  移植后的行为时跑。
