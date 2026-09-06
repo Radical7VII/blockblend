@@ -585,6 +585,16 @@ def _sync_action_now(action, context):
             pass
 
 
+def _next_anim_order(context) -> int:
+    """动作库里下一可用展示序号(BL 新建/复制追加到末尾,同 BB 追加)。"""
+    import bpy as _b
+    from . import animlib
+    mx = -1
+    for a in animlib.managed_actions(_b.data.actions):
+        mx = max(mx, animlib.order_of(a))
+    return (mx + 1) if mx >= 0 else 0
+
+
 def _sync_now_guarded(context):
     """非当前场景的手动推（删除动画后让增量 diff 产出 deleted）。"""
     from . import watcher
@@ -695,7 +705,8 @@ class BlockBlendAnimNewOperator(bpy.types.Operator):
         if arm is None:
             self.report({'ERROR'}, "无 blockblend armature")
             return {'CANCELLED'}
-        a = animlib.create_managed_action(_b.data, "Animation")
+        a = animlib.create_managed_action(_b.data, "Animation",
+                                         order=_next_anim_order(context))
         animlib.activate_action(context.scene, arm, a)
         # 立即手动推一次：整库序列化会让这条新动画(空)出现在 BB，不等插帧
         _sync_now_guarded(context)
@@ -721,7 +732,8 @@ class BlockBlendAnimDupOperator(bpy.types.Operator):
         if src is None:
             self.report({'ERROR'}, "无当前动画可复制")
             return {'CANCELLED'}
-        n = animlib.duplicate_managed_action(_b.data, src)
+        n = animlib.duplicate_managed_action(_b.data, src,
+                                             order=_next_anim_order(context))
         animlib.activate_action(context.scene, arm, n)
         _sync_now_guarded(context)
         self.report({'INFO'}, f"已复制为: {n.name}（已推 BB）")

@@ -52,10 +52,25 @@ def is_managed(action: Any) -> bool:
     return bool(_g(action, "blockblend_id"))
 
 
+def order_of(action: Any) -> int:
+    """action 的 BB 展示顺序(blockblend_order);缺省很大 → 排最后按名。"""
+    try:
+        v = int(_g(action, "blockblend_order", -1))
+        return v
+    except (TypeError, ValueError):
+        return -1
+
+
 def managed_actions(actions_iter: Iterable[Any]) -> List[Any]:
-    """动作库 = 所有带 blockblend_id 的 action(名字排序,稳定)。"""
+    """动作库 = 所有带 blockblend_id 的 action。
+
+    排序按 BB 顺序(blockblend_order,导入时按 payload 序写入；BL 新建追加
+    在末尾)；无 order 的按名字兜底排最后，稳定。
+    """
     return sorted((a for a in actions_iter if is_managed(a)),
-                  key=lambda a: str(_g(a, "name", "")))
+                  key=lambda a: (order_of(a) if order_of(a) >= 0
+                                 else 1 << 30,
+                                 str(_g(a, "name", ""))))
 
 
 def new_animation_id() -> str:
@@ -66,11 +81,14 @@ def init_managed_action(action: Any, name: str, anim_id: str,
                         loop: str = "once",
                         frame_start: Optional[int] = None,
                         frame_end: Optional[int] = None,
-                        origin: Optional[str] = None) -> Any:
-    """把 action 登记为 BlockBlend 动画(写 id/loop/帧范围/来源)。就地改返回。"""
+                        origin: Optional[str] = None,
+                        order: Optional[int] = None) -> Any:
+    """把 action 登记为 BlockBlend 动画(写 id/loop/帧范围/来源/顺序)。"""
     _s(action, "blockblend_id", anim_id)
     if origin is not None:
         _s(action, "blockblend_origin", origin)
+    if order is not None:
+        _s(action, "blockblend_order", int(order))
     set_loop(action, loop if loop in LOOP_VALUES else "once")
     if frame_start is not None:
         _s(action, "blockblend_frame_start", int(frame_start))
@@ -167,22 +185,24 @@ def activate_action(scene: Any, arm: Any, action: Any) -> None:
 
 def create_managed_action(bpy_data: Any, name: str,
                           loop: str = "once",
-                          anim_id: Optional[str] = None) -> Any:
+                          anim_id: Optional[str] = None,
+                          order: Optional[int] = None) -> Any:
     """新建一个登记的 action(bpy.data.actions.new + 登记)。"""
     a = bpy_data.actions.new(name)
     return init_managed_action(a, name,
                                anim_id or new_animation_id(), loop=loop,
-                               origin="blender")
+                               origin="blender", order=order)
 
 
 def duplicate_managed_action(bpy_data: Any, src: Any,
-                             new_name: Optional[str] = None) -> Any:
+                             new_name: Optional[str] = None,
+                             order: Optional[int] = None) -> Any:
     """复制一个动作库 action(含 keyframe)为新动画(新 id)。"""
     a = src.copy()
     a.name = new_name or f"{_g(src, 'name', 'animation')} copy"
     return init_managed_action(a, a.name, new_animation_id(),
                                loop=_g(src, "blockblend_loop", "once") or "once",
-                               origin="blender")
+                               origin="blender", order=order)
 
 
 def remove_managed_action(bpy_data: Any, action: Any, arm: Any = None) -> None:

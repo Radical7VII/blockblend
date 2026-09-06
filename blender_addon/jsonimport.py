@@ -710,10 +710,19 @@ class GeometryImport:
                                    * effective_fps(self.scene))) + 1
                 except (TypeError, ValueError):
                     fe = None
+            # order = payload 里的序号（BB 展示顺序）；缺省 None（排末尾）
+            order = None
+            try:
+                for _i, _a in enumerate(self.animations):
+                    if _a.get("id") == aid:
+                        order = _i
+                        break
+            except Exception:
+                order = None
             animlib.init_managed_action(
                 action, str(anim.get("name") or action.name), str(aid),
                 loop=str(anim.get("loop") or "once"), frame_end=fe,
-                origin="bb")
+                origin="bb", order=order)
         except Exception:
             pass
         self._anim_actions[aid] = action
@@ -963,7 +972,7 @@ def import_animations_into(scene: Any, data: Any, arm: Any,
         pass
     count = 0
     try:
-        for a in animations:
+        for _order_idx, a in enumerate(animations):
             aid = a.get("id")
             if aid is None:
                 continue
@@ -981,7 +990,7 @@ def import_animations_into(scene: Any, data: Any, arm: Any,
                                         str(aid),
                                         loop=str(a.get("loop") or "once"),
                                         frame_end=fe,
-                                        origin="bb")
+                                        origin="bb", order=_order_idx)
             bones = (a.get("bones") or {}) if isinstance(a.get("bones"), dict) else {}
             for bone_id, channels in bones.items():
                 bname = id2name.get(str(bone_id))
