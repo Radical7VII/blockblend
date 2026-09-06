@@ -407,6 +407,35 @@ def test_serialize_mc_inflate_roundtrip():
                for i in range(3)), oc["origin"]
 
 
+def test_serialize_mc_visibility_follows_native_hide():
+    """按 H 隐藏（hide_viewport/hide_get）→ payload visibility=false。
+
+    2026-09-03：可见性同步是核心行为，serialize_mc 从当前状态反推
+    visibility（不再恒 True）；与 watcher 的 _on_vis_poll 共用 _cube_visible
+    判据，按 H → 轮询置脏 → 增量只 upsert 该对象。
+    """
+    c = {"origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],
+         "rotation": [0, 0, 0], "inflate": 0.0, "uv": None,
+         "texture_size": None}
+    loc, e, verts = _build_cube(c)
+    arm = _FakeArm([_FakeBone("Arm")], stored={"blockblend_bb_bones": {
+        "Arm": {"pivot": [0, 0, 0], "rotation": [0, 0, 0]}}})
+
+    cube = _FakeCube("C", "Arm", dict(c), loc, e, verts)
+    out = serialize_mc_scene(_scene(arm, [cube]), 16.0)
+    assert out["cubes"][0]["visibility"] is True, "可见对象必须同步为可见"
+
+    # 按 H 隐藏（hide_viewport = 显示器图标）→ BB 不可见
+    cube.hide_viewport = True
+    out2 = serialize_mc_scene(_scene(arm, [cube]), 16.0)
+    assert out2["cubes"][0]["visibility"] is False,         "隐藏对象必须同步为不可见"
+
+    # 恢复可见 → 回到 True（不残留）
+    cube.hide_viewport = False
+    out3 = serialize_mc_scene(_scene(arm, [cube]), 16.0)
+    assert out3["cubes"][0]["visibility"] is True
+
+
 def test_serialize_mc_move_cube_reflected_in_pivot():
     """移动 cube（obj.location 变）→ payload pivot 反映（BB 端更新）。"""
     c = {"origin": [8, 0, 4], "size": [4, 4, 4], "pivot": [10, 2, 6],

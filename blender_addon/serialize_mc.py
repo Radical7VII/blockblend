@@ -17,7 +17,7 @@ Blender 移动/旋转/缩放后 payload 不变、BB 无反应（2026-08-21 修�
   matrix_local 的旋转（'XZY' 欧拉）反推。
 
 无存值的用户自建对象不参与同步（同前）；存值兜底：inflate/uv/texture/
-texture_size/visibility（阶段 2 不做 UV/可见性编辑检测），rotation_mode 非
+texture_size（阶段 2 不做 UV/材质编辑检测）；visibility 从当前状态反推（2026-09-03），rotation_mode 非
 'XZY' 或矩阵不可解（万向锁）时 rotation 回退存值。bone/cube id 优先用
 jsonimport 存的 payload id（与 BB 端一致，增量引用命中），缺省按对象名
 sha1 生成。动画（阶段 3，2026-08-23 F3）：pose bone 通道 → keyframe delta
@@ -34,6 +34,7 @@ import numpy as np
 
 from .coord import animation_length, effective_fps, frame_to_time, rotation_delta_near
 from .jsonimport import BONE_TAIL_LENGTH
+from .serializer import _cube_visible  # 可见性判据，与 watcher 轮询共用
 
 BB_ROOT = "bb_root"
 
@@ -875,7 +876,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
             "uv": uv,
             "texture": sv.get("texture"),
             "texture_size": sv.get("texture_size"),
-            "visibility": True,
+            "visibility": _cube_visible(o),
         })
 
     # 动画（阶段 3）：pose bone 通道 → keyframe delta（F3，2026-08-23）

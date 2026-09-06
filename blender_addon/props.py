@@ -27,6 +27,17 @@ class BlockBlendPreferences(bpy.types.AddonPreferences):
         name="调试:只同步前N个cube", default=0, min=0,
         description="调试用：仅同步前 N 个 cube（0=不限）。配合调试日志缩小排查范围",
     )
+    # 2026-09-03：实时同步降级为实验性（默认关）。核心=编辑完成增量推送
+    # （几何 + 动画关键帧，插帧自动推）+ 可见性同步（按 H 隐藏是核心行为，
+    # 用户 2026-09-03 澄清，_on_vis_poll 不受本开关影响）。本开关只控制
+    # 「实时」附加项：模式跟随（BL Pose Mode ↔ BB 动画模式轮询）。
+    blockblend_experimental_realtime: bpy.props.BoolProperty(
+        name="实验性:实时同步附加项", default=False,
+        description="默认关闭。开启后启用实时附加同步：模式跟随（Blender "
+                    "Pose Mode ↔ Blockbench 动画模式自动切换）。核心的"
+                    "编辑完成增量推送（几何+动画关键帧）与可见性同步"
+                    "（按 H 隐藏/显示）不受此开关影响",
+    )
 
     def draw(self, context):
         layout = self.layout
@@ -35,6 +46,8 @@ class BlockBlendPreferences(bpy.types.AddonPreferences):
         layout.prop(self, "blockblend_debounce_ms")
         layout.prop(self, "blockblend_debug")
         layout.prop(self, "blockblend_max_cubes")
+        layout.separator()
+        layout.prop(self, "blockblend_experimental_realtime")
 
 
 def _on_enabled_changed(self, context):

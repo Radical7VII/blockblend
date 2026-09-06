@@ -837,7 +837,12 @@ def test_visibility_sig_only_meshes(fake_bpy):
 
 
 def test_vis_poll_triggers_dirty_on_hide_change(fake_bpy):
-    """可见性变化 → 置 _dirty 并调度防抖 timer（隐藏同步的核心触发）。"""
+    """可见性变化 → 置 _dirty 并调度防抖 timer（隐藏同步的核心触发）。
+
+    2026-09-03 用户澄清：按 H 隐藏/显示是**核心行为**，默认自动同步，
+    且只同步该可见性变化（增量链路只 upsert 指纹变化的对象）——不受
+    实验性实时同步开关（只管模式跟随）影响，本测试不 patch 该开关。
+    """
     from blender_addon import watcher
     scene = _vis_scene(_FakeVisObj("C", "c1", hidden=False))
     scene.blockblend_enabled = True
@@ -1496,14 +1501,19 @@ def test_current_bb_mode_maps_pose_to_animate(fake_bpy):
 
 
 def test_mode_poll_sends_on_change_only(fake_bpy):
-    """模式变化 → 发送一次；无变化不重发（基线推进）。"""
+    """模式变化 → 发送一次；无变化不重发（基线推进）。
+
+    实验性实时同步附加项（2026-09-03，默认关）：本测试显式开启实时开关，
+    验证开启时的行为；关闭时空转由 test_mode_poll_idles_when_realtime_off 覆盖。
+    """
     from blender_addon import watcher
     scene = _mode_scene(enabled=True)
     watcher.bpy.context.scene = scene
     watcher.bpy.context.mode = 'OBJECT'
     watcher._last_mode = 'edit'  # 基线 = 当前
     sent = []
-    with mock.patch.object(watcher, "_send_mode", side_effect=sent.append):
+    with mock.patch.object(watcher, "_realtime_enabled", return_value=True), \
+            mock.patch.object(watcher, "_send_mode", side_effect=sent.append):
         assert watcher._on_mode_poll() == watcher._MODE_POLL_INTERVAL
         assert sent == [], "基线一致不发送"
         watcher.bpy.context.mode = 'POSE'
@@ -1515,6 +1525,26 @@ def test_mode_poll_sends_on_change_only(fake_bpy):
         watcher.bpy.context.mode = 'OBJECT'
         assert watcher._on_mode_poll() == watcher._MODE_POLL_INTERVAL
         assert sent == ['animate', 'edit'], "回 Object 发 edit"
+
+
+def test_mode_poll_idles_when_realtime_off(fake_bpy):
+    """实验性实时同步关闭（默认）→ 模式轮询整体空转：不发送、不更新基线。
+
+    2026-09-03 架构调整：核心 = 编辑完成增量推送 + 插帧自动推动画（数据
+    照常同步）；Pose Mode ↔ BB 动画/编辑模式自动跟随是实时附加项，只在
+    实验性开关开启时轮询。需要时在 BB 手动切模式。
+    """
+    from blender_addon import watcher
+    scene = _mode_scene(enabled=True)
+    watcher.bpy.context.scene = scene
+    watcher.bpy.context.mode = 'POSE'
+    watcher._last_mode = 'edit'
+    sent = []
+    with mock.patch.object(watcher, "_realtime_enabled", return_value=False), \
+            mock.patch.object(watcher, "_send_mode", side_effect=sent.append):
+        assert watcher._on_mode_poll() == watcher._MODE_POLL_INTERVAL, "轮询常驻"
+        assert sent == [], "实验性关闭时模式变化不得发送"
+        assert watcher._last_mode == 'edit', "基线不得更新"
 
 
 def test_retry_callback_suspended_reschedules_not_sends(fake_bpy):
@@ -1539,14 +1569,19 @@ def test_retry_callback_suspended_reschedules_not_sends(fake_bpy):
 
 
 def test_mode_poll_idles_when_disabled_or_suspended(fake_bpy):
-    """停止/导入挂起时轮询空转：不发送、不更新基线。"""
+    """停止/导入挂起时轮询空转：不发送、不更新基线。
+
+    实时附加项（2026-09-03，默认关）：这里显式开启实时开关，把实验性开关
+    变量隔离出去，专注验证 enabled/suspend 两道闸门。
+    """
     from blender_addon import watcher
     scene = _mode_scene(enabled=False)
     watcher.bpy.context.scene = scene
     watcher.bpy.context.mode = 'POSE'
     watcher._last_mode = 'edit'
     sent = []
-    with mock.patch.object(watcher, "_send_mode", side_effect=sent.append):
+    with mock.patch.object(watcher, "_realtime_enabled", return_value=True), \
+            mock.patch.object(watcher, "_send_mode", side_effect=sent.append):
         assert watcher._on_mode_poll() == watcher._MODE_POLL_INTERVAL
         assert sent == [] and watcher._last_mode == 'edit', \
             "停止时空转，不把 BB 的模式拽来拽去"

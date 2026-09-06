@@ -2,7 +2,7 @@
 
 Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockbench plugin（TypeScript），HTTP JSON 协议，端口 32456。
 
-**同步架构（2026-08-18 用户决策）**：**BL→BB 实时**（depsgraph 监听 → 防抖 → POST /sync）+ **BB→BL 手动**（点「同步到 Blender」→ GET /snapshot 拉取）。BB 端**不自动推回**（finished_edit/load_project/new_project 监听器已移除）；receiver.py 不启动。**冲突 = 后改者赢**，无检测/提示。**触发 = 操作完成**（GL 防抖默认 80ms；不走 Undo 的修改——控制台/脚本/纹理绘制——不触发）。
+**同步架构（2026-08-18 决策 + 2026-09-03 调整）**：**核心 = BL→BB 编辑完成增量推送**（depsgraph 监听 → 防抖 → POST /sync 增量，含几何与动画关键帧，**插帧自动推**）+ **可见性同步（按 H 隐藏/显示自动同步，核心行为，用户 2026-09-03 澄清）** + **BB→BL 手动**（点「同步到 Blender」→ GET /snapshot 拉取）。**实验性实时附加项（2026-09-03，默认关）**：`blockblend_experimental_realtime` 偏好只门控**模式跟随**（Pose Mode ↔ BB 动画/编辑模式轮询 `_on_mode_poll`）；关闭时不自动跟随，核心增量推送与可见性同步不受影响。pose 预览/帧跟随已停用（`_send_pose_preview`/`_on_frame_change` 直接 return）。BB 端**不自动推回**（finished_edit/load_project/new_project 监听器已移除）；receiver.py 不启动。**冲突 = 后改者赢**，无检测/提示。**触发 = 操作完成**（GL 防抖默认 80ms；不走 Undo 的修改——控制台/脚本/纹理绘制——不触发）。**改 `_realtime_enabled()` 语义/开关名时，必须同步 props 偏好、watcher 门控、ui 面板提示、README/CLAUDE.md 四处**。
 
 ## 硬边界（违反就是 bug）
 
@@ -50,7 +50,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **cube 级材质名不得覆盖 BB per-face 贴图**：`applyCubeFaces` 只在面原本无纹理时写（`!(tex && !face.texture)`）。
 - **改 cube payload 字段必须同步四处签名**：BL `serializer._obj_sig`、BL `object_fingerprints`、BB `snapshot.objectFingerprints`、BB `diff.cubeSig`。漏一处 = 改了不同步。
 - **对象指纹用相对父的世界轴偏移**（父 bone 平移不把整棵子树当变化全量 POST）；applier 对未进 payload 子孙按 bone 平移 delta 跟随。
-- **可见性同步靠轮询不靠 depsgraph**：按 H / Outliner 眼睛 / 显示器图标是 view layer / UI 状态，**不产生 depsgraph 更新** → 隐藏/显示永不触发推送。watcher 常驻 `_on_vis_poll`（250ms）对比 `_visibility_sig`（与序列化共用 `_cube_visible` 判据，EMPTY 不进），变化 → `_mark_dirty()`。改判据/指纹键必须同步两处。**不要给可见性做面板开关**：直接用 Blender 原生隐藏（ui.py 的 hide_viewport 复选框已移除）。
+- **可见性同步靠轮询不靠 depsgraph**：按 H / Outliner 眼睛 / 显示器图标是 view layer / UI 状态，**不产生 depsgraph 更新** → 隐藏/显示永不触发推送。watcher 常驻 `_on_vis_poll`（250ms）对比 `_visibility_sig`（与序列化共用 `_cube_visible` 判据，EMPTY 不进），变化 → `_mark_dirty()`。改判据/指纹键必须同步两处。**不要给可见性做面板开关**：直接用 Blender 原生隐藏（ui.py 的 hide_viewport 复选框已移除）。**2026-09-03 用户澄清：按 H 隐藏/显示自动同步是核心行为，不受实验性开关影响**；变化走增量链路（只 upsert 该对象，不推全量）。
 - **Blockbench Cube 更新必须 `cube.extend({...})` + `Canvas.updateAll()`**。逐属性赋值不触发 mesh 重建。
 
 ### 动画
