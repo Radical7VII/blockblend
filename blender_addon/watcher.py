@@ -965,12 +965,10 @@ def _timer_callback():
         _sent_fps = None
         _sent_fps_scene_id = scene_id
     inc_payload, next_fps = to_incremental(payload, _sent_fps)
-    # 动画域推送时清理插件管理的孤儿 action（无引用 + 有 blockblend_id）
-    from .serializer import prune_orphan_actions
-    try:
-        prune_orphan_actions()
-    except Exception:
-        pass
+    # 2026-09-06 起不再自动 prune_orphan_actions：动作库是显式管理的动画集合
+    # （面板新建/复制/删除），非当前的动画轨道没有对象 animation_data.action
+    # 引用 = "孤儿"，若每次推送前自动清理会把用户建的其它空轨道整条删掉
+    # （用户实测：给一条插帧，其余轨道全被删）。轨道删除只走面板显式删除。
     port = _port()
     # outgoing_fp 传全量指纹（ack 基线语义，回声检测用）；inc_payload 是传输内容
     if not _start_send(inc_payload, port, next_fps=next_fps, outgoing_fp=fp):

@@ -66,6 +66,10 @@ def prune_orphan_actions(data: Any = None) -> int:
     动画域 Blender 权威：本地删除/解除动画后，action 块残留在 data.actions；
     动画推送时一并清除，避免堆积。用户自建 action（无 blockblend_id）与
     仍有引用的共享 action 不碰。返回清理数。主线程调用（bpy 数据限制）。
+
+    ⚠ 2026-09-06 起动作库是显式管理的动画集合，**不得再对动画库自动调用
+    本函数**：非当前的动画轨道没有对象引用 = 孤儿，自动清理会把用户建的其它
+    轨道整条删掉（watcher 已移除该调用）。轨道删除只走面板显式删除。
     """
     if data is None:
         try:
