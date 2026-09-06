@@ -157,7 +157,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 | seed 基线方案问题分析与回退说明（重载/全量同步后 BB 偏移的修复坑，改 apply 基线前必看） | `docs/specs/2026-08-27-blockblend-baseline-seed-analysis.md` |
 | 安装与使用 | `README.md` |
 | 任务拆分历史 | `docs/plans/2026-07-30-blockblend.md`（已执行，顶部有差异说明） |
-| **Blockbench 源码原理与算法文档（改同步前必看）** | `docs/blockbench/README.md`（索引）→ 01 数据模型 / 02 坐标变换 / 03 动画 / 04 UV / 05 纹理 / 06 文件格式 / 07 预览 / 08 网格 / 09 编辑基础设施 |
+| **Blender 编辑操作/事件生命周期（同步触发设计参考，5.2 源码实证）** | `docs/blender/README.md` → 01 Operator 生命周期 / confirm/cancel 事件 / undo 步进边界 / 门控设计 |
 
 ## 已完成范围
 

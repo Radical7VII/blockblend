@@ -253,6 +253,111 @@ def _mark_dirty():
         _timer = bpy.app.timers.register(_timer_callback, first_interval=delay)
 
 
+# ── 模态编辑门控（2026-09-06，见 docs/blender/01-operator-edit-lifecycle.md）──
+# 需求：只在编辑操作被 confirm(左键/回车) 或 cancel(右键/Esc) 收尾后同步，
+# MOUSEMOVE 拖拽过程中的中间态不推。变换是 modal operator，depsgraph 在
+# 拖拽中每帧都触发，旧的 80ms 防抖只在「事件流连续」时近似等于操作完成——
+# 拖拽中暂停 >80ms 会把中间态推给 Blockbench。门控：检测到有会改同步数据的
+# 模态编辑算子运行中（Window.modal_operators，Blender 5.2 实证可用）→ 只置
+# _pending_edit，不调度发送；短轮询等到算子结束（confirm/cancel 都会移除
+# modal handler）补发一次终态。cancel 路径内容已恢复原值，与 ack 基线一致，
+# 由回声/幂等判定吞掉，不会白推。
+_GATE_POLL_INTERVAL = 0.02   # 20ms：只在一个编辑手势运行期间轮询，比防抖小得多
+_gate_timer = None
+_pending_edit = False
+# 纯视角导航类 modal（不改同步数据）不该把一次变更拖到导航结束才同步。
+# 它们不产生相关 depsgraph 变更，正常本不会触发门控；列出以防脚本/视图事件
+# 撞上长时间行走/飞行导航时挂起。变换的 Alt 导航仍包在 TRANSFORM_OT_* 里，
+# 不受此影响（那个该门控）。
+_IGNORED_MODAL_PREFIXES = (
+    "VIEW3D_OT_move", "VIEW3D_OT_rotate", "VIEW3D_OT_zoom",
+    "VIEW3D_OT_dolly", "VIEW3D_OT_walk", "VIEW3D_OT_fly",
+    "VIEW3D_OT_navigate", "VIEW3D_OT_orbit",
+)
+
+
+def _active_modal_edit() -> bool:
+    """当前是否有运行中、会改同步数据的模态编辑算子（拖拽工具）。
+
+    变换(移动/缩放/旋转/gizmo)、挤出、雕刻/绘制笔刷、UV/曲线/节点/时间轴
+    拖拽等都以 modal operator 运行、在 confirm/cancel 才收尾——运行期间就是
+    MOUSEMOVE 中间态，按该语义门控（排除纯视角导航）。取不到上下文/异常
+    （离线测试桩 MagicMock、无窗口）→ False，退化为不过滤（不因检测失败漏
+    同步，中间态回退旧防抖语义，不劣于现状）。
+    """
+    try:
+        ctx = getattr(bpy, "context", None)
+        if ctx is None:
+            return False
+        wm = getattr(ctx, "window_manager", None)
+        if wm is None:
+            return False
+        for win in getattr(wm, "windows", ()) or ():
+            for op in getattr(win, "modal_operators", None) or ():
+                bid = getattr(op, "bl_idname", "") or ""
+                if bid.startswith(_IGNORED_MODAL_PREFIXES):
+                    continue
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _start_gate_timer() -> None:
+    global _gate_timer
+    if _gate_timer is None:
+        _gate_timer = bpy.app.timers.register(
+            _on_gate_poll, first_interval=_GATE_POLL_INTERVAL)
+
+
+def _stop_gate_timer() -> None:
+    global _gate_timer
+    if _gate_timer is not None:
+        try:
+            bpy.app.timers.unregister(_gate_timer)
+        except (ValueError, RuntimeError):
+            pass
+        _gate_timer = None
+
+
+def _on_gate_poll():
+    """模态编辑收尾检测（_pending_edit 置位后短轮询；测试可同步驱动）。
+
+    返回 None 停止；数字 = 下次间隔。任意相关模态算子结束（confirm/cancel
+    都会移除 modal handler）→ 补发一次终态并停止。cancel 内容已恢复，回声
+    判定吞掉。
+    """
+    global _gate_timer, _pending_edit
+    if _active_modal_edit():
+        return _GATE_POLL_INTERVAL
+    _gate_timer = None
+    if _pending_edit:
+        _pending_edit = False
+        _mark_dirty()
+    return None
+
+
+def _request_sync() -> None:
+    """同步触发入口（depsgraph 几何/动画/播放范围变化共用）。
+
+    模态编辑算子运行中（拖拽进行时）→ 只置 _pending_edit，不调度发送：
+    MOUSEMOVE 中间态不同步。算子结束由 _on_gate_poll 检测 → 补发一次终态。
+    无模态算子 → 照旧 _mark_dirty()（一次性操作/脚本/API 直接改即时同步）。
+    可见性轮询等非 depsgraph 通道继续直接调 _mark_dirty，不进门控。
+    """
+    global _pending_edit
+    if _active_modal_edit():
+        _pending_edit = True
+        _start_gate_timer()
+        return
+    if _pending_edit:
+        # 之前被门控的变更已由本条 ungated 路径覆盖（如 cancel 的 restore 事件
+        # 在算子结束后才求值）→ 交回常规防抖，清理待发标记与轮询
+        _pending_edit = False
+    _stop_gate_timer()
+    _mark_dirty()
+
+
 def _has_action_change(depsgraph) -> bool:
     """depsgraph 更新里是否有动画相关事件（动画输出可能变）。
 
@@ -580,7 +685,7 @@ def _on_depsgraph_update(scene, depsgraph):
     if _frame_range_changed(scene):
         # 播放范围决定动画 length 与 keyframe time 偏移：必须重算动画
         _anim_dirty = True
-        _mark_dirty()
+        _request_sync()
         return
     if _is_pose_event(depsgraph):
         sig = _keyframe_sig(scene)
@@ -589,7 +694,7 @@ def _on_depsgraph_update(scene, depsgraph):
         elif sig != _last_kf_sig:
             _last_kf_sig = sig
             _anim_dirty = True
-            _mark_dirty()
+            _request_sync()
         return
     if not _has_relevant_change(depsgraph):
         return
@@ -598,7 +703,7 @@ def _on_depsgraph_update(scene, depsgraph):
     # serializer._anim_binding_from 兜底，无 Action 事件也会触发重算。
     if _has_action_change(depsgraph):
         _anim_dirty = True
-    _mark_dirty()
+    _request_sync()
 
 
 def _visibility_sig(scene) -> tuple:
@@ -799,6 +904,11 @@ def _timer_callback():
         # _update_ui 清 _sending 后检测到 _dirty 会补发，不会丢
         _timer = None
         return None
+    if _active_modal_edit():
+        # 模态编辑(拖拽)进行中仍有一个遗留/新防抖到期：不推中间态，短周期
+        # 续跑，等算子结束(confirm/cancel 移除 handler)后由门控补发终态。
+        # 防拖拽开始前刚有的单次变更在拖拽中被推出去。
+        return _GATE_POLL_INTERVAL
     _dirty = False
     payload = _serialize(scene)
     if payload is None:
@@ -1046,9 +1156,11 @@ def stop():
     # stop 后动画可能变：重开时强制全算（懒算缓存不可信）
     global _anim_dirty, _last_kf_sig
     global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
+    global _gate_timer, _pending_edit
     _anim_dirty = True
     _last_kf_sig = None
     _pose_dirty = False
+    _pending_edit = False
     _last_pose_fp = None
     _last_echo_fp = None
     _stop_pose_worker()
@@ -1063,7 +1175,7 @@ def stop():
     # 代际作废：在途线程的 _update_ui 与本代际不符 → 直接丢弃，不碰
     # _sending/基线。否则 stop→start 快速切换时旧线程结果污染新发送状态。
     _active_send_id += 1
-    for t in (_timer, _retry_timer, _pose_timer):
+    for t in (_timer, _retry_timer, _pose_timer, _gate_timer):
         if t is not None:
             try:
                 bpy.app.timers.unregister(t)
@@ -1072,6 +1184,7 @@ def stop():
     _timer = None
     _retry_timer = None
     _pose_timer = None
+    _gate_timer = None
     _dirty = False
     _sending = False
     _retry_attempt = 0
@@ -1114,6 +1227,20 @@ def sync_now(manual: bool = False):
 _HANDLER_ATTR = "_blockblend_depsgraph_handler"
 
 
+def _on_undo_post(scene):
+    """编辑算子(含变换 confirm)完成并推了 undo 步 → 补发被门控的终态。
+
+    undo_post 在 wm 层对新 undo 步创建时触发（每次确认的 REGISTER|UNDO 算子
+    一步；见 docs/blender/01-operator-edit-lifecycle.md）。拖拽中不产生 undo
+    步，故 MOUSEMOVE 中间态不会走到这里。触发时模态算子已收尾
+    （_active_modal_edit 为 False）→ _request_sync 清待发并调度一次终态。
+    redo 用同一 handler（重放也是内容变更）。
+    """
+    if not _dirty and not _pending_edit:
+        return
+    _request_sync()
+
+
 def register():
     # 防重复注册
     existing = [h for h in bpy.app.handlers.depsgraph_update_post
@@ -1134,6 +1261,16 @@ def register():
         except ValueError:
             pass
     bpy.app.handlers.frame_change_post.append(_on_frame_change)
+    # undo/redo：提交的编辑算子（含变换 confirm）结束推 undo → 在此补发被
+    # 门控的终态（不依赖模态算子探测，见 _request_sync）。redo 重放也算变更。
+    for _handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        for h in [h for h in _handlers
+                  if getattr(h, "__name__", "") == "_on_undo_post"]:
+            try:
+                _handlers.remove(h)
+            except ValueError:
+                pass
+        _handlers.append(_on_undo_post)
     _start_vis_poll()
     _start_mode_poll()
     _start_frame_poll()
@@ -1154,9 +1291,17 @@ def unregister():
             bpy.app.handlers.frame_change_post.remove(h)
         except ValueError:
             pass
+    for _handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        for h in [h for h in _handlers
+                  if getattr(h, "__name__", "") == "_on_undo_post"]:
+            try:
+                _handlers.remove(h)
+            except ValueError:
+                pass
     global _timer, _retry_timer, _sending, _active_send_id, _vis_timer, _last_vis_sig
     global _mode_timer, _last_mode
     global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
+    global _gate_timer, _pending_edit
     global _last_frame_pose_time
     global _frame_poll_timer, _last_frame_seen, _last_frame_change_time
     global _anim_dirty, _serialized_scene_id
@@ -1164,6 +1309,7 @@ def unregister():
     _serialized_scene_id = None
     _last_pose_fp = None
     _last_echo_fp = None
+    _pending_edit = False
     _stop_pose_worker()
     _last_frame_pose_time = 0.0
     _last_frame_seen = None
@@ -1183,7 +1329,7 @@ def unregister():
                 bpy.app.timers.unregister(t)
             except ValueError:
                 pass
-    for t in (_vis_timer, _mode_timer, _pose_timer, _frame_poll_timer):
+    for t in (_vis_timer, _mode_timer, _pose_timer, _frame_poll_timer, _gate_timer):
         if t is not None:
             try:
                 bpy.app.timers.unregister(t)
@@ -1195,6 +1341,7 @@ def unregister():
     _last_mode = None
     _pose_timer = None
     _pose_dirty = False
+    _gate_timer = None
     _frame_poll_timer = None
     _timer = None
     _retry_timer = None

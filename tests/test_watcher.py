@@ -1581,3 +1581,155 @@ def test_send_mode_posts_via_client_thread(fake_bpy):
             mock.patch.object(watcher, "_port", return_value=1234):
         target()  # 手动执行线程体（离线不真开线程；_port 保持 patch）
     assert calls == ["animate"]
+
+
+# ── 模态编辑门控（2026-09-06，见 docs/blender/01-operator-edit-lifecycle.md）──
+# 只在 confirm/cancel 收尾后同步：模态编辑(拖拽)运行中 _request_sync 只置
+# _pending_edit，由 _on_gate_poll 在算子结束(modal handler 移除)时补发一次。
+
+def _modal_win(*bl_idnames):
+    """构造含指定活动模态算子的 window_manager（供 _active_modal_edit）。"""
+    import types
+    ops = [types.SimpleNamespace(bl_idname=b) for b in bl_idnames]
+    win = types.SimpleNamespace(modal_operators=ops)
+    return types.SimpleNamespace(windows=[win])
+
+
+def test_active_modal_edit_detects_transform_op(fake_bpy):
+    """拖拽变换（G/R/S/gizmo）是模态算子 → 门控应判定「编辑进行中」。"""
+    from blender_addon import watcher
+    watcher.bpy.context.window_manager = _modal_win("TRANSFORM_OT_translate")
+    assert watcher._active_modal_edit() is True
+
+
+def test_active_modal_edit_ignores_view_navigation(fake_bpy):
+    """纯视角导航模态不该被门控挂起（不产生相关 depsgraph 变更）。"""
+    from blender_addon import watcher
+    watcher.bpy.context.window_manager = _modal_win("VIEW3D_OT_walk")
+    assert watcher._active_modal_edit() is False
+
+
+def test_active_modal_edit_false_when_none_running(fake_bpy):
+    from blender_addon import watcher
+    watcher.bpy.context.window_manager = _modal_win()
+    assert watcher._active_modal_edit() is False
+
+
+def test_active_modal_edit_false_on_mock_context(fake_bpy):
+    """MagicMock context（未配置 windows 迭代）→ 异常 → 退化为不过滤，不崩。"""
+    from blender_addon import watcher
+    watcher.bpy.context = mock.MagicMock()
+    assert watcher._active_modal_edit() is False
+
+
+def test_request_sync_gated_suppresses_dirty(fake_bpy):
+    """模态编辑运行中：只置 _pending_edit，不 _mark_dirty（MOUSEMOVE 中间态不推）。"""
+    from blender_addon import watcher
+    watcher._pending_edit = False
+    watcher._gate_timer = None
+    marked = []
+    with mock.patch.object(watcher, "_active_modal_edit", return_value=True), \
+            mock.patch.object(watcher, "_mark_dirty",
+                              side_effect=lambda: marked.append(True)):
+        watcher._request_sync()
+    assert watcher._pending_edit is True
+    assert marked == []
+    assert watcher._gate_timer is not None  # 门控轮询已启动
+
+
+def test_request_sync_ungated_marks_dirty(fake_bpy):
+    """无模态编辑：照旧 _mark_dirty，并清待发标记、停门控轮询。"""
+    from blender_addon import watcher
+    watcher._pending_edit = True
+    watcher._gate_timer = "t"
+    marked = []
+    with mock.patch.object(watcher, "_active_modal_edit", return_value=False), \
+            mock.patch.object(watcher, "_mark_dirty",
+                              side_effect=lambda: marked.append(True)), \
+            mock.patch.object(watcher, "_stop_gate_timer") as stop:
+        watcher._request_sync()
+    assert marked == [True]
+    assert watcher._pending_edit is False
+    stop.assert_called_once()
+
+
+def test_gate_poll_still_active_reschedules(fake_bpy):
+    """算子仍在运行：轮询继续，待发标记保留。"""
+    from blender_addon import watcher
+    watcher._pending_edit = True
+    with mock.patch.object(watcher, "_active_modal_edit", return_value=True):
+        r = watcher._on_gate_poll()
+    assert r == watcher._GATE_POLL_INTERVAL
+    assert watcher._pending_edit is True
+
+
+def test_gate_poll_flushes_on_op_end(fake_bpy):
+    """算子结束(confirm/cancel 移除 handler)：补发一次终态并停轮询。"""
+    from blender_addon import watcher
+    watcher._pending_edit = True
+    watcher._gate_timer = "t"
+    flushed = []
+    with mock.patch.object(watcher, "_active_modal_edit", return_value=False), \
+            mock.patch.object(watcher, "_mark_dirty",
+                              side_effect=lambda: flushed.append(True)):
+        r = watcher._on_gate_poll()
+    assert r is None
+    assert flushed == [True]
+    assert watcher._pending_edit is False
+    assert watcher._gate_timer is None
+
+
+def test_timer_callback_defers_serialize_during_modal(fake_bpy):
+    """模态拖拽中遗留防抖到期：不序列化不发送，续跑到算子结束（不推中间态）。"""
+    from blender_addon import watcher
+    watcher._timer = object()
+    watcher._dirty = True
+    watcher._sending = False
+    serialized = []
+    with mock.patch.object(watcher, "_active_modal_edit", return_value=True), \
+            mock.patch.object(watcher, "_serialize",
+                              side_effect=lambda s: serialized.append(s)):
+        r = watcher._timer_callback()
+    assert r == watcher._GATE_POLL_INTERVAL
+    assert serialized == []
+    assert watcher._dirty is True
+
+
+def test_gate_poll_idle_no_flush(fake_bpy):
+    """无待发也无活动算子：轮询只停，不触发多余同步。"""
+    from blender_addon import watcher
+    watcher._pending_edit = False
+    marked = []
+    with mock.patch.object(watcher, "_active_modal_edit", return_value=False), \
+            mock.patch.object(watcher, "_mark_dirty",
+                              side_effect=lambda: marked.append(True)):
+        r = watcher._on_gate_poll()
+    assert r is None
+    assert marked == []
+
+
+def test_undo_post_flushes_pending_edit(fake_bpy):
+    """确认的编辑算子推了 undo 步 → _on_undo_post 补发被门控的终态。"""
+    from blender_addon import watcher
+    watcher._pending_edit = True
+    watcher._dirty = True
+    watcher._gate_timer = None
+    marked = []
+    with mock.patch.object(watcher, "_active_modal_edit", return_value=False), \
+            mock.patch.object(watcher, "_mark_dirty",
+                              side_effect=lambda: marked.append(True)):
+        watcher._on_undo_post(None)
+    assert marked == [True]
+    assert watcher._pending_edit is False
+
+
+def test_undo_post_idle_does_nothing(fake_bpy):
+    """无待发变更时 undo_post 不触发多余同步。"""
+    from blender_addon import watcher
+    watcher._pending_edit = False
+    watcher._dirty = False
+    marked = []
+    with mock.patch.object(watcher, "_mark_dirty",
+                           side_effect=lambda: marked.append(True)):
+        watcher._on_undo_post(None)
+    assert marked == []
