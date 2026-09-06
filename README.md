@@ -7,7 +7,7 @@ Blender ↔ Blockbench 同步插件。
 - **三期（BB → Blender）**：点「同步到 Blender」把 Blockbench 工程全部内容拉取进 Blender 当前场景（BB 为权威源；2026-08-19 起为 mcblend 式**导入**，非旧版按 id 合并）。
 - **四期（双向同步 v2，2026-08-04）**：BL 编辑静默后推 BB；BB 编辑完成后自动推 BL。**2026-08-18 起调整为单向实时 + 手动反向**（见下）。
 
-**当前同步架构（2026-09-03 调整）**：**核心 = BL→BB 编辑完成增量推送**（depsgraph 监听 → 防抖 → POST /sync 增量，含几何与动画关键帧，**插帧自动推**）+ **可见性同步（按 H 隐藏/显示自动同步，也是核心行为，用户 2026-09-03 澄清）** + **BB→BL 手动**（在 Blender 点「同步到 Blender」才拉取）。**实验性实时附加项（2026-09-03，默认关）**：只有模式跟随（Pose Mode ↔ BB 动画模式自动切换），在偏好设置单独开启；核心的编辑完成增量推送与可见性同步不受影响。BB 端不自动推回，消除双向回声死循环。**纹理位图随 BB→BL 同步传输**（2026-08-18 起；拉取即应用，2026-08-21）。**动画同步双体系 BL→BB**（2026-08-23 起 mcblend/armature 场景也推送 pose bone 动画，见下）；**BB→BL 拉取动画导入搁置**（2026-08-24 起：实现已休眠，拉取暂不导入动画；恢复时启用 `GeometryImport` 的 `_P_ANIMATIONS` 阶段）。
+**当前同步架构（2026-09-03 调整）**：**核心 = BL→BB 编辑完成增量推送**（depsgraph 监听 → 防抖 → POST /sync 增量，含几何与动画关键帧，**插帧自动推**）+ **可见性同步（按 H 隐藏/显示自动同步，也是核心行为，用户 2026-09-03 澄清）** + **BB→BL 手动**（在 Blender 点「同步到 Blender」才拉取）。**实验性实时附加项（2026-09-03，默认关）**：只有模式跟随（Pose Mode ↔ BB 动画模式自动切换），在偏好设置单独开启；核心的编辑完成增量推送与可见性同步不受影响。BB 端不自动推回，消除双向回声死循环。**纹理位图随 BB→BL 同步传输**（2026-08-18 起；拉取即应用，2026-08-21）。**动画同步双体系 BL→BB**（2026-08-23 起 mcblend/armature 场景也推送 pose bone 动画，见下）；**BB→BL 动画导入现役**（2026-09-06 S2/S3 起：拉取/「同步到 Blender」首导入即携带 payload animations → armature 动作库，另有面板「从 Blockbench 导入动画」受控按钮；loop hold 三态、2dp pre/post、Molang 表达式帧与动画级字段经 action sidecar `blockblend_kf` 原样保留并回推，见下与 CLAUDE.md 动画段）。
 
 ## 架构
 
@@ -122,6 +122,8 @@ cube 导入/同步修复（2026-08-18/19）：① **单部件增量推送**（38
 动画模式操作同步修复链（2026-08-23，用户真机逐项验证）：**F3.10 pose 预览全链路**——BL Pose Mode 移动/旋转骨骼（不插帧）→ BB 动画模式实时预览、按 I 插帧落 keyframe、播放头跟随 BL 当前帧。五处真机修复：① 父空间 position delta（绝对 head 差把父旋转位移当子移动 → 转父骨子 cube 飘移）；② evaluated depsgraph 改用 `id_eval_get`（`dg.objects.get` 不可靠 → 操作全 0）；③ Edit Mode 读 edit_bones（Edit Mode 编辑未提交 data bones → 编辑模式操作无效）；④ keep-transform 校正改 BONE 空间 location（世界平移在带 X/Z 旋转父下有 R 依赖误差 → 肩膀偏移）；⑤ 归零跟踪（ESC/复位发归零值 → BB 恢复 rest）。**空场景防刷屏（2026-08-23）**：evaluated pose 的 float32 噪声（~1e-7）被 1e-9 阈值当「变化」→ BL 无内容时每个 ARMATURE 事件都发一次噪声 pose 预览 + 主同步回声刷屏——`_pose_delta_zero` 改相对 rest 的 1e-6 阈值，纯 pose 事件不进主同步，pose 预览内容指纹幂等，同 fp 回声日志去重。自动化测试：Python 343 通过/3 跳过 + TypeScript 95 全过；真机 6 组旋转反推 pivot 精确（X/Y/Z 30°/15°）。
 
 BL 侧稳定性（2026-08-23，用户决策「BL 性能稳定优先，BB 无所谓」）：**① pose 发送改常驻 worker + 最新值合并**——原每发一线程，高频拖骨 + BB 响应慢时线程无界堆积；现单一 daemon 线程消费 `_pose_pending`（在途覆盖为最新，pose 是状态流，丢中间帧语义正确），指纹去重仍在 timer 回调。**② `_collect_bone_rest` 单槽内容指纹缓存**——key 含 bone 集 + matrix/head 值 + 存值 + centered_grid，任何 rest/结构变化自动 miss（Edit Mode 编辑天然失效）；命中共享 dict 基准、bones 列表每次重建。**③ 几何 size/center 缓存**——key = data id + name + scale + sign + inflate（**不含 verts 内容访问**，读 verts 会吃掉收益），顶点编辑由 watcher 在 MESH depsgraph 事件清缓存兜底（与 UV 缓存同契约），center 与 pivot 解耦（location 变化只重算 origin）；热路径 verts 读取 0 次（计数代理验证）——README 实测 937 cube 单次序列化 ≈11ms 中，8 verts 读取 + numpy 是主要分量，命中后消除。清空点：MESH 事件 / 场景切换 / stop / unregister。**BB 侧零改动**（keep-alive/索引缓存/throttle 未做——用户不要求）。自动化测试：Python 346 通过/3 跳过 + TypeScript 95 全过。
+
+S2/S3 动画反向补全（2026-09-06，ae1e63d）：BB→BL 动画导入全面打通——loop 三态 hold 端到端（BB snapshot 不再压 once、applier 原生三态）；关键帧 2dp pre/post 与 Molang 表达式帧走 action sidecar `blockblend_kf` 原样保留并可回推（表达式-only 动画算非空照发，不再被空轨保护吞掉）；动画级字段（anim_time_update/blend_weight/start_delay/loop_delay）随注册表 entry 原样回推。拉取/「同步到 Blender」首导入即携带 payload animations 建动作库（不再依赖手动按钮）。附带修复：jsonimport 动画 rotation 槽位逆映射（XZY 槽 → 写 (−r0,r2,r1)，headless 实测旧公式 [0,10,0] 落成 [0,0,10] 已锁回归）。自动化测试：Python 400 通过/3 跳过 + TypeScript 97 全过。
 
 ## 已知限制
 

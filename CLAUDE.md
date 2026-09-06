@@ -113,12 +113,12 @@ mcimport/coord 已同步，round-trip 恒等保持。
 ## 常用命令
 
 ```bash
-# Python 测试（当前 375 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
+# Python 测试（当前 400 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
 # 需要 Python ≥ 3.10（代码用 `X | None` 语法；本机系统 python3.9 跑不了）。
 # 本机用 Blender 自带解释器（实测可用）：
 #   /Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13 -m pytest tests/
 
-# TS 测试（95 个，无需 Blockbench；index.test 已改为验证「禁用自动推送」）
+# TS 测试（97 个，无需 Blockbench；index.test 已改为验证「禁用自动推送」）
 cd blockbench_plugin && node --test --experimental-strip-types *.test.ts
 
 # 构建 Blockbench 插件 → dist/blockblend.js
