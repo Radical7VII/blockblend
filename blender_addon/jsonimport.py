@@ -363,11 +363,26 @@ def _anim_cleanup(scene: Any, data: Any,
     for action in list(getattr(data, "actions", [])):
         aid = _get_action_id(action)
         if aid and aid not in new_ids:
+            # 跳过 BL 新建(origin=blender)的动画：BB 这次 payload 里还没有它
+            #（用户先建好、BB 尚未同步），全量导入不应把 BL 端创建删掉——
+            # 保留后由下次 BL→BB 整库推送建进 BB（2026-09-06 用户实测：导入
+            # 把 BL 建的轨道 1-4 全删）。只删 origin=bb 且 BB 已没有的
+            #（= BB 侧删了动画）。
+            try:
+                if action["blockblend_origin"] == "blender":
+                    continue
+            except Exception:
+                try:
+                    if getattr(action, "blockblend_origin", None) == "blender":
+                        continue
+                except Exception:
+                    pass
             _unassign_action(scene, action)
             try:
                 data.actions.remove(action)
             except (TypeError, RuntimeError):
                 pass
+
     max_len = max((float(a.get("length") or 0) for a in animations),
                   default=0.0)
     if max_len > 0:
