@@ -604,18 +604,20 @@ def _pose_delta_zero(rot: List[float], pos: List[float], scl: List[float],
 _LOOP_VALUES = ("once", "loop", "hold")
 
 
-def _is_bl_created(action) -> bool:
-    """该 action 是否为 BL 端新建（blockblend_origin=='blender'）。
+def _is_bb_origin(action) -> bool:
+    """该 action 是否**明确**来自 BB 导入（origin=='bb'）。
 
-    空动画只有 BL 新建的才同步（BB 那边没有待保护内容）；从 BB 导入但 BL
-    因无法数值化而空（origin='bb'/缺失）的不发空，避免把 BB 侧 molang 等
-    内容清掉。
+    空动画只在「明确 origin=bb」时跳过（BB 侧可能有 molang 等 BL 无法数值化
+    的内容，发空会清掉）。缺失/未知来源（旧版本创建的动画、面板新建）一律
+    按 BL 侧动画带出——否则空且非当前的动画被跳过 → payload 只剩当前一条
+    → 增量 diff 把其它动画当删除（2026-09-06 用户实测：三轨里给一条插帧，
+    另两条整轨从 BB 消失）。
     """
     try:
-        return action["blockblend_origin"] == "blender"
+        return action["blockblend_origin"] == "bb"
     except Exception:
         try:
-            return getattr(action, "blockblend_origin", None) == "blender"
+            return getattr(action, "blockblend_origin", None) == "bb"
         except Exception:
             return False
 
@@ -805,7 +807,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         try:
             if ad is not None:
                 ad.action = active
-            e = sample_one(active, allow_empty=(managed_active or _is_bl_created(active)))
+            e = sample_one(active, allow_empty=(managed_active or not _is_bb_origin(active)))
             anims = [e] if e is not None else []
         finally:
             if ad is not None:
@@ -823,7 +825,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 ad.action = cand
             e = sample_one(cand,
                                  allow_empty=((managed_active and cand is active)
-                                             or _is_bl_created(cand)))
+                                             or not _is_bb_origin(cand)))
             if e is not None:
                 out.append(e)
     finally:
