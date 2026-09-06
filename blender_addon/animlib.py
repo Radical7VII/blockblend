@@ -30,6 +30,9 @@ import json
 import uuid
 from typing import Any, Iterable, List, Optional, Tuple
 
+# S3（2026-09-06）：动画级 Bedrock/Molang 字段——随 BB→BL 拉取存注册表
+# entry，BL→BB 导出时原样回推（不数值化、不求值）。改名/复制随 entry 带。
+ANIM_FIELDS = ("anim_time_update", "blend_weight", "start_delay", "loop_delay")
 LOOP_VALUES = ("once", "loop", "hold")
 _REG_KEY = "blockblend_anims"
 
@@ -201,7 +204,11 @@ def entries(arm: Any) -> List[dict]:
 
 
 def normalize_entry(e: dict) -> dict:
-    """补齐 entry 字段缺省(缺失 origin 默认 blender——旧文件保护空轨)。"""
+    """补齐 entry 字段缺省(缺失 origin 默认 blender——旧文件保护空轨)。
+
+    S3（2026-09-06）：动画级 Molang 字段（ANIM_FIELDS）非空才保留——随
+    BB→BL 导入写 entry、BL→BB 导出原样回推；改名/复制 entry 时一并带。
+    """
     def _num(v):
         try:
             return int(float(v)) if v is not None else None
@@ -213,7 +220,7 @@ def normalize_entry(e: dict) -> dict:
     origin = str(e.get("origin") or "blender")
     if origin not in ("blender", "bb"):
         origin = "blender"
-    return {
+    out = {
         "id": str(e.get("id") or ""),
         "name": str(e.get("name") or "animation"),
         "loop": loop,
@@ -222,6 +229,11 @@ def normalize_entry(e: dict) -> dict:
         "frame_start": _num(e.get("frame_start")),
         "frame_end": _num(e.get("frame_end")),
     }
+    for k in ANIM_FIELDS:
+        v = e.get(k)
+        if v:
+            out[k] = str(v)
+    return out
 
 
 def store(arm: Any, lst: List[dict]) -> None:
@@ -237,6 +249,62 @@ def store(arm: Any, lst: List[dict]) -> None:
         seen.add(e["id"])
         clean.append(e)
     _s(arm, _REG_KEY, json.dumps(clean, ensure_ascii=False))
+
+
+# ── keyframe sidecar（S2/S3，2026-09-06）────────────────────────────
+# 每 action 自定义属性 blockblend_kf（JSON）：BB 关键帧里 BL 无法表达/无法
+# 求值的部分原样载体，导出时合并回 payload，防整库推回把 BB 侧内容清掉。
+#   "post": {bone: {chan: {time: {"pre":[…3], "post":[…3]}}}}  2dp 出入值对
+#   "expr": {bone: {chan: {time: {"x":…,"y":…,"z":…,"interpolation": …}}}}  表达式帧
+# time 键 = 秒（float → str(round(t, 4))，与 payload keyframe time 同口径）。
+
+_KF_KEY = "blockblend_kf"
+
+
+def kf_time_key(t: Any) -> str:
+    """sidecar 时间键：秒 → round 4 字符串（与 payload time 发射口径一致）。"""
+    try:
+        return str(round(float(t), 4))
+    except (TypeError, ValueError):
+        return str(t)
+
+
+def kf_sidecar(action: Any) -> dict:
+    """读 action sidecar；无/坏数据返回 {}（不抛）。"""
+    if action is None:
+        return {}
+    raw = _g(action, _KF_KEY, None)
+    if not raw:
+        return {}
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {}
+    try:
+        return dict(raw)
+    except Exception:
+        return {}
+
+
+def kf_sidecar_store(action: Any, data: Optional[dict]) -> None:
+    """写 action sidecar；data 空 → 删除属性（不留 stale）。"""
+    if action is None:
+        return
+    if data:
+        _s(action, _KF_KEY, json.dumps(data, ensure_ascii=False))
+    else:
+        try:
+            del action[_KF_KEY]
+        except Exception:
+            try:
+                delattr(action, _KF_KEY)
+            except Exception:
+                pass
+
+
+def kf_sidecar_clear(action: Any) -> None:
+    kf_sidecar_store(action, None)
 
 
 def ensure_entries(arm: Any, actions_iter: Optional[Iterable[Any]] = None,
@@ -319,16 +387,15 @@ def action_entries(bpy_data: Any, arm: Any) -> List[Tuple[dict, Any]]:
         a = entry_action(bpy_data, e)
         out.append((e, a))
     return out
-
-
 def add_entry(bpy_data: Any, arm: Any, action: Optional[Any] = None,
               name: Optional[str] = None,
               anim_id: Optional[str] = None,
               origin: str = "blender", loop: str = "once",
               frame_start: Optional[int] = None,
-              frame_end: Optional[int] = None) -> dict:
+              frame_end: Optional[int] = None,
+              extra: Optional[dict] = None) -> dict:
     """注册表追加一条(末尾=BB 追加序);action 缺省则新建空 action。
-    返回新 entry。"""
+    返回新 entry。extra：动画级 Molang 字段（ANIM_FIELDS），随 entry 存。"""
     lst = entries(arm)
     if action is None:
         try:
@@ -347,11 +414,15 @@ def add_entry(bpy_data: Any, arm: Any, action: Optional[Any] = None,
         init_managed_action(action, nm, aid, loop=loop,
                             frame_start=frame_start, frame_end=frame_end,
                             origin=origin)
-    entry = normalize_entry({
+    entry_dict = {
         "id": aid, "name": nm, "loop": loop, "origin": origin,
         "action": str(getattr(action, "name", "")) if action is not None else None,
         "frame_start": frame_start, "frame_end": frame_end,
-    })
+    }
+    if extra:
+        entry_dict.update({k: v for k, v in extra.items()
+                           if k in ANIM_FIELDS and v})
+    entry = normalize_entry(entry_dict)
     lst.append(entry)
     store(arm, lst)
     return entry
@@ -359,7 +430,12 @@ def add_entry(bpy_data: Any, arm: Any, action: Optional[Any] = None,
 
 def upsert_entry(bpy_data: Any, arm: Any, entry: dict,
                  action: Optional[Any] = None) -> dict:
-    """按 id 更新或追加一条(导入/BB 拉取用,保持原序位置)。"""
+    """按 id 更新或追加一条(导入/BB 拉取用,保持原序位置)。
+
+    S3（2026-09-06）：动画级 Molang 字段（ANIM_FIELDS）——新载荷没带时
+    保留既有（BL 改名/loop 等操作不知道这些字段）；导入侧的「显式清空」
+    由调用方（jsonimport）负责。
+    """
     e = normalize_entry(entry)
     if action is None and e.get("action"):
         action = entry_action(bpy_data, e)
@@ -371,6 +447,9 @@ def upsert_entry(bpy_data: Any, arm: Any, entry: dict,
     lst = entries(arm)
     for i, old in enumerate(lst):
         if old["id"] == e["id"]:
+            for k in ANIM_FIELDS:
+                if k not in e and old.get(k):
+                    e[k] = old[k]
             lst[i] = e
             break
     else:

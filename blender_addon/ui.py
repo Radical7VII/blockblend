@@ -779,7 +779,9 @@ class BlockBlendAnimDupOperator(bpy.types.Operator):
             _b.data, arm, action=new_a,
             name=new_a.name, loop=src_e.get("loop") or "once",
             frame_start=src_e.get("frame_start"),
-            frame_end=src_e.get("frame_end"))
+            frame_end=src_e.get("frame_end"),
+            extra={k: src_e.get(k) for k in animlib.ANIM_FIELDS
+                   if src_e.get(k)})
         if not animlib.activate(context.scene, arm, n["id"]):
             self.report({'ERROR'}, "复制动画激活失败")
             return {'CANCELLED'}

@@ -199,7 +199,8 @@ def _geometry(geometry: Dict[str, Any]) -> Dict[str, Any]:
 #
 # 逆映射（serialize_mc 正读的严格逆，见 serialize_mc._pivot_from_bl /
 # _rotation_from_euler_xzy / _pose_scale_delta）：
-#   rotation:  rotation_euler = (-rad(d0), rad(d1), rad(d2))  （XZY 序 Vector）
+#   rotation:  rotation_euler = (-rad(d0), rad(d2), rad(d1))  （XZY 序，
+#   Euler 槽位按字面轴；2026-09-06 修 y/z 反——见 _anim_rotation_to_bl）
 #   position:  location       = (-d0/16, d2/16, d1/16)        （父空间位移，米）
 #   scale:     scale          = (d0, d2, d1)                   （swap y/z）
 # 不翻 X：动画 value 是 BB 内部坐标（snapshot.extractChannel 原样输出），
@@ -214,13 +215,14 @@ _ANIM_INTERP = {"linear": "LINEAR", "step": "CONSTANT",
 def _anim_rotation_to_bl(v: Collection[float]) -> Tuple[float, float, float]:
     """BB 内部 rotation delta（度）→ pose bone rotation_euler（弧度，XZY 序）。
 
-    serialize_mc._rotation_from_euler_xzy((ax, az, ay)) = (-deg(ax), deg(ay),
-    deg(az))；逆：写 ax=-rad(d0)、ay=rad(d1)、az=rad(d2) → Vector (x,y,z) =
-    (-rad(d0), rad(d1), rad(d2))。round-trip：frame_set 后 pose 局部矩阵的
-    XZY 欧拉 = (ax, az, ay)，正读回 (d0, d1, d2)。
+    Euler('XZY') 槽位按字面轴 = (绕 X, 绕 Y, 绕 Z)；serialize_mc 正读
+    _rotation_from_euler_xzy(e) = (-deg(e.x), deg(e.z), deg(e.y))（BB 内部
+    y-up ↔ BL Z 轴旋转）。严格逆：写 euler = (-rad(d0), rad(d2), rad(d1))
+    ——round-trip 导入 → 采样回读值逐轴原样（2026-09-06 headless 实测
+    [0,10,0] 曾错落到 [0,0,10]：旧公式 (-r0,r1,r2) 把 y/z 槽位写反）。
     """
-    return (-math.radians(float(v[0])), math.radians(float(v[1])),
-            math.radians(float(v[2])))
+    return (-math.radians(float(v[0])), math.radians(float(v[2])),
+            math.radians(float(v[1])))
 
 
 def _anim_position_to_bl(v: Collection[float]) -> Tuple[float, float, float]:
@@ -291,11 +293,17 @@ def _anim_clear_bone_fcurves(action: Any, arm: Any, bone_name: str) -> None:
 
 def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
                      channels: Dict[str, Any], fps: float,
-                     warnings: List[str]) -> bool:
+                     warnings: List[str],
+                     sidecar: Optional[dict] = None) -> bool:
     """一个 payload animation 的单个 bone 三通道 → armature action fcurve。
 
     fcurve 值 = BB delta 直接映射（pose bone basis，rest 隐式 0/0/1，不加
-    rest）。返回 True 表示写了任一通道。bone 不存在时跳过并记 warning。
+    rest）。返回 True 表示写了任一数值通道。bone 不存在时跳过并记 warning。
+
+    S2/S3（2026-09-06，sidecar）：数值帧照旧落 fcurve；2dp 关键帧的 post
+    与 Molang 表达式帧（BL 无法数值化/不求值）不建 fcurve，写进 sidecar
+    （animlib.kf_sidecar 结构），导出时原样合并回 payload。数值轴混入
+    表达式（旧 BL 载荷）→ 该 kf 跳过并记 warning，绝不抛。
     """
     try:
         pb = arm.pose.bones[bone_name]
@@ -309,6 +317,7 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
     # 更新场景：清空该 bone 旧 fcurve，避免 keyframe 堆积（新 action 无操作）
     _anim_clear_bone_fcurves(action, arm, bone_name)
 
+    from . import animlib as _al
     wrote = False
     for channel, path in (("rotation", "rotation_euler"),
                           ("position", "location"),
@@ -322,19 +331,59 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
             pb.rotation_mode = 'XZY'
         interp_by_frame: Dict[float, str] = {}
         for k in keys:
+            expr = k.get("expr")
+            if expr is not None:
+                # S3：表达式帧（BL 不求值）→ sidecar 原样载体，不建 fcurve
+                if sidecar is not None:
+                    ex_map = (sidecar.setdefault("expr", {})
+                              .setdefault(bone_name, {})
+                              .setdefault(channel, {}))
+                    ex_map[_al.kf_time_key(k.get("time"))] = {
+                        "x": expr.get("x"), "y": expr.get("y"),
+                        "z": expr.get("z"),
+                        "interpolation": k.get("interpolation") or "linear",
+                    }
+                continue
+            v = k.get("value")
+            if not isinstance(v, (list, tuple)):
+                warnings.append(
+                    f"动画: bone {bone_name} {channel} keyframe 无 value，跳过")
+                continue
+            try:
+                if channel == "rotation":
+                    val = _anim_rotation_to_bl(v)
+                elif channel == "position":
+                    val = _anim_position_to_bl(v)
+                else:
+                    val = _anim_scale_to_bl(v)
+            except (TypeError, ValueError):
+                # 数值轴混入 Molang 表达式（旧 BL/外部载荷）→ 跳过记 warning
+                warnings.append(
+                    f"动画: bone {bone_name} {channel} keyframe 值非数值，跳过")
+                continue
             frame = _anim_frame_of(scene, float(k["time"]), fps)
-            v = k["value"]
             if channel == "rotation":
-                pb.rotation_euler = _anim_rotation_to_bl(v)
+                pb.rotation_euler = val
             elif channel == "position":
-                pb.location = _anim_position_to_bl(v)
+                pb.location = val
             else:
-                pb.scale = _anim_scale_to_bl(v)
+                pb.scale = val
             arm.keyframe_insert(
                 data_path=f'pose.bones["{bone_name}"].{path}', frame=frame)
             interp_by_frame[frame] = _ANIM_INTERP.get(
                 k.get("interpolation"), "LINEAR")
             wrote = True
+            # S2：2dp（pre≠post）→ post 侧存 sidecar；fcurve 只存 pre
+            post = k.get("post")
+            if (post is not None and sidecar is not None
+                    and list(post) != list(v)):
+                po_map = (sidecar.setdefault("post", {})
+                          .setdefault(bone_name, {})
+                          .setdefault(channel, {}))
+                po_map[_al.kf_time_key(k.get("time"))] = {
+                    "pre": [float(x) for x in v],
+                    "post": [float(x) for x in post],
+                }
         # 设插值：该通道全部 fcurve 按帧匹配（data_path 前缀同 serialize_mc）
         fcs = _anim_fcurves_for(action, arm)
         if fcs is not None:
@@ -494,6 +543,9 @@ class GeometryImport:
         self._anim_id_to_name: Dict[str, str] = {}
         self._anim_actions: Dict[str, Any] = {}
         self._anim_warnings: List[str] = []
+        # S2/S3：per-anim keyframe sidecar 收集（_P_ANIMATIONS 分块灌，
+        # _P_FINISH 整体写回 action）——aid → {post/expr 结构}
+        self._anim_sidecars: Dict[str, dict] = {}
         # 视图上下文（cancel 恢复；导入结束保持现状 = 活动对象为 armature）
         self._saved_active = bpy.context.view_layer.objects.active
         self._saved_mode = bpy.context.mode
@@ -761,10 +813,12 @@ class GeometryImport:
             return
         from .coord import effective_fps
         fps = effective_fps(self.scene)
+        aid = anim.get("id")
+        sc = self._anim_sidecars.setdefault(str(aid), {}) if aid else None
         try:
             _anim_write_bone(self.scene, self.armature, action, bname,
                              (anim.get("bones") or {}).get(bone_id) or {},
-                             fps, self._anim_warnings)
+                             fps, self._anim_warnings, sidecar=sc)
         except Exception as e:  # noqa: BLE001
             self._anim_warnings.append(
                 f"动画 {anim.get('name')}: bone {bname} 写入失败: {e}")
@@ -796,6 +850,34 @@ class GeometryImport:
                              else rest).append(e)
                         ordered.sort(key=lambda e: payload_ids.index(e["id"]))
                         animlib.store(arm, ordered + rest)
+                        # S2/S3：sidecar 整体写回 + 动画级 Molang 字段并入
+                        # entry（非空存、空则摘——payload 权威）
+                        for a in self.animations:
+                            aid2 = a.get("id")
+                            if not aid2:
+                                continue
+                            action2 = self._anim_actions.get(aid2)
+                            if action2 is not None:
+                                animlib.kf_sidecar_store(
+                                    action2,
+                                    self._anim_sidecars.get(str(aid2)) or None)
+                        by_id = {str(a.get("id")): a
+                                 for a in self.animations if a.get("id")}
+                        changed = False
+                        for e in es:
+                            a = by_id.get(e["id"])
+                            if a is None:
+                                continue
+                            for k2 in animlib.ANIM_FIELDS:
+                                v = a.get(k2)
+                                if v and e.get(k2) != str(v):
+                                    e[k2] = str(v)
+                                    changed = True
+                                elif not v and e.get(k2) is not None:
+                                    e.pop(k2, None)
+                                    changed = True
+                        if changed:
+                            animlib.store(arm, ordered + rest)
             except Exception:
                 pass
 
@@ -1042,6 +1124,9 @@ def import_animations_into(scene: Any, data: Any, arm: Any,
                                         loop=str(a.get("loop") or "once"),
                                         frame_end=fe,
                                         origin=origin)
+            # S3：动画级 Molang 字段存注册表 entry（非空才存，导出原样回推）
+            extra = {k2: str(a.get(k2)) for k2 in animlib.ANIM_FIELDS
+                     if a.get(k2)}
             animlib.upsert_entry(data, arm, {
                 "id": str(aid),
                 "name": str(a.get("name") or action.name),
@@ -1050,7 +1135,11 @@ def import_animations_into(scene: Any, data: Any, arm: Any,
                 "action": str(getattr(action, "name", "")),
                 "frame_start": None,
                 "frame_end": fe,
+                **extra,
             }, action=action)
+            # S2/S3：sidecar 整体重建（防 stale）——payload 权威，先清再灌
+            sc: dict = {}
+            animlib.kf_sidecar_clear(action)
             bones = (a.get("bones") or {}) if isinstance(a.get("bones"), dict) else {}
             for bone_id, channels in bones.items():
                 bname = id2name.get(str(bone_id))
@@ -1060,10 +1149,29 @@ def import_animations_into(scene: Any, data: Any, arm: Any,
                     continue
                 try:
                     _anim_write_bone(scene, arm, action, bname, channels,
-                                     fps, warnings)
+                                     fps, warnings, sidecar=sc)
                 except Exception as e:  # noqa: BLE001
                     warnings.append(
                         f"动画 {a.get('name')}: bone {bname} 写入失败 {e}")
+            animlib.kf_sidecar_store(action, sc or None)
+            # S3：动画级 Molang 字段显式对齐 payload（非空写、空摘——
+            # upsert 的「保留既有」语义不适用导入，payload 权威）
+            es2 = animlib.entries(arm)
+            ee2 = next((x for x in es2 if x["id"] == str(aid)), None)
+            if ee2 is not None:
+                dirty2 = False
+                for k2 in animlib.ANIM_FIELDS:
+                    v2 = a.get(k2)
+                    cur2 = ee2.get(k2)
+                    if v2:
+                        if cur2 != str(v2):
+                            ee2[k2] = str(v2)
+                            dirty2 = True
+                    elif cur2 is not None:
+                        ee2.pop(k2, None)
+                        dirty2 = True
+                if dirty2:
+                    animlib.store(arm, es2)
             count += 1
     finally:
         try:

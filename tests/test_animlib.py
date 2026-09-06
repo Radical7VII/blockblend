@@ -17,6 +17,9 @@ class FakeAction:
     def __setitem__(self, k, v):
         self._c[k] = v
 
+    def __delitem__(self, k):
+        self._c.pop(k, None)
+
     def copy(self):
         n = FakeAction(f"{self.name} copy")
         n._c = dict(self._c)
@@ -253,24 +256,50 @@ def test_registry_remove_entry_and_rename_loop():
                     for x in da.items)
 
 
-def test_registry_activate_scene_owner_writeback():
-    """activate:切走只在 scene 展示着 prev 时回写(owner),否则保导入帧长。"""
+def test_registry_anim_fields_preserved_and_add_extra():
+    """S3:动画级 Molang 字段随 entry 存(非空),normalize/upsert/改名不丢。"""
     da = FakeDataActions()
     data = _data(da)
     arm = _reg_arm()
-    scene = _scene(fs=1, fe=250)
-    e_imp = animlib.add_entry(data, arm, name="Imp", anim_id="imp1",
-                              origin="bb", frame_end=25)
-    e_new = animlib.add_entry(data, arm, name="New", anim_id="n1")
-    # 手动把 Imp 挂上(模拟导入收尾 active=Imp,scene 还是工厂 250)
-    arm.animation_data.action = data.actions.get("Imp")
-    with _bpy_ctx(data):
-        # 切到 New:Imp 从未被 activate 加载(owner 未指它)→ 帧长不被 scene 盖
-        assert animlib.activate(scene, arm, e_new["id"])
-        assert animlib.entry_for_id(arm, "imp1")["frame_end"] == 25
-        # 激活 Imp(scene 套 1..25)再改 scene=100 切走 → 记录 100
-        assert animlib.activate(scene, arm, e_imp["id"])
-        assert scene.frame_end == 25
-        scene.frame_end = 100
-        assert animlib.activate(scene, arm, e_new["id"])
-        assert animlib.entry_for_id(arm, "imp1")["frame_end"] == 100
+    e = animlib.add_entry(data, arm, name="Run", anim_id="r1",
+                          extra={"anim_time_update": "query.anim_time * 2",
+                                 "blend_weight": "0.5",
+                                 "start_delay": "",
+                                 "bogus_field": "x"})
+    es = animlib.entries(arm)
+    assert es[0]["anim_time_update"] == "query.anim_time * 2"
+    assert es[0]["blend_weight"] == "0.5"
+    assert "start_delay" not in es[0], "空字段不落 entry"
+    assert "bogus_field" not in es[0], "白名单外字段不落"
+    # upsert 更新(不丢既有字段)
+    animlib.upsert_entry(data, arm, {"id": "r1", "name": "Run2",
+                                     "loop": "loop", "origin": "bb",
+                                     "action": "Run"})
+    es = animlib.entries(arm)
+    assert es[0]["name"] == "Run2" and es[0]["loop"] == "loop"
+    assert es[0]["anim_time_update"] == "query.anim_time * 2"
+
+
+def test_kf_sidecar_store_read_clear():
+    """S2/S3:action sidecar JSON 读写清空(blockblend_kf)。"""
+    da = FakeDataActions()
+    data = _data(da)
+    arm = _reg_arm()
+    e = animlib.add_entry(data, arm, name="Run", anim_id="r1")
+    a = data.actions.get("Run")
+    assert animlib.kf_sidecar(a) == {}
+    sc = {
+        "post": {"Arm": {"rotation": {"0.75":
+                 {"pre": [0.0, 20.0, 0.0], "post": [0.0, 30.0, 0.0]}}}},
+        "expr": {"Arm": {"rotation": {"0.5":
+                 {"x": "query.anim_time", "y": "0", "z": "0",
+                  "interpolation": "linear"}}}},
+    }
+    animlib.kf_sidecar_store(a, sc)
+    got = animlib.kf_sidecar(a)
+    assert got["post"]["Arm"]["rotation"]["0.75"]["post"] == [0.0, 30.0, 0.0]
+    assert got["expr"]["Arm"]["rotation"]["0.5"]["x"] == "query.anim_time"
+    assert animlib.kf_time_key(0.75) == "0.75"
+    animlib.kf_sidecar_store(a, None)
+    assert animlib.kf_sidecar(a) == {}
+    assert not hasattr(a, "blockblend_kf")

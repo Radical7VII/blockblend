@@ -67,7 +67,9 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **增量同步不删动画**：旧 action 差集删除只在全量执行；增量删动画走 `payload.deleted`。否则一次几何增量清掉全部动画。
 - **增量动画 bone 查找回退场景**：增量 bones 只含变化对象，动画全量序列化 → `_apply_animations` bone_objs miss 时回退 `_find_by_id`（全量不回退，避免命中删除竞态旧对象）。
 - **删 action 前必须先 `_unassign_action`**（users>0 的 action `remove()` 抛 RuntimeError；吞掉 → 删除被回环复活）。增量删除与全量差集删除都要解绑。测试桩必须模拟 users 计数。
-- **拉取动画导入搁置（2026-08-24）**：`ui.py` 拉取不传 `animations`（`GeometryImport._P_ANIMATIONS` 阶段休眠）。恢复时传 `payload.get("animations")`。实现要点：pose bone basis 是相对 rest 的增量，fcurve 值 = BB delta 直接映射**不加 rest**（旧 importer._write_bone_channels 是 rest+delta，混用叠 rest）；逆映射 = serialize_mc 正读严格逆（`rotation_euler=(-rad(d0),rad(d1),rad(d2))` XZY 序需设 `pose_bone.rotation_mode='XZY'`、`location=(-d0/16,d2/16,d1/16)`、`scale=(d0,d2,d1)`，**不可用 _mc_vec/_mc_rotation**——那是翻 X 几何）；全量删除差集先 `_unassign_action` 再 remove；frame_end 只扩不缩。用户实测「只有起始第一帧」未解决（BL 端导入已证正确，问题曾在 BB 快照 rotation 通道）。
+- **BB→BL 动画导入（2026-09-06：受控按钮 + 首导入携带 animations；S2/S3 补全）**：payload 动画 → 注册表 entry（loop 三态/帧长/动画级 Molang 字段）+ action fcurve（pose bone basis 相对 rest 增量，**不加 rest**）。**动画 rotation 逆映射槽位**：Euler('XZY') 槽 = (ax,az,ay)（绕 X/绕 Z/绕 Y）→ `rotation_euler=(-rad(d0),rad(d2),rad(d1))`（2026-09-06 headless 实测旧公式 (-r0,r1,r2) round-trip [0,10,0] 落成 [0,0,10]，已修并锁定回归）；`location=(-d0/16,d2/16,d1/16)`、`scale=(d0,d2,d1)`；**不可用 _mc_vec/_mc_rotation**（翻 X 几何）；删除差集先 `_unassign_action` 再 remove；frame_end 只扩不缩。
+- **loop 三态 once/loop/hold 全链路（S2）**：BB snapshot `mapLoop` 直通（不再压 once，snapshot.ts 曾 `'loop'?'loop':'once'`）、applier `Animation` 原生三态；BL serialize 已发 hold、导入/entry 原样存。Bedrock 层 hold→`hold_on_last_frame` 由 BB 自己处理。
+- **BB 关键帧里 BL 表达不了的内容走 action sidecar `blockblend_kf`（S2/S3，animlib.kf_sidecar*）**：2dp pre≠post 的 post 侧（带 pre，导出仅当采样值 ≈ pre 才附 post——用户改 pre 自动解除）；Molang 表达式帧（整帧原样，含 time/interpolation，BL 不建 fcurve）。导入先清后灌（payload 权威）；导出合并进 payload——**表达式-only 动画算非空照发**（origin=bb 空轨保护不再吞掉，防整库推回把 BB 表达式关键帧清掉）；时间键 = 秒 round4。**动画级 Molang 字段**（anim_time_update/blend_weight/start_delay/loop_delay）存注册表 entry（animlib.ANIM_FIELDS：normalize 白名单、upsert 保留既有、add_entry extra、ui 复制随带；导入显式对齐 payload）。**uniform 不做**（BB Keyframe 构造器自愈；只影响 UI 手感/标量压缩，见 spec §3.3）。payload 值轴含字符串的旧/外来载荷 → jsonimport 数值轴防御 skip+warn 不抛。
 - **Blender 5.x：自定义属性用 item 语法**（`action['blockblend_id']=id`，`getattr` 5.x 读不到）；**Action 无 `.fcurves`**（keyframe 在 slots），读写 fcurve 经 `_fcurves_for`（`action_get_channelbag_for_slot`）。
 
 ### UV/纹理
@@ -155,6 +157,7 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 | 实现踩过的坑（改前必看） | spec §13（一期）/ 动画 spec §5-§6（二期） |
 | **功能设计总览（依据源码原理文档，含待迁移/待做/协议扩展）** | `docs/specs/2026-08-23-blockblend-features.md` |
 | seed 基线方案问题分析与回退说明（重载/全量同步后 BB 偏移的修复坑，改 apply 基线前必看） | `docs/specs/2026-08-27-blockblend-baseline-seed-analysis.md` |
+| S2/S3 动画反向补全 spec（loop hold 三态、keyframe pre/post、Molang 表达式与动画级字段保留） | `docs/specs/2026-09-06-blockblend-anim-s2s3-fidelity.md` |
 | 安装与使用 | `README.md` |
 | 任务拆分历史 | `docs/plans/2026-07-30-blockblend.md`（已执行，顶部有差异说明） |
 | **Blender 编辑操作/事件生命周期（同步触发设计参考，5.2 源码实证）** | `docs/blender/README.md` → 01 Operator 生命周期 / confirm/cancel 事件 / undo 步进边界 / 门控设计 |

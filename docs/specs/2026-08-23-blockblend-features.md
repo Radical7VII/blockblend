@@ -37,7 +37,7 @@
 |---|---|---|---|
 | D1 | 数据模型与身份（01） | 稳定 id ↔ uuid、类型覆盖、层级树、reparent 对账、Property 驱动序列化 | [已实现]（reparent round-trip 2026-08-23 测试锁定） |
 | D2 | 坐标与变换（02） | 坐标映射、枢轴、inflate/stretch、镜像、reparent 补偿、格式能力感知（centered_grid） | [已实现]（F2.6 2026-08-23） |
-| D3 | 动画（03） | keyframe rest delta、插值映射、时间模式、loop、Molang、uniform、pose 操作同步 | 双体系 BL→BB [已实现]（F3.1-3.5 + F3.10 pose 预览 2026-08-23）；拉取动画导入 F3.1 反向 [搁置]（2026-08-24：实现休眠，拉取暂不导入） |
+| D3 | 动画（03） | keyframe rest delta、插值映射、时间模式、loop、Molang、uniform、pose 操作同步 | 双体系 BL→BB [已实现]（F3.1-3.5 + F3.10 pose 预览 2026-08-23）；BB→BL 动画导入 [已实现]（2026-09-06：受控按钮 + 首导入携带；loop hold/pre-post/Molang 表达式与动画级字段，见 anim-s2s3 spec） |
 | D4 | UV（04） | per-face UV、box_uv 重建、v 翻转、rotation 规范化、纹理尺寸 | 旧体系 [已实现]；serialize_mc 编辑检测 [迁移中] |
 | D5 | 纹理（05） | 位图传输、flipbook、图层、材质组/PBR | 位图 [已实现]；flipbook/图层 [待做] |
 | D6 | 文件格式与 IO（06） | 快照投影、格式能力读取、离线 JSON 导入、版本迁移 | 快照/导入/格式能力读取 [已实现]（F6.3 2026-08-23）；版本迁移 F6.4 [待做] |
@@ -176,16 +176,15 @@
 - animation length 跟随播放范围 `(frame_end−frame_start)/fps`（CLAUDE.md 硬边界）；**不做 keyframe 帧号裁剪**（默认 frame_start=1 会吞帧 0）。
 - 播放范围变化 = 绑定结构变化（`_anim_binding` 含 frame_start/end）→ 强制重算。
 
-#### F3.5 loop 三态 [已实现（双体系，2026-08-23）]
+#### F3.5 loop 三态 [已实现（双体系，2026-08-23；hold 全链路 2026-09-06）]
 
 - `once → loop:false`；`loop → loop:true / action.use_cyclic=True`；`hold → hold_on_last_frame`（03 §10.8）。
-- 反向：BB `loop:true` → Blender cyclic [搁置]；`hold_on_last_frame` → hold 语义（末端 clamp，03 §3 `Math.min(Timeline.time, length)`）[待做——协议 loop 只有 'loop'/'once'，BB snapshot 已把 hold 压成 once]。 |
+- 反向：**hold 三态端到端 [已实现（S2，2026-09-06）]**——协议/类型/schema loop 加 'hold'，BB snapshot `mapLoop` 直通不再压 once、applier `Animation` 原生三态，BL entry/action 镜像原样；Bedrock 层 hold→`hold_on_last_frame` 由 BB 负责。详见 `docs/specs/2026-09-06-blockblend-anim-s2s3-fidelity.md`。
 
-#### F3.6 Molang 表达式 [已实现（纯数值）/ 待做（表达式保留）]
+#### F3.6 Molang 表达式 [已实现（纯数值）/ 表达式保留已落地（S3，2026-09-06）]
 
 - 源码：keyframe 值是 Molang 表达式字符串（`query.anim_time` 等），纯数值是最简情形（03 §10.6）；`uniform` scale 三轴同值（03 §10.7）。
-- 现状：只同步纯数值。
-- 设计（[待做]）：**表达式原样保留**——BB→BL 无法求值的 Molang 写驱动变量注释/标记而非丢弃；BL→BB 检测 fcurve 非常量表达式不可行则跳过（保持「至少纯数值」契约）；`uniform` 反向写三轴同值。
+- 现状（S3 后）：数值帧照常 fcurve；**任一轴为表达式的关键帧整帧原样透传**——payload `expr` 载体 → BL action `blockblend_kf` sidecar（不建 fcurve、不求值），导出合并回 payload；**动画级 Molang 字段（anim_time_update/blend_weight/start_delay/loop_delay）** 随注册表 entry 原样回推。BL 侧不可见不可编辑（透明载体；删除 = 删整条动画或回 BB 改）。详见 `docs/specs/2026-09-06-blockblend-anim-s2s3-fidelity.md`。
 
 #### F3.7 单关键帧/scale 压缩 [已实现]
 
@@ -396,7 +395,8 @@
 | v4 | payload 头 `centered_grid` | F2.6/F6.3 | [已实现]（2026-08-23） |
 | v4 | mesh 对象类型（vertices/faces/uv/seams/shading） | F8.1 | [待做] |
 | v4 | cube per-face texture（六面各材质名） | F4.5 | [待做] |
-| v4 | animation 扩展：`uniform`/`quaternion_interpolation`/`rotation_global`/Molang 表达式透传 | F3.6/F3.8 | [待做] |
+| v3 可选字段（2026-09-06 已落） | keyframe `post`/`expr`、animation `loop:'hold'` + 4 Molang 字段 | F3.5/3.6/S2-S3 | [已实现] |
+| v4 | animation 扩展：`uniform`/`quaternion_interpolation`/`rotation_global`（uniform 已定不传输——BB 自愈等价近似） | F3.8 | [待做] |
 | v5 | 权重（mesh 级 vertex_weights 或 armature 级） | F8.3 | [待做] |
 | v5 | flipbook 元数据（frameCount/fps/order） | F5.3 | [待做] |
 

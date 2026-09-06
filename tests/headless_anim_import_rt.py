@@ -40,10 +40,20 @@ arm.animation_data.action = cur
 
 payload_anims = [{
     "id": "bb_walk", "name": "Walk", "loop": "hold", "length": 1.0,
+    "anim_time_update": "query.anim_time * 2",
+    "blend_weight": "0.5",
     "bones": {"b1": {
-        "rotation": [{"time": 0.0, "value": [0, 10, 0],
-                      "interpolation": "linear"}],
-        "position": [], "scale": []}},
+        "rotation": [
+            {"time": 0.0, "value": [0, 10, 0], "interpolation": "linear"},
+            {"time": 0.5,
+             "expr": {"x": "query.anim_time", "y": "0", "z": "0"},
+             "interpolation": "linear"},
+            {"time": 0.75, "value": [0, 20, 0], "post": [0, 30, 0],
+             "interpolation": "step"},
+        ],
+        "position": [],
+        "scale": [{"time": 0.25, "value": [1, 1, 1],
+                   "interpolation": "linear"}]}},
 }]
 warn = []
 n = jsonimport.import_animations_into(scene, bpy.data, arm, payload_anims,
@@ -63,5 +73,34 @@ paths = [str(getattr(fc, 'data_path', ''))
 has = any('pose.bones["Arm"]' in p and 'rotation_euler' in p for p in paths)
 arm.animation_data.action = cur
 assert has, f"无 Arm rotation fcurve: {paths}"
+# S2/S3：2dp post 与 molang expr 落 action sidecar（blockblend_kf）
+import json  # noqa: E402
+kf_raw = a.get("blockblend_kf")
+assert kf_raw, "无 keyframe sidecar"
+sc = json.loads(kf_raw)
+assert sc["post"]["Arm"]["rotation"]["0.75"] == {
+    "pre": [0.0, 20.0, 0.0], "post": [0.0, 30.0, 0.0]}, sc
+assert sc["expr"]["Arm"]["rotation"]["0.5"]["x"] == "query.anim_time", sc
+# 动画级 Molang 字段随注册表 entry
+from blender_addon import animlib  # noqa: E402
+e = animlib.entry_for_id(arm, "bb_walk")
+assert e is not None and e["anim_time_update"] == "query.anim_time * 2", e
+
+# round-trip：serialize_mc 回读原样（hold/字段/expr/post/数值帧）
+from blender_addon.serialize_mc import serialize_mc_scene  # noqa: E402
+pl, _ = serialize_mc_scene(scene, 16.0, anim_dirty=True,
+                           return_ignored=True)
+anims = pl.get("animations") or []
+walk = next((x for x in anims if x.get("id") == "bb_walk"), None)
+assert walk is not None, [x.get("id") for x in anims]
+assert walk["loop"] == "hold", walk["loop"]
+assert walk["anim_time_update"] == "query.anim_time * 2"
+assert walk["blend_weight"] == "0.5"
+rot = walk["bones"]["b1"]["rotation"]
+by_time = {round(k["time"], 4): k for k in rot}
+assert abs(by_time[0.0]["value"][1] - 10.0) < 0.5, by_time
+assert by_time[0.5]["expr"]["x"] == "query.anim_time", by_time
+t75 = by_time[0.75]
+assert abs(t75["value"][1] - 20.0) < 0.5 and t75["post"][1] == 30.0, t75
 
 print("=== ANIM IMPORT (BB->BL) ASSERTIONS PASSED ===")

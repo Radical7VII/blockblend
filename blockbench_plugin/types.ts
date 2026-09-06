@@ -117,7 +117,15 @@ export interface Diff {
 
 export interface KeyframePayload {
   time: number;
-  value: [number, number, number];
+  /** dp0(pre) 数值三元组——数值帧才有（S2/S3，2026-09-06）。BB 内部值可为
+   *  Molang 表达式字符串：任一轴非数值时整帧走 `expr` 原样载体，不发 value。 */
+  value?: [number, number, number];
+  /** dp1(post) 数值三元组——BB 2dp 关键帧（pre≠post）才有（S2）。Blender
+   *  单值 fcurve 只能存 pre；post 侧存 BL action sidecar 原样回推。 */
+  post?: [number, number, number];
+  /** dp0 原样值——任一轴为 Molang 表达式（非数值）时整帧走这里（S3）。
+   *  字符串原样透传（BB 内部存储形态），BL 不求值、不数值化。与 value 互斥。 */
+  expr?: { x: string | number; y: string | number; z: string | number };
   interpolation: 'linear' | 'step' | 'catmullrom';
 }
 
@@ -131,7 +139,14 @@ export interface AnimationPayload {
   id: string;
   name: string;
   length: number;
-  loop: 'loop' | 'once';
+  /** BB 三态（S2，2026-09-06）：once 播一次、loop 循环、hold 播一次钳末帧。 */
+  loop: 'once' | 'loop' | 'hold';
   fps: number;
   bones: Record<string, BoneChannel>;
+  /** 动画级 Bedrock/Molang 字段（S3，2026-09-06）：非空才发；BL 存注册表
+   *  entry 原样回推，不数值化、不求值。 */
+  anim_time_update?: string;
+  blend_weight?: string;
+  start_delay?: string;
+  loop_delay?: string;
 }

@@ -158,22 +158,23 @@ from blender_addon.serialize_mc import _rotation_from_euler_xzy, _pivot_from_bl
 def test_anim_rotation_roundtrip():
     """rotation delta 逆映射 round-trip：写回 Blender 欧拉经 serialize_mc 正读还原。
 
-    模拟 Blender：rotation_euler Vector (x,y,z) 存 XZY 序分量，frame_set 后
-    _mat_to_euler_xzy 返回 (ax, az, ay) = (x, z, y)，_rotation_from_euler_xzy 读回。
+    模拟 Blender：rotation_euler 槽位按 Euler('XZY') 序 = (ax, az, ay)（绕 X、
+    绕 Z、绕 Y）；_mat_to_euler_xzy 返回同序，_rotation_from_euler_xzy 读回。
+    2026-09-06 修：旧公式把 y/z 槽写反，round-trip [0,10,0] 落成 [0,0,10]。
     """
     d = (10.0, 20.0, 30.0)
-    vec = _anim_rotation_to_bl(d)
-    e = (vec[0], vec[2], vec[1])  # (ax, az, ay) = (x, z, y)
+    vec = _anim_rotation_to_bl(d)  # = (-rad d0, rad d2, rad d1)
+    e = vec  # 槽位即 (ax, az, ay)
     back = _rotation_from_euler_xzy(e)
     assert all(abs(a - b) < 1e-6 for a, b in zip(back, d)), (back, d)
 
 
 def test_anim_rotation_signs():
-    """rotation 逆映射符号：-x, +y, +z（X 反号，Y/Z 原号——动画不翻 X）。"""
+    """rotation 逆映射符号：x 反号，y↔z 槽互换（2026-09-06 修正后）。"""
     v = _anim_rotation_to_bl([10.0, 20.0, 30.0])
     assert v[0] == -math.radians(10.0)
-    assert v[1] == math.radians(20.0)
-    assert v[2] == math.radians(30.0)
+    assert v[1] == math.radians(30.0), "槽1 = 绕Z = BB d2"
+    assert v[2] == math.radians(20.0), "槽2 = 绕Y = BB d1"
 
 
 def test_anim_position_roundtrip():
@@ -354,12 +355,14 @@ def test_anim_write_bone_creates_fcurves():
                     if f.data_path == dp and f.array_index == idx)
 
     rot = _fc('pose.bones["b1"].rotation_euler', 0)
+    # Euler('XZY') 槽位 = (ax, az, ay)：槽1 = 绕Z = BB d2、槽2 = 绕Y = BB d1
+    # （2026-09-06 修正；旧断言 y/z 反）
     assert rot.keyframe_points[0].co == (1.0, -math.radians(10.0))
     assert rot.keyframe_points[0].interpolation == 'LINEAR'
     assert _fc('pose.bones["b1"].rotation_euler', 1) \
-        .keyframe_points[0].co == (1.0, math.radians(20.0))
-    assert _fc('pose.bones["b1"].rotation_euler', 2) \
         .keyframe_points[0].co == (1.0, math.radians(30.0))
+    assert _fc('pose.bones["b1"].rotation_euler', 2) \
+        .keyframe_points[0].co == (1.0, math.radians(20.0))
     loc = _fc('pose.bones["b1"].location', 0)
     assert loc.keyframe_points[0].co == (25.0, -1.0)  # frame_start 1 + 1.0*24
     assert loc.keyframe_points[0].interpolation == 'CONSTANT'

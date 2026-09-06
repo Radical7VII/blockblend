@@ -96,8 +96,12 @@
           "id": { "type": "string" },
           "name": { "type": "string" },
           "length": { "type": "number", "minimum": 0 },
-          "loop": { "enum": ["loop", "once"] },
+          "loop": { "enum": ["once", "loop", "hold"] },
           "fps": { "type": "number", "exclusiveMinimum": 0 },
+          "anim_time_update": { "type": "string", "description": "动画级 Molang 字段（S3，2026-09-06）：非空才发，BL 存注册表 entry 原样回推" },
+          "blend_weight": { "type": "string" },
+          "start_delay": { "type": "string" },
+          "loop_delay": { "type": "string" },
           "bones": {
             "type": "object",
             "additionalProperties": {
@@ -130,10 +134,21 @@
     },
     "keyframe": {
       "type": "object",
-      "required": ["time", "value", "interpolation"],
+      "description": "S2/S3（2026-09-06）：数值帧带 value（=dp0/pre）；BB 2dp（pre≠post）附加 post（=dp1）；任一轴非数值的 Molang 表达式帧走 expr（与 value 互斥）",
+      "required": ["time", "interpolation"],
       "properties": {
         "time": { "type": "number", "minimum": 0 },
         "value": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+        "post": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+        "expr": {
+          "type": "object",
+          "required": ["x", "y", "z"],
+          "properties": {
+            "x": { "type": ["string", "number"] },
+            "y": { "type": ["string", "number"] },
+            "z": { "type": ["string", "number"] }
+          }
+        },
         "interpolation": { "enum": ["linear", "step", "catmullrom"] }
       }
     }

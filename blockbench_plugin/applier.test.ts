@@ -377,6 +377,56 @@ test('动画 updated 重建 keyframes 不新建 Animation', () => {
   assert.equal(animator.keyframes[0].data_points[0].y, 90, 'keyframe 值应更新');
 });
 
+test('S2/S3:loop hold + expr/post keyframes + 动画级 Molang 字段落 BB', () => {
+  resetAnimMocks();
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  const p = cubeAt(0);
+  p.version = 2;
+  p.scene_id = 's2s3-hold-test';  // 独特 scene_id，避免 lastPayload/animNodes 跨测试残留
+  p.bones = [
+    { id: 'bb_root', name: 'bb_root', parent: null, pivot: [0,0,0], rotation: [0,0,0] },
+    { id: 'uE', name: 'Arm', parent: 'bb_root', pivot: [0,8,0], rotation: [0,0,0] },
+  ];
+  p.animations = [{
+    id: 'SwingS3', name: 'Swing', length: 1, loop: 'hold', fps: 24,
+    anim_time_update: 'query.anim_time + 1',
+    bones: { uE: { rotation: [
+      { time: 0, value: [0, 45, 0], interpolation: 'linear' },
+      { time: 1, expr: { x: 'query.anim_time', y: '0', z: '0' }, interpolation: 'linear' },
+      { time: 2, value: [0, 0, 0], post: [0, 90, 0], interpolation: 'step' },
+    ], position: [], scale: [] } },
+  }];
+  applier.apply(p);
+  const anim = [...animations.values()][0];
+  assert.equal(anim.loop, 'hold', 'BB Animation.loop 三态直通（hold 不再落 once）');
+  assert.equal(anim.anim_time_update, 'query.anim_time + 1');
+  const animator = Object.values(anim.animators)[0];
+  assert.equal(animator.keyframes.length, 3);
+  assert.deepEqual(animator.keyframes[0].data_points[0], { x: 0, y: 45, z: 0 });
+  const exprKf = animator.keyframes[1];
+  assert.equal(exprKf.data_points[0].x, 'query.anim_time', 'molang 表达式原样透传');
+  const postKf = animator.keyframes[2];
+  assert.equal(postKf.data_points.length, 2, '2dp = pre + post 双 data point');
+  assert.deepEqual(postKf.data_points[0], { x: 0, y: 0, z: 0 });
+  assert.deepEqual(postKf.data_points[1], { x: 0, y: 90, z: 0 });
+
+  // 更新时载荷缺 anim 字段 → 不抹 BB 既有 Molang 字段（旧 BL 兼容）
+  const p2 = cubeAt(0);
+  p2.version = 2;
+  p2.scene_id = p.scene_id;
+  p2.bones = p.bones;
+  p2.animations = [{
+    id: 'SwingS3', name: 'Swing', length: 2, loop: 'loop', fps: 24,
+    bones: { uE: { rotation: [
+      { time: 0, value: [0, 5, 0], interpolation: 'linear' },
+    ], position: [], scale: [] } },
+  }];
+  applier.apply(p2);
+  assert.equal(anim.loop, 'loop');
+  assert.equal(anim.anim_time_update, 'query.anim_time + 1',
+    '载荷缺省时不清 BB 既有 Molang 字段');
+});
+
 test('全量空 animations 不删已有 Animation（关键帧时间轴不同步）', () => {
   resetAnimMocks();
   const p1 = cubeAt(0);

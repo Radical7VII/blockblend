@@ -586,6 +586,14 @@ def _evaluated_pose_bones(arm: Any):
 _POSE_DELTA_EPS = 1e-6
 
 
+def _near_eq(a: Any, b: Any, tol: float = 1e-3) -> bool:
+    """逐轴近似相等（S2 post 附带判定：导出值是否仍等于导入的 pre）。"""
+    try:
+        return all(abs(float(x) - float(y)) <= tol for x, y in zip(a, b))
+    except (TypeError, ValueError):
+        return False
+
+
 def _pose_delta_zero(rot: List[float], pos: List[float], scl: List[float],
                      rest_rot: List[float], rest_pivot: List[float]) -> bool:
     """pose delta 是否全部可视为 0（相对 rest 的 float32 噪声阈值）。"""
@@ -810,7 +818,19 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 bone_frames.setdefault((bname, chan), set()).add(f)
                 interp_at[(bname, chan, f)] = getattr(kp, "interpolation",
                                                       "LINEAR")
-        if not bone_frames:
+        # S2/S3：keyframe sidecar（post/expr）——BL 无法表达/不求值的 BB 内容
+        sc = _al.kf_sidecar(cand)
+        side_post = (sc or {}).get("post") or {}
+        side_expr = (sc or {}).get("expr") or {}
+        expr_bones = set()
+        if side_expr:
+            expr_bones = {b for b, chans in side_expr.items()
+                          if b in bone_id_by_name and chans}
+        # S3：动画级 Molang 字段——随注册表 entry 原样回推（非空才发）
+        e_meta = meta.get(id(cand))
+        extra = {k2: str(e_meta[k2]) for k2 in _al.ANIM_FIELDS
+                 if e_meta is not None and e_meta.get(k2)}
+        if not bone_frames and not expr_bones:
             return None if not allow_empty else {
                 "id": _anim_id(cand),
                 "name": getattr(cand, "name", "animation"),
@@ -818,6 +838,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 "loop": _cand_loop(cand),
                 "fps": fps,
                 "bones": {},
+                **extra,
             }
         frames_all = sorted({f for fs in bone_frames.values() for f in fs})
         per_bone: Dict[Tuple[str, str], Dict[float, List[float]]] = {}
@@ -853,7 +874,9 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         finally:
             scene.frame_set(original_frame)
         bones_out: Dict[str, Any] = {}
-        for bname in sorted({k[0] for k in bone_frames}):
+        for bname in sorted({k[0] for k in bone_frames} | expr_bones):
+            if bname not in bone_id_by_name:
+                continue
             chans: Dict[str, List[Any]] = {}
             for chan in ("rotation", "position", "scale"):
                 kfs: List[Any] = []
@@ -867,9 +890,33 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                                   else "catmullrom")
                     val = per_bone[(bname, chan)][f]
                     t = frame_to_time(f, fps)
-                    kfs.append({"time": round(t, 4),
-                                "value": [round(v, 4) for v in val],
-                                "interpolation": interp_out})
+                    kf_out: Dict[str, Any] = {
+                        "time": round(t, 4),
+                        "value": [round(v, 4) for v in val],
+                        "interpolation": interp_out,
+                    }
+                    # S2：2dp post 附带——仅当该帧数值仍等于导入的 pre
+                    # （用户改过 pre → 解除 post 对）
+                    post_rec = (side_post.get(bname, {})
+                                .get(chan, {}).get(_al.kf_time_key(t)))
+                    if post_rec and _near_eq(val, post_rec.get("pre")):
+                        kf_out["post"] = [round(v, 4) for v in
+                                          post_rec.get("post") or []]
+                    kfs.append(kf_out)
+                # S3：表达式帧并入（原样字符串，不 round）——同通道按秒排序
+                for t_key, rec in (side_expr.get(bname, {})
+                                   .get(chan, {}) or {}).items():
+                    try:
+                        t_expr = float(t_key)
+                    except (TypeError, ValueError):
+                        continue
+                    kfs.append({
+                        "time": round(t_expr, 4),
+                        "interpolation": rec.get("interpolation") or "linear",
+                        "expr": {"x": rec.get("x"), "y": rec.get("y"),
+                                 "z": rec.get("z")},
+                    })
+                kfs.sort(key=lambda kf: kf["time"])
                 chans[chan] = kfs
             bones_out[bone_id_by_name[bname]] = chans
         return {
@@ -879,6 +926,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             "loop": _cand_loop(cand),
             "fps": fps,
             "bones": bones_out,
+            **extra,
         }
 
     # 单条（只有 active 且带内容）走原懒缓存：指纹不变跳过重采样。

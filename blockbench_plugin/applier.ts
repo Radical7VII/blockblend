@@ -524,6 +524,7 @@ class Applier {
       return;
     }
     const anim = new Animation({ name: a.name, length: a.length, loop: a.loop });
+    this.applyAnimFields(anim, a);
     anim.add(false);
     this.animNodes[a.id] = anim;
     this.animIds.set(anim, a.id);
@@ -531,11 +532,24 @@ class Applier {
     this.finalizeAnimation(anim, a.length);
   }
 
+  /** S3：动画级 Molang 字段（anim_time_update/blend_weight/start_delay/
+   *  loop_delay）——载荷里有才写；旧 BL 载荷缺省时不动 BB 既有值
+   *  （否则每次 BL 编辑整条重建会把 BB 手工 Molang 字段清掉）。 */
+  private applyAnimFields(anim: Animation, a: AnimationPayload): void {
+    const extra: Record<string, string> = {};
+    if (a.anim_time_update) extra.anim_time_update = a.anim_time_update;
+    if (a.blend_weight) extra.blend_weight = a.blend_weight;
+    if (a.start_delay) extra.start_delay = a.start_delay;
+    if (a.loop_delay) extra.loop_delay = a.loop_delay;
+    if (Object.keys(extra).length) anim.extend(extra);
+  }
+
   private updateAnimation(a: AnimationPayload, uuidBones: Map<string, Group>) {
     const anim = this.animNodes[a.id];
     if (!anim) { this.addAnimation(a, uuidBones); return; }
     for (const uuid of Object.keys(anim.animators)) anim.removeAnimator(uuid);
     anim.extend({ name: a.name, length: a.length, loop: a.loop });
+    this.applyAnimFields(anim, a);
     this.fillAnimation(anim, a, uuidBones);
     this.finalizeAnimation(anim, a.length);
   }
@@ -564,10 +578,29 @@ class Applier {
       if (!Array.isArray(animator[channel])) animator[channel] = [];
     }
     for (const k of kfs) {
+      if (k.expr) {
+        // S3：表达式帧——原样透传（BL 不求值、不数值化）。数值轴保留 BB
+        // 存储形态（字符串/数值），BB MolangParser 原生求值。
+        animator.addKeyframe({
+          channel,
+          time: k.time,
+          data_points: [{ x: k.expr.x, y: k.expr.y, z: k.expr.z }],
+          interpolation: k.interpolation,
+        });
+        continue;
+      }
+      const pre = k.value ?? [0, 0, 0];
+      // S2：2dp（pre≠post，BB 出入值对）→ 双 data point；普通帧单 dp
+      const data_points = k.post
+        ? [
+            { x: pre[0], y: pre[1], z: pre[2] },
+            { x: k.post[0], y: k.post[1], z: k.post[2] },
+          ]
+        : [{ x: pre[0], y: pre[1], z: pre[2] }];
       animator.addKeyframe({
         channel,
         time: k.time,
-        data_points: [{ x: k.value[0], y: k.value[1], z: k.value[2] }],
+        data_points,
         interpolation: k.interpolation,
       });
     }

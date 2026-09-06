@@ -89,25 +89,48 @@ function mapInterpolation(interp: string): KeyframePayload['interpolation'] {
 }
 
 // 提取单个通道的 keyframe 序列;time 单位为秒(与 animation.length 一致)。
-// BB 4.x keyframe 值可能是 molang 表达式字符串（如 ysm 头发物理动画）——
-// 无法序列化，跳过该 keyframe（数值 keyframe 保留）。修复：molang 被
-// Number() 成 NaN 后落到 0，scale 0 会让 Blender 端 bone 塌缩成点。
+// S3（2026-09-06）：表达式帧不再跳过——任一轴是 Molang 表达式（exportMolang
+// 返回字符串）时整帧走 `expr` 原样载体（BL 不求值、只透传回推，防整库推回
+// 把 BB 侧表达式关键帧清掉）。S2：2dp 关键帧（pre≠post）附 post。
+// dp0 = pre（关键帧瞬时值，Blender scrub 对齐）；dp1 = post（段出值）。
 function extractChannel(kfs: _Keyframe[]): KeyframePayload[] {
   const out: KeyframePayload[] = [];
   for (const kf of kfs ?? []) {
-    const raw = [kf.get('x'), kf.get('y'), kf.get('z')];
-    // 任一轴是字符串（molang 表达式）/缺失/非数值 → 整帧跳过
-    // （与 objectFingerprints 的过滤一致：指纹与 payload 内容对齐）
-    if (raw.some((v) => typeof v === 'string' || v === undefined || v === null)) continue;
-    const num = raw.map((v) => Number(v));
-    if (!num.every((v) => Number.isFinite(v))) continue;
-    out.push({
+    const base: KeyframePayload = {
       time: kf.time,
-      value: [num[0] || 0, num[1] || 0, num[2] || 0],
       interpolation: mapInterpolation(kf.interpolation),
-    });
+    };
+    // dp0（pre）。get() 对数值返回 number（exportMolang），表达式返回字符串。
+    const raw = [kf.get('x', 0), kf.get('y', 0), kf.get('z', 0)];
+    if (raw.some((v) => typeof v === 'string' || v === undefined || v === null)) {
+      // 表达式帧：原样载体（数值轴也保留 BB 存储形态，不 Number 化）
+      base.expr = { x: raw[0], y: raw[1], z: raw[2] };
+      out.push(base);
+      continue;
+    }
+    const num = raw.map((v) => Number(v));
+    if (!num.every((v) => Number.isFinite(v))) continue;  // 防御：不会到达
+    base.value = [num[0] || 0, num[1] || 0, num[2] || 0];
+    // 2dp（pre≠post，BB UI 手工加 data point 或导入折叠不掉的）→ post
+    if ((kf.data_points?.length ?? 1) > 1) {
+      const raw1 = [kf.get('x', 1), kf.get('y', 1), kf.get('z', 1)];
+      if (!raw1.some((v) => typeof v === 'string' || v === undefined || v === null)) {
+        const num1 = raw1.map((v) => Number(v));
+        if (num1.every((v) => Number.isFinite(v))
+            && num1.some((v, i) => v !== (num[i] || 0))) {
+          base.post = [num1[0] || 0, num1[1] || 0, num1[2] || 0];
+        }
+      }
+      // dp1 是表达式 → post 不数值化，丢弃（罕见；整帧走 dp0 数值）。
+    }
+    out.push(base);
   }
   return out;
+}
+
+/** BB 内部 loop 三态直通（S2）：once/loop/hold；其它（旧工程脏值）→ once。 */
+function mapLoop(loop: string): AnimationPayload['loop'] {
+  return loop === 'loop' || loop === 'hold' ? loop : 'once';
 }
 
 /** 轻量工程指纹（双向同步 v2 变化检测用）：per-object 指纹拼接 hash。
@@ -182,12 +205,14 @@ export function objectFingerprints(): Map<string, string> {
         if (typeof at.getGroup !== 'function') continue;
         for (const ch of ['rotation', 'position', 'scale'] as const) {
           for (const k of ((at as any)?.[ch] ?? []) as _Keyframe[]) {
-            // molang 字符串/缺失轴不参与（与 extractChannel 一致：
-            // 跳不可序列化帧，指纹与 payload 内容对齐，防多余回声推送）
-            const raw = [k.get('x'), k.get('y'), k.get('z')];
-            if (raw.some((v) => typeof v === 'string' || v === undefined || v === null)) continue;
-            if (!raw.every((v) => Number.isFinite(Number(v)))) continue;
-            kfParts.push(`${ch}:${k.time}:${raw.join(',')}:${k.interpolation}`);
+            // S3（2026-09-06）：与 extractChannel 对齐——表达式帧也入指纹
+            // （原样字符串），2dp 附 post 段，防指纹与 payload 内容错位。
+            const raw0 = [k.get('x', 0), k.get('y', 0), k.get('z', 0)];
+            const has2 = (k.data_points?.length ?? 1) > 1;
+            const raw1 = has2 ? [k.get('x', 1), k.get('y', 1), k.get('z', 1)] : [];
+            kfParts.push(`${ch}:${k.time}:${raw0.join(',')}`
+              + (has2 ? `|p:${raw1.join(',')}` : '')
+              + `:${k.interpolation}`);
           }
         }
       }
@@ -496,12 +521,19 @@ function serializeAll(filter?: {
         scale: extractChannel(animator.scale),
       };
     }
+    // S2：loop 三态直通（BB 内部 once/loop/hold）。
+    // S3：动画级 Molang 字段非空才发（anim_time_update/blend_weight/
+    // start_delay/loop_delay），BL 存注册表 entry 原样回推。
     animations.push({
       id: applier.getAnimId(anim) ?? anim.uuid,
       name: anim.name,
       length: anim.length,
-      loop: anim.loop === 'loop' ? 'loop' : 'once',
+      loop: mapLoop(anim.loop),
       fps: 24, // 仅供参考,Blender 端以本地 fps 换算帧号
+      ...(anim.anim_time_update ? { anim_time_update: anim.anim_time_update } : {}),
+      ...(anim.blend_weight ? { blend_weight: anim.blend_weight } : {}),
+      ...(anim.start_delay ? { start_delay: anim.start_delay } : {}),
+      ...(anim.loop_delay ? { loop_delay: anim.loop_delay } : {}),
       bones: bonesByAnim,
     });
   }

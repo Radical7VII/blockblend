@@ -38,14 +38,14 @@
 ### B. Bedrock 实体动画（动画操作 = 你最关心的部分）
 | 功能 | 状态 |
 |---|---|
-| Animation 字段 name/uuid/loop(once/loop/hold)/length/snapping | BL→BB [已实现]；**BB→BL 拉取导入 [搁置]**（_P_ANIMATIONS 休眠，ui 拉取不传 animations） |
-| Bone 通道 rotation/position/scale（rest delta 语义） | BL→BB [已实现]；反向 [搁置] |
-| 插值 linear/step/catmullrom/bezier | BL→BB [已实现]（bezier→catmullrom 视觉近似）；反向 bezier 控制柄 [待做] |
-| loop 语义（hold_on_last_frame） | BL→BB 部分 [已实现]；BB→BL hold 压 once [待做] |
-| uniform / 单帧压缩 / step pre | [已实现] |
+| Animation 字段 name/uuid/loop(once/loop/hold)/length | BL→BB [已实现]；BB→BL [已实现]（2026-09-06：首导入携带 + 受控按钮，见 S1 注） |
+| Bone 通道 rotation/position/scale（rest delta 语义） | BL→BB [已实现]；BB→BL [已实现]（含 2dp pre/post 与 Molang 表达式帧 sidecar，S2/S3） |
+| 插值 linear/step/catmullrom/bezier | BL→BB [已实现]（bezier→catmullrom 视觉近似）；BB→BL 数值帧/表达式帧照落；bezier 控制柄映射 [待做] |
+| loop 语义（once/loop/hold） | [已实现]（2026-09-06 S2：snapshot mapLoop 三态直通不再压 once；applier Animation 原生；BL entry/action 原样；Bedrock hold→hold_on_last_frame 由 BB 负责） |
+| uniform / 单帧压缩 / step pre | [已实现]（uniform 不传输——BB Keyframe 自愈，等价近似；step-pre 由 BB bedrock 折叠） |
 | Molang：纯数值 | [已实现] |
-| **Molang 表达式保留 + Bedrock 级字段（anim_time_update/blend_weight/start_delay/loop_delay）** | **[待做]**（协议扩展） |
-| **四元数插值 / rotation_global / relative_to rotation:entity** | **[待做]** |
+| **Molang 表达式保留 + Bedrock 级字段（anim_time_update/blend_weight/start_delay/loop_delay）** | **[已实现（S3，2026-09-06）]**——表达式关键帧（action `blockblend_kf` sidecar）与 4 字段（注册表 entry）随 BB→BL 拉取原样保留、BL→BB 回推；BL 不求值不显示（透明载体） |
+| **四元数插值 / rotation_global / relative_to rotation:entity** | **[待做]**（Bedrock 恒欧拉插值，需协议扩展；另开 S4） |
 | 时间轴播放/scrub/播放头跟随 | BL Pose/帧驱动 BB [已实现] |
 | 动画模式操作同步（摆骨 /pose + 插帧 /sync） | [已实现]（真机验证） |
 | 动画控制器状态机、sound/particle/timeline effect、相机动画 | [不做]（Bedrock 行为层，Blender 无对应） |
@@ -53,9 +53,9 @@
 
 ## 3. 建议切片路线（顺序可调，每片可验收）
 
-- **S1 拉取动画导入恢复（BB→BL 手动按钮携带 animations）**：**[已回退 2026-09-06]**——animations 拉取透传（`jsonimport.import_geometry`/`GeometryImport` `animations`、ui 拉取传 `payload.get("animations")`）与 headless 回归已随 BB→BL 更改集整体废弃移除（用户判定该方向未端到端可靠，全部回退到 HEAD）。要恢复按 §2B「BB→BL 拉取导入 [搁置]」整条重做 + 真机复验。
-- **S2 动画反向补全**：hold 语义（协议 loop 加 hold / BB snapshot 不再压 once）、bezier 控制柄映射、catmullrom 反向原样。
-- **S3 Molang 表达式原样保留 + Bedrock 动画级字段**（协议扩展，随 snapshot 传输；BL 端表达式写驱动注释/标记，不丢弃）。
+- **S1 拉取动画导入（BB→BL 手动按钮携带 animations）**：**[已落地（2026-09-06，不同实现）]**——受控「从 Blockbench 导入动画」按钮（ui BlockBlendAnimImportOperator）+「同步到 Blender」首导入携带 animations → 动作库（headless 真机回归 tests/headless_anim_import_rt.py）。早期回退史见 git log 37ba5f2/e17ddab 及本行旧文本。
+- **S2 动画反向补全**：hold 三态 + 2dp pre/post **[已落地（2026-09-06）]**（协议 loop 加 hold、snapshot mapLoop、applier 双 data point、BL action sidecar post 原样回推）；bezier 控制柄映射、catmullrom 反向原样 [待做]。
+- **S3 Molang 表达式原样保留 + Bedrock 动画级字段**：**[已落地（2026-09-06）]**（表达式帧 → action `blockblend_kf` sidecar；4 字段 → 注册表 entry；随 snapshot 拉取原样保留、导出回推；BL 不求值不显示）。详见 `docs/specs/2026-09-06-blockblend-anim-s2s3-fidelity.md`。
 - **S4 四元数插值 / rotation_global**（BL rotation_quaternion fcurve ↔ BB quaternion_interpolation）。
 - **S5 Bedrock UV/纹理编辑**：box_uv/autouv/uv_offset/mirror_uv 双向、六面 per-face 纹理传输、flipbook 元数据。
 - **S6 mesh/权重（P2/P4 原有路线）**：协议 v4 mesh 类型、顶点 key 映射、seams/shading、armature_rig 权重（Bedrock mesh 建模）。

@@ -86,15 +86,22 @@ class MockKeyframe {
   interpolation: string;
   values: [number, number, number];
   molang: boolean;
+  /** BB data_points 形态（S2 2dp pre/post、S3 表达式轴用）。存在时 get 优先。 */
+  data_points?: { x: number | string; y: number | string; z: number | string }[];
   constructor(opts: any = {}) {
     this.time = opts.time ?? 0;
     this.interpolation = opts.interpolation ?? 'linear';
     this.values = opts.values ?? [0, 0, 0];
     this.molang = opts.molang ?? false;
+    if (opts.data_points) this.data_points = opts.data_points;
   }
-  get(axis: string): number | string {
+  get(axis: string, data_point = 0): number | string {
     if (this.molang) return 'query.anim_time';
     const idx = { x: 0, y: 1, z: 2 }[axis];
+    if (this.data_points && this.data_points.length > data_point) {
+      const dp = this.data_points[data_point];
+      return [dp.x, dp.y, dp.z][idx];
+    }
     return this.values[idx];
   }
 }
@@ -128,12 +135,21 @@ class MockAnimation {
   length: number;
   loop: string;
   animators: Record<string, any>;
+  /** S3：动画级 Molang 字段（BB Animation 属性名，BB 内部空串 = 无） */
+  anim_time_update: string;
+  blend_weight: string;
+  start_delay: string;
+  loop_delay: string;
   constructor(opts: any = {}) {
     this.uuid = opts.uuid ?? nextUuid('a');
     this.name = opts.name ?? 'Anim';
     this.length = opts.length ?? 1;
     this.loop = opts.loop ?? 'once';
     this.animators = opts.animators ?? {};
+    this.anim_time_update = opts.anim_time_update ?? '';
+    this.blend_weight = opts.blend_weight ?? '';
+    this.start_delay = opts.start_delay ?? '';
+    this.loop_delay = opts.loop_delay ?? '';
   }
 }
 
@@ -474,7 +490,7 @@ test('动画三通道 + 空通道输出空数组', () => {
   assert.equal(ch.scale[0].time, 0.5);
 });
 
-test('bezier→catmullrom,molang 字符串兜底 0,hold→once', () => {
+test('S2/S3:loop hold 直通、bezier→catmullrom、molang 表达式帧原样保留、2dp post', () => {
   reset();
   const g = new MockGroup({ name: 'Bone' });
   Outliner.root = [g];
@@ -482,22 +498,45 @@ test('bezier→catmullrom,molang 字符串兜底 0,hold→once', () => {
     name: 'S',
     length: 1,
     loop: 'hold',
+    anim_time_update: 'query.anim_time * 2',
+    blend_weight: '0.5',
     animators: {
       a1: new MockBoneAnimator({
         group: g,
         rotation: [
           new MockKeyframe({ time: 0, interpolation: 'bezier', values: [1, 2, 3] }),
           new MockKeyframe({ time: 1, interpolation: 'linear', molang: true }),
+          // 2dp：pre=[0,0,0]（数值）post=[5,0,0] → post 附带
+          new MockKeyframe({
+            time: 2, interpolation: 'linear',
+            data_points: [
+              { x: 0, y: 0, z: 0 },
+              { x: 5, y: 0, z: 0 },
+            ],
+          }),
         ],
       }),
     },
   });
   AnimationItem.all = [anim];
-  const a = (serializeProject() as { ok: true; payload: any }).payload.animations[0];
-  assert.equal(a.loop, 'once', '非 loop 值(含 hold)一律映射 once');
+  const r = serializeProject();
+  if (!r.ok) throw new Error(`serialize failed: ${r.error}`);
+  const a = r.payload.animations[0];
+  assert.equal(a.loop, 'hold', 'hold 三态直通（不再压 once）');
+  assert.equal(a.anim_time_update, 'query.anim_time * 2');
+  assert.equal(a.blend_weight, '0.5');
   const ch = a.bones[g.uuid];
-  assert.equal(ch.rotation[0].interpolation, 'catmullrom');
-  assert.equal(ch.rotation.length, 1, 'molang 字符串 keyframe 跳过（防 scale 0 塌缩）');
+  assert.equal(ch.rotation[0].interpolation, 'catmullrom', 'bezier→catmullrom');
+  assert.deepEqual(ch.rotation[0].value, [1, 2, 3]);
+  // molang 表达式帧：原样 expr 载体，不再跳过
+  assert.equal(ch.rotation.length, 3, 'molang 表达式帧保留');
+  const ex = ch.rotation[1];
+  assert.equal(ex.value, undefined);
+  assert.deepEqual(ex.expr, { x: 'query.anim_time', y: 'query.anim_time', z: 'query.anim_time' });
+  // 2dp：value=pre、post=dp1
+  const two = ch.rotation[2];
+  assert.deepEqual(two.value, [0, 0, 0]);
+  assert.deepEqual(two.post, [5, 0, 0]);
 });
 
 test('非 Bedrock 格式也能序列化（不要求格式，只要求 Outliner 就绪）', () => {
