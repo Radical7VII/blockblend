@@ -555,17 +555,49 @@ def _action_by_id(anim_id: str):
             continue
     return None
 
+def _sync_action_now(action, context):
+    """把某条动画（含非当前）作为 active 手动推一次，推完恢复原当前。
 
-def _push_if_current(action, context):
-    """若该 action 正是当前编辑动画 → 手动推一次（loop/改名要落 BB）。"""
-    from . import animlib, watcher
-    arm = _mcblend_arm(context.scene)
-    cur = animlib.current_action(arm) if arm else None
-    if cur is not None and cur is action and not watcher._suspend_depth:
+    手动推 = 增量（带 deleted）+ 动画整包（serialize 里 active action 的那
+    条）——临时挂载让 serialize_mc 采样到它的 pose/loop/名字，整包推给 BB
+    upsert；不动其它动画。删除/改名/loop 的"非当前回推"都走这里
+    （2026-09-06）。挂载期间不切帧范围（activate_action 的副作用不需要）。
+    """
+    from . import watcher
+    if watcher._suspend_depth:
+        return
+    scene = context.scene
+    arm = _mcblend_arm(scene)
+    if arm is None:
+        return
+    try:
+        ad = arm.animation_data
+    except Exception:
+        return
+    if ad is None:
+        return
+    prev = ad.action
+    try:
+        ad.action = action
+        watcher.sync_now(manual=True)
+    except Exception:
+        pass
+    finally:
         try:
-            watcher.sync_now(manual=True)
+            ad.action = prev
         except Exception:
             pass
+
+
+def _sync_now_guarded(context):
+    """非当前场景的手动推（删除动画后让增量 diff 产出 deleted）。"""
+    from . import watcher
+    if watcher._suspend_depth:
+        return
+    try:
+        watcher.sync_now(manual=True)
+    except Exception:
+        pass
 
 
 _LOOP_TEXTS = {"once": "once", "loop": "loop", "hold": "hold"}
@@ -649,7 +681,7 @@ class BlockBlendAnimLoopOperator(bpy.types.Operator):
             self.report({'ERROR'}, "找不到动画")
             return {'CANCELLED'}
         lp = animlib.cycle_loop(a)
-        _push_if_current(a, context)
+        _sync_action_now(a, context)
         self.report({'INFO'}, f"{a.name} loop -> {lp}")
         return {'FINISHED'}
 
@@ -723,7 +755,7 @@ class BlockBlendAnimRenameOperator(bpy.types.Operator):
             self.report({'ERROR'}, "找不到动画")
             return {'CANCELLED'}
         a.name = self.new_name
-        _push_if_current(a, context)
+        _sync_action_now(a, context)
         self.report({'INFO'}, f"已改名: {a.name}")
         return {'FINISHED'}
 
@@ -742,8 +774,14 @@ class BlockBlendAnimDeleteOperator(bpy.types.Operator):
         if a is None:
             self.report({'ERROR'}, "无当前动画可删除")
             return {'CANCELLED'}
+        # 记名字要在 remove 前（remove 后 a.name 仍可读但保险起见）
+        name = str(getattr(a, "name", self.anim_id))
         animlib.remove_managed_action(_b.data, a, _mcblend_arm(context.scene))
-        self.report({'INFO'}, f"已删除动画: {a.name if hasattr(a,'name') else self.anim_id}（BB 侧删除见回推切片）")
+        # 删除回推：手动推一次，增量 diff 产出 deleted（该 id 若曾在基线里，
+        # BB 端即删；从未同步过的 no-op）。若删的是当前编辑，remove 已摘除，
+        # 序列化不含它 → 同样进 deleted。
+        _sync_now_guarded(context)
+        self.report({'INFO'}, f"已删除动画: {name}（已推 BB 同步删除）")
         return {'FINISHED'}
 
 
