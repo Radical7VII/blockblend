@@ -11,7 +11,7 @@
 |---|---|
 | G1 几何/Outliner：Cube/Group(bone)/Mesh/ArmatureBone 元素、层级树、属性面板字段 | Cube+bone 层级 [已实现]；Mesh/ArmatureBone [待做]；Locator 等非 cube 类型拉取安全跳过 |
 | G2 变换编辑：move/rotate/roll/镜像/居中/缩放/枢轴/吸附/格式能力 | [已实现]（roll=BL 对象旋转、负尺寸镜像、inflate/stretch、centered_grid） |
-| G3 UV/纹理：UV 编辑器、box_uv/autouv、per-face、flipbook、图层/PBR、像素绘制 | per-face UV/纹理保留语义 [已实现/迁移中]；box_uv/autouv/uv_offset/per-face 传输/flipbook/PBR [待做] |
+| G3 UV/纹理：UV 编辑器、box_uv/autouv、per-face、flipbook、图层/PBR、像素绘制 | per-face UV/纹理保留语义 [已实现/迁移中]（2026-09-06：面数据仅 uv/纹理真变才重写，几何-only push 不复位 BB 手工 per-face UV/启用/贴图）；box_uv/autouv/uv_offset/per-face 传输/flipbook/PBR [待做] |
 | G4 动画：通道/插值/loop/时间/Molang/动画控制器 | BL→BB [已实现 F3.1-3.10]；Molang 表达式保留/四元数/Bedrock 动画字段 [待做]；**BB→BL 拉取动画导入 [搁置]**；动画控制器 [不做] |
 | G5 显示模式/预览：DisplaySlot、相机、view_mode | [不做]（展示层） |
 | G6 文件/格式：bbmodel/geometry、格式能力、版本、Java/Bedrock | snapshot/离线导入/格式能力 [已实现]；版本兼容 [待做]；multi-file/导出路径 [不做] |
@@ -53,7 +53,7 @@
 
 ## 3. 建议切片路线（顺序可调，每片可验收）
 
-- **S1 拉取动画导入恢复（BB→BL 手动按钮携带 animations）**：**[已实现 2026-09-06]**——ui 拉取传 `payload.get("animations")` + `jsonimport.import_geometry/GeometryImport` `animations` 透传；headless 往返验证通过并固化 `tests/headless_anim_rt.py`。剩余：真机复验（历史「只有起始第一帧」问题曾指向 BB 快照 rotation 通道）。
+- **S1 拉取动画导入恢复（BB→BL 手动按钮携带 animations）**：**[已回退 2026-09-06]**——animations 拉取透传（`jsonimport.import_geometry`/`GeometryImport` `animations`、ui 拉取传 `payload.get("animations")`）与 headless 回归已随 BB→BL 更改集整体废弃移除（用户判定该方向未端到端可靠，全部回退到 HEAD）。要恢复按 §2B「BB→BL 拉取导入 [搁置]」整条重做 + 真机复验。
 - **S2 动画反向补全**：hold 语义（协议 loop 加 hold / BB snapshot 不再压 once）、bezier 控制柄映射、catmullrom 反向原样。
 - **S3 Molang 表达式原样保留 + Bedrock 动画级字段**（协议扩展，随 snapshot 传输；BL 端表达式写驱动注释/标记，不丢弃）。
 - **S4 四元数插值 / rotation_global**（BL rotation_quaternion fcurve ↔ BB quaternion_interpolation）。

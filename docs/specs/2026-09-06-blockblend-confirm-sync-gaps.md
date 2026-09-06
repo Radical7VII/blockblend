@@ -38,7 +38,7 @@
 | D8 网格建模：mesh 顶点/面/seams/权重（08） | 是 | 完全无同步 [待做] | 协议 v4 mesh 类型 + 顶点 key 映射 + UV 岛 |
 | D5 纹理：flipbook / 图层 / PBR 材质组（05） | 图层合成是；flipbook 无参数化编辑 | [待做] | 拆帧/元数据、位图反向传输 |
 | D4 per-face 六面贴图（04 §2） | 是 | 只「保留语义」不传差异 | 协议六面材质字段 |
-| D3 动画反向导入（BB→BL keyframe） | 是 | **[已恢复 2026-09-06 S1]**（ui 拉取传 animations，headless 往返验证 `tests/headless_anim_rt.py`） | 真机复验（历史「只有起始第一帧」曾指向 BB 快照 rotation 通道） |
+| D3 动画反向导入（BB→BL keyframe） | 是 | **[已回退 2026-09-06]**（animations 拉取透传随 BB→BL 更改集整体废弃移除，`_P_ANIMATIONS` 回到休眠） | 要恢复按 S1 整条重做 + 真机复验（历史「只有起始第一帧」曾指向 BB 快照 rotation 通道） |
 | D3 Molang 表达式 / 四元数插值 | 是 | 只同步纯数值 | F3.6 / F3.8 |
 | D4/F5 纹理编辑检测（BL→BB 换材质） | — | serialize_mc [迁移中] | F4.1 / F5.5 从材质槽/节点反提取 |
 | D4 box_uv 重建 | 是 | [待做] | 拉取按十字布局重建六面 UV |
