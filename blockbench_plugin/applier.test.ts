@@ -961,6 +961,23 @@ test('uv 为 null → BB 已有面数据完全不变（不清空用户在 BB 展
   assert.deepEqual(JSON.parse(JSON.stringify(cube.faces)), before, 'uv 为 null 时面数据必须一字不动');
 });
 
+test('纯平移 push（uv 没变）→ 面数据一字不动（几何-only 幂等，2026-09-06）', () => {
+  resetUvEnv();
+  applier.apply(uvPayload('uv-move-idem', fullUV()));
+  const cube = [...cubes.values()][0];
+  // 用户在 BB 手工 per-face 编辑（uv/rotation/启用）——BB 私产，同步不得复位
+  cube.faces.north.extend({ uv: [9, 9, 10, 10], rotation: 45 });
+  cube.faces.west.extend({ enabled: false });
+  const before = JSON.parse(JSON.stringify(cube.faces));
+
+  // BL 只平移 cube（origin/pivot x+5），uv 一字节没变 → 跳过面数据
+  const r = applier.apply(uvPayload('uv-move-idem', fullUV(), null, 5));
+  assert.equal(r.ok, true);
+  assert.deepEqual(cube.from, [5, 0, 0], '几何仍应用');
+  assert.deepEqual(JSON.parse(JSON.stringify(cube.faces)), before,
+    '平移同步不得复位 BB 手工 per-face UV/启用（移动不该动 UV）');
+});
+
 test('texture 名在 Project.textures 里找得到 → 指派给启用面', () => {
   resetUvEnv();
   Project.textures = [{ name: 'skin', uuid: 'tex_skin', width: 64, height: 64 }];
@@ -981,11 +998,15 @@ test('texture 名找不到 → 保留原有纹理，不清空不报错，只给�
   const cube = [...cubes.values()][0];
   cube.faces.north.extend({ texture: 'tex_manual' });
 
-  const r = applier.apply(uvPayload('uv-tex-miss', fullUV(), 'skin', 5));
+  // 第二次 payload 必须带真实的 uv 变化才会重走面写入（2026-09-06 幂等
+  // 跳过：几何-only push 不重写面数据）——这里 north uv 变了 = BL 真编辑过 UV。
+  const next = fullUV();
+  next.north = { uv: [16, 16, 20, 20], rotation: 90 };
+  const r = applier.apply(uvPayload('uv-tex-miss', next, 'skin', 5));
   assert.equal(r.ok, true, '找不到纹理不应报错');
-  assert.equal(cube.faces.north.texture, 'tex_manual', '原有纹理必须保留');
-  assert.deepEqual(cube.faces.north.uv, [0, 0, 4, 4], 'UV 仍然应用');
-  assert.equal(r.warnings.length, 1, '每个缺失纹理名只提示一次');
+  assert.equal(cube.faces.north.texture, 'tex_manual', '面自带纹理必须保留（不覆盖）');
+  assert.deepEqual(cube.faces.north.uv, [16, 16, 20, 20], 'uv 真变 → 照常应用');
+  assert.equal(r.warnings.length, 1, '每个缺失纹理名只提示一次（重写时去重）');
   assert.match(r.warnings[0], /skin/);
 });
 

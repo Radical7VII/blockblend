@@ -32,6 +32,13 @@ class Applier {
   private animNodes: Record<string, Animation> = {};
   private animWarnings: string[] = [];
   private sceneId: string | null = null;
+  // 每个 cube 上次从 BL 应用的 face 载荷签名（WeakMap：cube 删除即随 GC
+  // 释放，无泄漏）。几何-only push（纯平移/旋转——origin/pivot 变而 uv 没
+  // 变）靠它判定「BL 没动 uv」→ 一个字节都不回写 BB 面数据：BB 端手工
+  // per-face UV/启用/贴图是 BB 私产，一次 Blender 移动不该被复位
+  // （2026-09-06 用户实测「移动 cube 导致 UV 变化」根因）。uv/texture
+  // 真变了（签名不同）才全量按协议重写（含「缺席面 = disabled」语义）。
+  private appliedFaces: WeakMap<Cube, string | null> = new WeakMap();
   // 当前 scene 的持久化绑定(apply 时载入,findXById 正向反查用,限定当前 scene)
   private idMap: IdMap = { cubes: {}, bones: {}, anims: {} };
   // localStorage 全表合并缓存(惰性)。getXxx 反查用:拉取序列化路径不经 apply,
@@ -639,11 +646,23 @@ class Applier {
   //
   // 有 uv 时 uv 内只列**启用面**（协议约定），未出现的方向 = 该面 disabled。
   //
+  // 幂等跳过（2026-09-06）：面载荷只在上次应用后**真变了**才重写。纯几何
+  // push（平移/旋转/换父——origin/pivot 变而 uv/texture 没变）直接 return，
+  // 一个字节都不碰 BB 面数据：BB 手工 per-face UV/启用/贴图是 BB 私产，一次
+  // Blender 移动不该复位它（用户实测「移动 cube 导致 UV 变化」的根因：旧
+  // 代码每次 updateCube 都拿 BL 拷贝整面重写）。签名不同才全量按协议重写
+  // （含「缺席面 = disabled」语义）。
+  //
   // 刻意忽略 c.texture_size：BB 的 face.uv 单位本来就是纹理像素，Blender 端
   // 已用 texture_size 把 0..1 归一化 UV 还原成像素值才发过来，这里再按尺寸
   // 换算一次会翻倍。该字段只对 BL 端有意义，不是遗漏。
   private applyCubeFaces(cube: Cube, c: CubePayload) {
-    if (!c.uv) return;
+    if (!c.uv) { this.appliedFaces.set(cube, null); return; }
+    const sig = this.facePayloadSig(c);
+    if (this.appliedFaces.get(cube) === sig) {
+      dbg(`[BL→BB] cube ${c.name}(${c.id}) 面载荷未变（几何-only），跳过面数据`);
+      return;
+    }
     // Blender 只能发材质**名**（位图不过协议），按 name 在当前工程里找同名
     // 纹理；Project 在测试/异常环境可能不存在，typeof 短路防御。
     const textures = typeof Project !== 'undefined' ? (Project.textures ?? []) : [];
@@ -672,9 +691,22 @@ class Applier {
         ...(tex && !face.texture ? { texture: tex.uuid } : {}),
       });
     }
+    this.appliedFaces.set(cube, sig);
+  }
+
+  /** BL face 载荷签名：六面 uv 矩形/rotation + 缺席标记 + cube 级 texture。 */
+  private facePayloadSig(c: CubePayload): string {
+    const parts: string[] = [];
+    for (const dir of FACE_DIRS) {
+      const data = c.uv?.[dir];
+      parts.push(data
+        ? `${data.uv[0]},${data.uv[1]},${data.uv[2]},${data.uv[3]},${data.rotation ?? 0}`
+        : '-');
+    }
+    parts.push(`tex:${c.texture ?? ''}`);
+    return parts.join(';');
   }
 }
-
 // 不再挂 render_frame overlay（会盖住 Animator.preview 的关键帧播放）。
 export function installPosePreviewHook(): { delete(): void } | null {
   return { delete() { /* overlay 已停用 */ } };
