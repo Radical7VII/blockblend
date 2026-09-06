@@ -85,6 +85,26 @@ class Applier {
   getAnimId(a: Animation): string | undefined {
     return this.animIds.get(a) ?? this.persistedTable().anims[a.uuid];
   }
+  /** BL 激活某动画(id) → 设成 BB 当前动画（Animation.select()，2026-09-06）。 */
+  selectAnimation(id: string): { ok: boolean; error?: string } {
+    const anim = this.findAnimById(id);
+    if (!anim) return { ok: false, error: `动画 ${id} 不存在` };
+    try {
+      const anyAnim = anim as unknown as {
+        select?: () => unknown; playing?: boolean;
+      };
+      if (typeof anyAnim.select === 'function') {
+        anyAnim.select();
+      } else if (anyAnim) {
+        anyAnim.playing = true; // 无 select 的测试桩：至少标 playing
+      }
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+
 
   // 全表合并缓存:读取时把各 scene 分区并成一张 uuid → id 表(node.uuid 全局
   // 唯一,跨 scene 合并无冲突;分区仅用于写入隔离与场景替换清理)

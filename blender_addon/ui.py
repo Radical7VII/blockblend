@@ -585,6 +585,18 @@ def _sync_action_now(action, context):
             pass
 
 
+def _notify_anim_active(context):
+    """当前动画变了 → 通知 BB 设成当前(Animation.select)。"""
+    from . import animlib, watcher
+    arm = _mcblend_arm(context.scene)
+    cur = animlib.current_action(arm) if arm else None
+    if cur is None:
+        return
+    aid = animlib._g(cur, "blockblend_id")
+    if aid:
+        watcher._send_anim_active(str(aid))
+
+
 def _next_anim_order(context) -> int:
     """动作库里下一可用展示序号(BL 新建/复制追加到末尾,同 BB 追加)。"""
     import bpy as _b
@@ -669,6 +681,7 @@ class BlockBlendAnimUseOperator(bpy.types.Operator):
             self.report({'ERROR'}, f"找不到动画 id={self.anim_id}")
             return {'CANCELLED'}
         animlib.activate_action(context.scene, arm, a)
+        _notify_anim_active(context)
         self.report({'INFO'}, f"当前编辑动画: {a.name}")
         return {'FINISHED'}
 
@@ -710,6 +723,7 @@ class BlockBlendAnimNewOperator(bpy.types.Operator):
         animlib.activate_action(context.scene, arm, a)
         # 立即手动推一次：整库序列化会让这条新动画(空)出现在 BB，不等插帧
         _sync_now_guarded(context)
+        _notify_anim_active(context)
         self.report({'INFO'}, f"新建动画: {a.name}（已设为当前并推 BB）")
         return {'FINISHED'}
 
@@ -736,6 +750,7 @@ class BlockBlendAnimDupOperator(bpy.types.Operator):
                                              order=_next_anim_order(context))
         animlib.activate_action(context.scene, arm, n)
         _sync_now_guarded(context)
+        _notify_anim_active(context)
         self.report({'INFO'}, f"已复制为: {n.name}（已推 BB）")
         return {'FINISHED'}
 

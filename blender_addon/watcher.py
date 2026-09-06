@@ -802,6 +802,25 @@ def _send_mode(mode: str) -> None:
     threading.Thread(target=_do, daemon=True).start()
 
 
+def _send_anim_active(anim_id: str) -> None:
+    """BL→BB 设当前动画（后台线程 fire-and-forget）。失败只记日志不重试。
+
+    用户在 BL 激活某动画（面板设当前/新建/复制后）→ BB Animation.select()
+    把它设成当前播放/编辑的动画。同 /mode 控制消息语义。
+    """
+    def _do():
+        try:
+            from .client import SyncClient
+            ok, err = SyncClient.shared(_port()).post_anim_active(anim_id)
+            if not ok:
+                debuglog.log(f"[BL→BB] 设当前动画失败({anim_id}): {err}")
+        except Exception as e:
+            debuglog.log(f"[BL→BB] 设当前动画异常: {e}")
+    if _suspend_depth:
+        return
+    threading.Thread(target=_do, daemon=True).start()
+
+
 def _on_mode_poll():
     """模式轮询回调（常驻 timer，register 启动 / unregister 停止）。
 

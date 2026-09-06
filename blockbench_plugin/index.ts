@@ -342,6 +342,8 @@ BBPlugin.register('blockblend', {
         if (mode === 'edit') applier.clearExternalPose();
         return switchBlockbenchMode(mode);
       },
+      // BL 激活动画 → BB 设当前动画（2026-09-06，Animation.select()）。
+      onAnimActive: (id) => applier.selectAnimation(id),
       // 动画模式：BL Pose 摆骨 → overlay bone mesh（不写 keyframe，不 setTime）。
       // 落 kf 会固化错误 position，子 cube 错位。旧插件 404。
       onPose: (pose) => {

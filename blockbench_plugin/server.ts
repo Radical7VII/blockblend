@@ -34,6 +34,8 @@ export interface ServerCallbacks {
   onMode?: (mode: 'edit' | 'animate') => { ok: boolean; error?: string };
   /** BL Pose 预览（2026-08-23）：动画模式操作同步，纯预览不落 keyframe。 */
   onPose?: (pose: PosePayload) => { ok: boolean; error?: string };
+  /** BL 激活动画(id) → BB 设当前动画（2026-09-06，Animation.select()）。 */
+  onAnimActive?: (id: string) => { ok: boolean; error?: string };
 }
 
 
@@ -162,6 +164,24 @@ export class BlockBlendServer {
           }
         } else {
           resp = respond(BAD, { ok: false, error: 'invalid mode' });
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        resp = respond(ERR, { ok: false, error: msg });
+      }
+    } else if (method === 'POST' && pathOnly === '/anim-active') {
+      // BL→BB 设当前动画（2026-09-06）：控制消息（同 /mode 语义）。BL 激活某
+      // 动画 → 找 id → Animation.select() 设成 BB 当前播放/编辑的动画。
+      try {
+        const req = JSON.parse(body) as { id?: unknown };
+        const id = typeof req?.id === 'string' ? req.id : undefined;
+        if (!id) {
+          resp = respond(BAD, { ok: false, error: 'invalid id' });
+        } else if (!this.cb.onAnimActive) {
+          resp = respond(ERR, { ok: false, error: 'onAnimActive not configured' });
+        } else {
+          const r = this.cb.onAnimActive(id);
+          resp = respond(r.ok ? OK : ERR, r);
         }
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);

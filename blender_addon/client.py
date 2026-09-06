@@ -131,6 +131,22 @@ class SyncClient:
             return True, ""
         return False, _error_from_body(status, body)
 
+    def post_anim_active(self, anim_id: str) -> Tuple[bool, str]:
+        """POST /anim-active（BL→BB 设当前动画控制消息，2026-09-06）。
+
+        用户在 BL 激活某动画 → BB 把对应动画设为当前（Animation.select()，
+        时间轴切到它）。控制消息可丢失（下次激活重发），失败只记日志。
+        """
+        data = json.dumps({"id": anim_id}).encode("utf-8")
+        with self._lock:
+            try:
+                status, body = self._request("POST", "/anim-active", body=data)
+            except (http.client.HTTPException, OSError) as e:
+                return False, f"连接失败: {e}"
+        if 200 <= status < 300:
+            return True, ""
+        return False, _error_from_body(status, body)
+
     def post_pose(self, pose: Dict[str, Any]) -> Tuple[bool, str]:
         """POST /pose（BL Pose Mode 操作同步，2026-08-23）。返回 (ok, error)。
 
