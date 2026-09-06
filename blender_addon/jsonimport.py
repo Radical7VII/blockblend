@@ -683,6 +683,23 @@ class GeometryImport:
         if action is not None:
             return action
         action = _find_or_create_action(self._bpy.data, anim)
+        # animlib 登记（loop/帧长，幂等）：_find_or_create_action 只设
+        # id/use_cyclic，面板要读 blockblend_loop/帧范围（选中恢复帧长）
+        try:
+            from . import animlib
+            fe = None
+            if anim.get("length") is not None:
+                try:
+                    from .coord import effective_fps
+                    fe = int(round(float(anim["length"])
+                                   * effective_fps(self.scene))) + 1
+                except (TypeError, ValueError):
+                    fe = None
+            animlib.init_managed_action(
+                action, str(anim.get("name") or action.name), str(aid),
+                loop=str(anim.get("loop") or "once"), frame_end=fe)
+        except Exception:
+            pass
         self._anim_actions[aid] = action
         return action
 

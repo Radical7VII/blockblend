@@ -359,10 +359,12 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
             self._payload = payload
             self._job = GeometryImport(context.scene, geometry,
                                        with_armature=True,
-                                       textures=payload.get("textures"))
-            # 动画导入（BB→BL）搁置（2026-08-24）：不传 animations。
-            # jsonimport.GeometryImport 的 _P_ANIMATIONS 阶段保留休眠，
-            # 恢复时传 payload.get("animations") 即可重新启用。
+                                       textures=payload.get("textures"),
+                                       animations=payload.get("animations"))
+            # 动画随首导入一起进动作库（2026-09-06 用户反馈：BB payload 本
+            # 身带 animations，首导入就该建好动作库，不该再手动点「从BB导入
+            # 动画」）。复用 GeometryImport._P_ANIMATIONS（BB→BL 动画构建，
+            # find_or_create + pose fcurve，与「从BB导入动画」同一条构建）。
         except Exception as e:
             self._fail(context, f"拉取导入失败: {e}")
 
