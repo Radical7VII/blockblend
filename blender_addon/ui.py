@@ -568,6 +568,9 @@ def _push_if_current(action, context):
             pass
 
 
+_LOOP_TEXTS = {"once": "once", "loop": "loop", "hold": "hold"}
+
+
 def _draw_anim_box(layout, scene):
     from . import animlib
     import bpy as _b
