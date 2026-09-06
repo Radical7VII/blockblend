@@ -35,6 +35,10 @@
   新增可运行依赖。
 - 不整段拷贝 mcblend 文件进项目（含其子模块 sqlite_bedrock_packs /
   better_json_tools）。
+- **不把 pose 采样改成 mcblend 的整树全局烘焙**（跨骨并集时刻、约束/IK 带动
+  骨也烤进 payload）——用户 2026-09-06 明确：只导出 Blender 里有关键帧的
+  骨头/帧。契约回归 `tests/headless_anim_authored_rt.py` 锁定（含约束带动但
+  无自身关键帧的同步骨必须不进 payload、无中间补帧）。
 
 ## 测试策略
 - 保持 offline 纯逻辑可测（无 bpy）；headless 真 Blender 只在验证
