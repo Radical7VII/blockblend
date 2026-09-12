@@ -267,7 +267,7 @@ def test_timer_callback_incremental_after_first(fake_bpy):
     payload, _, kw = sent[0]
     assert "deleted" in payload, "增量 payload 带 deleted 字段"
     assert [b["id"] for b in payload["bones"]] == ["b1"], "只发变化的 bone"
-    assert payload["cubes"] == [], "未变化 cube 不带"
+    assert [c["id"] for c in payload["cubes"]] == ["c1"], "父移动时携带子几何绝对坐标"
     assert kw["outgoing_fp"] is not None, "ack 基线 = 全量指纹（非增量指纹）"
 
 
@@ -1095,8 +1095,8 @@ def test_depsgraph_pose_event_with_mesh_skips_main_sync(fake_bpy):
     md.assert_not_called()
 
 
-def test_depsgraph_pose_first_event_baselines_kf_sig(fake_bpy):
-    """首次 pose 只记指纹基线，不因 None→有值误推。"""
+def test_depsgraph_pose_first_event_does_not_drop_first_keyframe(fake_bpy):
+    """首次事件也可能是插入首个关键帧，不能直接吞掉。"""
     from blender_addon import watcher
     scene = mock.MagicMock()
     scene.blockblend_enabled = True
@@ -1108,7 +1108,7 @@ def test_depsgraph_pose_first_event_baselines_kf_sig(fake_bpy):
                               return_value=(("x",),)), \
             mock.patch.object(watcher, "_mark_dirty") as md:
         watcher._on_depsgraph_update(scene, mock.MagicMock())
-    md.assert_not_called()
+    md.assert_called_once()
     assert watcher._last_kf_sig == (("x",),)
 
 
@@ -1744,8 +1744,8 @@ def test_undo_post_flushes_pending_edit(fake_bpy):
     assert watcher._pending_edit is False
 
 
-def test_undo_post_idle_does_nothing(fake_bpy):
-    """无待发变更时 undo_post 不触发多余同步。"""
+def test_undo_post_invalidates_restored_data(fake_bpy):
+    """即使此前没有待发变更，撤销恢复的数据也要同步。"""
     from blender_addon import watcher
     watcher._pending_edit = False
     watcher._dirty = False
@@ -1753,4 +1753,4 @@ def test_undo_post_idle_does_nothing(fake_bpy):
     with mock.patch.object(watcher, "_mark_dirty",
                            side_effect=lambda: marked.append(True)):
         watcher._on_undo_post(None)
-    assert marked == []
+    assert marked == [True]

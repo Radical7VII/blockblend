@@ -769,7 +769,7 @@ def test_serialize_mc_pose_quaternion_fcurves_map_to_rotation():
     scene.set_pose(30, "Arm", arm_pose)
     out = serialize_mc_scene(scene, 16.0)
     rot = out["animations"][0]["bones"]["b1"]["rotation"]
-    assert len(rot) == 2
+    assert len(rot) == 30  # Quaternion interpolation baked at scene-frame resolution
     d30 = {kf["time"]: kf["value"] for kf in rot}[1.2083]
     assert abs(d30[1] - 25.0) < 1e-6, f"quat 通道必须采到旋转 delta: {d30}"
 
@@ -1210,7 +1210,9 @@ def test_serialize_mc_bone_reparent_roundtrip():
                                        "rotation": torso_rot})
     leg_head, leg_m = _build_bone({"pivot": [0, 4, 0], "rotation": leg_rot})
     # 真实 jsonimport：edit_bone.matrix = empty.matrix_world → world 含新父旋转
-    leg_world = torso_m @ leg_m
+    keep_inverse = np.eye(4)
+    keep_inverse[:3, 3] = -np.array(torso_head)
+    leg_world = torso_m @ keep_inverse @ leg_m
     arm = _FakeArm(
         bones=[_FakeBone("Arm", None, head=arm_head, matrix=arm_m),
                _FakeBone("Torso", None, head=torso_head, matrix=torso_m),

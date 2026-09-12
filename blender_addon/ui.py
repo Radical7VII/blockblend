@@ -391,7 +391,7 @@ class BlockBlendPushOperator(bpy.types.Operator):
         if watcher._suspend_depth:
             self.report({'WARNING'}, "导入进行中，已取消推送（避免半成品覆盖 Blockbench）")
             return {'CANCELLED'}
-        watcher.sync_now(manual=True)
+        watcher.sync_now(manual=True, full=True)
         self.report({'INFO'}, "已开始推送，结果见状态框")
         return {'FINISHED'}
 

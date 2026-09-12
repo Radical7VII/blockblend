@@ -1404,7 +1404,7 @@ def test_to_incremental_sends_only_changed():
     assert fps["c:c1"] != prev["c:c1"]
 
 
-def test_to_incremental_parent_translate_skips_children():
+def test_to_incremental_parent_translate_includes_children():
     """父 bone 平移 + 子 cube 绝对 origin 同步平移 → 子指纹不变，增量不发 cube。"""
     from blender_addon.serializer import to_incremental
     p = _full_payload()
@@ -1415,7 +1415,7 @@ def test_to_incremental_parent_translate_skips_children():
     p2["cubes"][0]["pivot"] = [8.0, 24.0, 8.0]
     inc, fps = to_incremental(p2, prev)
     assert [b["id"] for b in inc["bones"]] == ["b1"]
-    assert inc["cubes"] == [], "局部相对父未变，不发 cube"
+    assert [c["id"] for c in inc["cubes"]] == ["c1"], "BB 需要子几何的绝对坐标"
     assert fps["c:c1"] == prev["c:c1"]
 
 
@@ -1521,7 +1521,7 @@ def test_to_incremental_only_changed_objects():
     inc, next_fps = to_incremental(moved, prev_fps)
     assert "deleted" in inc
     assert [b["id"] for b in inc["bones"]] == ["b1"], "只带变化的 bone"
-    assert inc["cubes"] == [], "未变化 cube 不带"
+    assert [c["id"] for c in inc["cubes"]] == ["c1"], "父移动时携带子几何"
     assert inc["deleted"] == ["b2"], "删除的 bone 进 deleted（去前缀）"
     # 全量场景：deleted 存在 = 增量（与 BB 端语义一致）
     assert "bb_root" not in [b["id"] for b in inc["bones"]], "bb_root 未变不进增量"

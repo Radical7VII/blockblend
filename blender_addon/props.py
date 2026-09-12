@@ -13,7 +13,7 @@ class BlockBlendPreferences(bpy.types.AddonPreferences):
     )
     blockblend_debounce_ms: bpy.props.IntProperty(
         name="防抖(ms)", default=80, min=0, max=2000,
-        description="场景变更后延迟多久推送（毫秒）",
+        description="编辑确认后合并变更的等待时间（毫秒），拖拽中不推送",
     )
     blockblend_scale: bpy.props.FloatProperty(
         name="缩放(Blender→Block)", default=16.0, min=0.001,
@@ -64,7 +64,7 @@ def _on_enabled_changed(self, context):
 def register():
     bpy.types.Scene.blockblend_enabled = bpy.props.BoolProperty(
         name="已开启", default=False,
-        description="同步已开启；开启即立即推送一次全量快照，之后编辑完成后自动双向同步",
+        description="同步已开启；开启即立即推送一次全量快照，之后 Blender 编辑确认后增量推送；反向同步请使用按钮",
         update=_on_enabled_changed,
     )
     # 偏好设置（Preferences > Add-ons > BlockBlend）

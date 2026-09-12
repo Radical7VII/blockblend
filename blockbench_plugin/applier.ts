@@ -1,3 +1,6 @@
+// Blockbench shadows the DOM Animation constructor at runtime.
+declare const Animation: typeof _Animation;
+type Animation = _Animation;
 /// <reference types="three" />
 /// <reference types="blockbench-types" />
 import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, KeyframePayload, Diff, PosePayload, PoseBone } from './types.ts';
@@ -147,14 +150,15 @@ class Applier {
   private persist() {
     if (!this.sceneId) return;
     try {
-      const cubes: Record<string, string> = {};
+      const cubes: Record<string, string> = { ...this.idMap.cubes };
       for (const [node, id] of this.cubeIds) cubes[node.uuid] = id;
-      const bones: Record<string, string> = {};
+      const bones: Record<string, string> = { ...this.idMap.bones };
       for (const [node, id] of this.boneIds) bones[node.uuid] = id;
-      const anims: Record<string, string> = {};
+      const anims: Record<string, string> = { ...this.idMap.anims };
       for (const [node, id] of this.animIds) anims[node.uuid] = id;
       const all = JSON.parse(globalThis.localStorage?.getItem(LS_KEY) ?? '{}');
-      all[this.sceneId] = { cubes, bones, anims };
+      this.idMap = { cubes, bones, anims };
+      all[this.sceneId] = this.idMap;
       globalThis.localStorage?.setItem(LS_KEY, JSON.stringify(all));
       const merged = this.persistedTable();
       Object.assign(merged.cubes, cubes);
@@ -168,8 +172,9 @@ class Applier {
   // 正向同步查找:Blender payload id → BB 节点。内存表/索引按 id 查不到时
   // (插件重启后,Blender id ≠ 节点 uuid),经持久化 idMap 反查节点 uuid 定位。
   private findBoneById(uuidBones: Map<string, Group>, id: string): Group | undefined {
-    for (const uuid of Object.keys(this.idMap.bones)) {
-      if (this.idMap.bones[uuid] === id) {
+    const bindings = { ...this.persistedTable().bones, ...this.idMap.bones };
+    for (const uuid of Object.keys(bindings)) {
+      if (bindings[uuid] === id) {
         const g = uuidBones.get(uuid);
         if (g) return g;
       }
@@ -199,8 +204,9 @@ class Applier {
   }
 
   private findCubeById(uuidCubes: Map<string, Cube>, id: string): Cube | undefined {
-    for (const uuid of Object.keys(this.idMap.cubes)) {
-      if (this.idMap.cubes[uuid] === id) {
+    const bindings = { ...this.persistedTable().cubes, ...this.idMap.cubes };
+    for (const uuid of Object.keys(bindings)) {
+      if (bindings[uuid] === id) {
         const c = uuidCubes.get(uuid);
         if (c) return c;
       }
@@ -212,8 +218,9 @@ class Applier {
     // Animation 不在 Outliner 树里(AnimationItem.all 全量索引);测试/异常环境
     // 可能无 AnimationItem 全局,typeof 短路防御
     const items = typeof AnimationItem !== 'undefined' ? AnimationItem.all : [];
-    for (const uuid of Object.keys(this.idMap.anims)) {
-      if (this.idMap.anims[uuid] === id) {
+    const bindings = { ...this.persistedTable().anims, ...this.idMap.anims };
+    for (const uuid of Object.keys(bindings)) {
+      if (bindings[uuid] === id) {
         const anim = items.find((a) => a.uuid === uuid);
         if (anim) return anim;
       }
@@ -284,24 +291,45 @@ class Applier {
     dbg(`[BL→BB] apply ${payload.deleted !== undefined ? '增量' : '全量'} sceneChanged=${diff.sceneChanged} bones +${diff.bones.added.length}~${diff.bones.updated.length}-${diff.bones.removed.length} cubes +${diff.cubes.added.length}~${diff.cubes.updated.length}-${diff.cubes.removed.length} 内存表 b=${Object.keys(this.boneNodes).length} c=${Object.keys(this.cubeNodes).length}`);
     // 先恢复持久化绑定：重启后内存反查表为空，正向查找链靠 idMap 兜底
     this.loadIdMap(payload.scene_id);
-    const uuidBones = this.indexUuidBones();
-    const uuidCubes = this.indexUuidCubes();
-    Undo.initEdit({ outliner: true, elements: Cube.all, selection: true });
+    let uuidBones = this.indexUuidBones();
+    let uuidCubes = this.indexUuidCubes();
+    const animationItems = () => typeof AnimationItem !== 'undefined'
+      ? [...AnimationItem.all] as Animation[] : [];
+    const undoAspects = { outliner: true, elements: Cube.all, selection: true,
+      animations: animationItems() };
+    Undo.initEdit(undoAspects);
     try {
-      if (diff.sceneChanged) {
+      if (diff.sceneChanged && payload.deleted === undefined) {
         // 真正的场景切换才作废持久化绑定;lastPayload=null(首次/重启后)保留
         const sceneSwitched = this.lastPayload !== null && this.lastPayload.scene_id !== payload.scene_id;
         this.clearAll(sceneSwitched);
+        uuidBones = this.indexUuidBones();
+        uuidCubes = this.indexUuidCubes();
       }
       this.applyBones(payload, diff, uuidBones);
       this.applyCubes(diff, uuidCubes, uuidBones);
       const hasAnimPayload = (payload.animations?.length ?? 0) > 0;
-      const hasAnimDelete = (payload.deleted ?? []).some((id) => this.animNodes[id]);
+      const hasAnimDelete = (payload.deleted ?? []).some((id) =>
+        this.animNodes[id] ?? this.findAnimById(id) ?? animationItems().find(a => a.uuid === id));
       if (hasAnimPayload || hasAnimDelete) {
         this.applyAnimations(diff, uuidBones);
       }
-      this.lastPayload = payload;
-      Undo.finishEdit('BlockBlend sync');
+      if (payload.deleted !== undefined && this.lastPayload?.scene_id === payload.scene_id) {
+        const deleted = new Set(payload.deleted);
+        const merge = <T extends { id: string }>(old: T[], incoming: T[]): T[] => {
+          const byId = new Map(old.filter(x => !deleted.has(x.id)).map(x => [x.id, x]));
+          for (const item of incoming) byId.set(item.id, item);
+          return [...byId.values()];
+        };
+        this.lastPayload = { ...payload,
+          bones: merge(this.lastPayload.bones, payload.bones),
+          cubes: merge(this.lastPayload.cubes, payload.cubes),
+          animations: merge(this.lastPayload.animations ?? [], payload.animations ?? []) };
+      } else {
+        this.lastPayload = payload;
+      }
+      // Include newly created animations in the redo snapshot as well.
+      Undo.finishEdit('BlockBlend sync', { ...undoAspects, animations: animationItems() });
       this.externalPose = null;
       // Canvas.updateAll 把 bone mesh 打回 rest。若在 preview 之后调用，
       // 播放被钉在 rest。只在几何真有变化时 updateAll，然后如在动画模式
@@ -361,10 +389,10 @@ class Applier {
       if (node.type === 'group') {
         m.set(node.uuid, node as Group);
         if ((node as Group).children?.length) {
-          for (const c of (node as Group).children) collect(c);
+          for (const c of (node as Group).children ?? []) collect(c);
         }
       } else if (node.type === 'cube' && (node as Cube).children?.length) {
-        for (const c of (node as Cube).children) collect(c);
+        for (const c of (node as Cube).children ?? []) collect(c);
       }
     };
     if (typeof Outliner === 'undefined') return m;
@@ -383,10 +411,10 @@ class Applier {
       if (node.type === 'cube') {
         m.set(node.uuid, node as Cube);
         if ((node as Cube).children?.length) {
-          for (const c of (node as Cube).children) collect(c);
+          for (const c of (node as Cube).children ?? []) collect(c);
         }
       } else if (node.type === 'group' && (node as Group).children?.length) {
-        for (const c of (node as Group).children) collect(c);
+        for (const c of (node as Group).children ?? []) collect(c);
       }
     };
     if (typeof Outliner === 'undefined') return m;
@@ -431,7 +459,7 @@ class Applier {
       if (id !== ROOT_ID) {
         // remove(false)：不连带删除 children（cube 可能还在 payload 里重挂
         // 到其他 bone/根；连带删掉后 updateCube 需重建，浪费且易丢失）
-        this.boneNodes[id]?.remove(false);
+        this.resolveBone(id, uuidBones)?.remove(false);
       }
       const g = this.boneNodes[id];
       if (g) this.boneIds.delete(g);
@@ -494,7 +522,7 @@ class Applier {
         dbg(`[BL→BB] 调试限制：跳过 cube 删除 ${id}`);
         continue;
       }
-      const cube = this.cubeNodes[id];
+      const cube = this.cubeNodes[id] ?? uuidCubes.get(id) ?? this.findCubeById(uuidCubes, id);
       if (cube) { cube.remove(); this.cubeIds.delete(cube); }
       delete this.cubeNodes[id];
     }
@@ -505,7 +533,8 @@ class Applier {
 
   private applyAnimations(diff: Diff, uuidBones: Map<string, Group>) {
     for (const id of diff.animations.removed) {
-      const anim = this.animNodes[id];
+      const items = typeof AnimationItem !== 'undefined' ? AnimationItem.all : [];
+      const anim = this.animNodes[id] ?? this.findAnimById(id) ?? items.find(a => a.uuid === id);
       if (anim) { anim.remove(false, false); this.animIds.delete(anim); }
       delete this.animNodes[id];
     }

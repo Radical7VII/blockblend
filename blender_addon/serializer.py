@@ -1276,7 +1276,7 @@ def object_fingerprints(payload: Dict) -> Dict[str, str]:
             f"{c.get('texture')}|{c.get('texture_size')}|{c.get('visibility')}")
     for a in payload.get("animations") or []:
         fps[f"a:{a['id']}"] = _stable_hash(
-            f"anim|{a.get('name')}|{a.get('length')}|{a.get('loop')}|{a.get('bones')}")
+            str(a))
     return fps
 
 
@@ -1300,7 +1300,7 @@ def to_incremental(payload: Dict,
     纯函数，不读 bpy；watcher 先全量序列化一次再转换，避免重复采样。
     """
     curr_fps = object_fingerprints(payload)
-    if not prev_fps:
+    if prev_fps is None:
         return payload, curr_fps
 
     def _changed(prefix: str, items: List[Dict]) -> List[Dict]:
@@ -1309,6 +1309,19 @@ def to_incremental(payload: Dict,
     inc = dict(payload)
     inc["bones"] = _changed("b", payload.get("bones") or [])
     inc["cubes"] = _changed("c", payload.get("cubes") or [])
+    # BB stores absolute model pivots. A moved ancestor requires the current
+    # descendant coordinates too, even if their relative fingerprints match.
+    affected = {b["id"] for b in inc["bones"]}
+    bones = payload.get("bones") or []
+    while True:
+        expanded = affected | {b["id"] for b in bones if b.get("parent") in affected}
+        if expanded == affected:
+            break
+        affected = expanded
+    inc["bones"] = [b for b in bones if b["id"] in affected]
+    changed_cubes = {c["id"] for c in inc["cubes"]}
+    inc["cubes"] = [c for c in payload.get("cubes") or []
+                    if c["id"] in changed_cubes or c.get("bone") in affected]
     inc["animations"] = _changed("a", payload.get("animations") or [])
     # 上次有、当前没有的对象 → 显式删除（去前缀，与 BB 端 slice(2) 一致）
     inc["deleted"] = [k[2:] for k in prev_fps if k not in curr_fps]

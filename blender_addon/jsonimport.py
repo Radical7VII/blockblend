@@ -112,6 +112,9 @@ def _parse_cubes(bones: List[Dict[str, Any]]) -> List[Tuple[str, Dict[str, Any]]
                 "mirror": bool(c.get("mirror", bone_mirror)),
                 "uv": c.get("uv"),
                 "texture": c.get("texture"),
+                "_blockblend_faces": c.get("_blockblend_faces"),
+                "_blockblend_texture_size": c.get("_blockblend_texture_size"),
+                "_blockblend_visibility": c.get("_blockblend_visibility", True),
             }))
     return out
 
@@ -362,6 +365,21 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
                     f"动画: bone {bone_name} {channel} keyframe 值非数值，跳过")
                 continue
             frame = _anim_frame_of(scene, float(k["time"]), fps)
+            # BB adds Euler deltas in parent space; Blender applies basis
+            # after the bone rest transform. Remove that rest rotation first.
+            rest = getattr(getattr(pb, "bone", None), "matrix_local", None)
+            if rest is not None and channel in ("rotation", "position"):
+                from mathutils import Euler, Vector
+                parent = getattr(pb.bone, "parent", None)
+                local_rest = (parent.matrix_local.inverted() @ rest
+                              if parent is not None else rest)
+                rest_rotation = local_rest.to_3x3().normalized()
+                if channel == "rotation":
+                    rest_euler = rest_rotation.to_euler('XZY')
+                    target = Euler(tuple(rest_euler[i] + val[i] for i in range(3)), 'XZY')
+                    val = (rest_rotation.inverted() @ target.to_matrix()).to_euler('XZY', Euler(val, 'XZY'))
+                else:
+                    val = rest_rotation.inverted() @ Vector(val)
             if channel == "rotation":
                 pb.rotation_euler = val
             elif channel == "position":
@@ -696,6 +714,9 @@ class GeometryImport:
                            for bid in (a.get("bones") or {}).keys()]
         elif p == self._P_FINISH:
             self._finish_animations()
+            for obj, _bname, _rotation in self.cube_objs:
+                if not obj.get("blockblend_bb", {}).get("visibility", True):
+                    obj.hide_set(True)
             if self.with_armature:
                 for empty in list(self.bone_objs.values()):
                     try:
@@ -726,6 +747,9 @@ class GeometryImport:
             nb.head = (0.0, 0.0, 0.0)
             nb.tail = (0.0, BONE_TAIL_LENGTH, 0.0)
             nb.matrix = empty.matrix_world
+            bid = (self.bb_bones.get(name) or {}).get("id")
+            if bid:
+                nb["blockblend_id"] = bid
         elif p == self._P_EDIT_PARENTS:
             bname, pname = item
             try:
@@ -981,7 +1005,9 @@ class GeometryImport:
             "rotation": self._flip_rotation(rotation),
             "inflate": inflate,
             "uv": bb_uv,
-            "texture_size": [self.tex_w, self.tex_h] if bb_uv else None,
+            "texture_size": c.get("_blockblend_texture_size") or ([self.tex_w, self.tex_h] if bb_uv else None),
+            "uv_faces": c.get("_blockblend_faces"),
+            "visibility": c.get("_blockblend_visibility", True),
             "texture": tex,
         }
         # 材质：有纹理名的 cube 建标准节点树（Image Texture 空节点 +

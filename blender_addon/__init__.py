@@ -4,7 +4,7 @@ bl_info = {
     "version": (0, 1, 0),
     "blender": (3, 6, 0),
     "location": "File > Import > BlockBlend, View3D > Sidebar > BlockBlend",
-    "description": "实时同步几何到 Blockbench (Bedrock)",
+    "description": "编辑确认后同步几何与动画到 Blockbench",
     "category": "Import-Export",
 }
 

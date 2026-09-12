@@ -1,8 +1,14 @@
 # BlockBlend — Agent 工作须知
 
-Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockbench plugin（TypeScript），HTTP JSON 协议，端口 32456。
+Blender → Blockbench 编辑确认后同步几何与动画。Blender add-on（Python）+ Blockbench plugin（TypeScript），HTTP JSON 协议，端口 32456。
 
-**同步架构（2026-08-18 决策 + 2026-09-03 调整）**：**核心 = BL→BB 编辑完成增量推送**（depsgraph 监听 → 防抖 → POST /sync 增量，含几何与动画关键帧，**插帧自动推**）+ **可见性同步（按 H 隐藏/显示自动同步，核心行为，用户 2026-09-03 澄清）** + **BB→BL 手动**（点「同步到 Blender」→ GET /snapshot 拉取）。**实验性实时附加项（2026-09-03，默认关）**：`blockblend_experimental_realtime` 偏好只门控**模式跟随**（Pose Mode ↔ BB 动画/编辑模式轮询 `_on_mode_poll`）；关闭时不自动跟随，核心增量推送与可见性同步不受影响。pose 预览/帧跟随已停用（`_send_pose_preview`/`_on_frame_change` 直接 return）。BB 端**不自动推回**（finished_edit/load_project/new_project 监听器已移除）；receiver.py 不启动。**冲突 = 后改者赢**，无检测/提示。**触发 = 操作完成**（GL 防抖默认 80ms；不走 Undo 的修改——控制台/脚本/纹理绘制——不触发）。**改 `_realtime_enabled()` 语义/开关名时，必须同步 props 偏好、watcher 门控、ui 面板提示、README/CLAUDE.md 四处**。
+**同步架构（2026-08-18 决策 + 2026-09-03 调整）**：**核心 = BL→BB 编辑完成增量推送**（depsgraph 监听 → 防抖 → POST /sync 增量，含几何与动画关键帧，**插帧自动推**）+ **可见性同步（按 H 隐藏/显示自动同步，核心行为，用户 2026-09-03 澄清）** + **BB→BL 手动**（点「同步到 Blender」→ GET /snapshot 拉取）。**实验性实时附加项（2026-09-03，默认关）**：`blockblend_experimental_realtime` 偏好只门控**模式跟随**（Pose Mode ↔ BB 动画/编辑模式轮询 `_on_mode_poll`）；关闭时不自动跟随，核心增量推送与可见性同步不受影响。pose 预览/帧跟随已停用（`_send_pose_preview`/`_on_frame_change` 直接 return）。BB 端**不自动推回**（finished_edit/load_project/new_project 监听器已移除）；receiver.py 不启动。**冲突 = 后改者赢**，无检测/提示。**触发 = 操作完成**（GL 防抖默认 80ms；脚本直接改属性由 depsgraph/签名检测兜底；并非所有绘制数据都支持）。**改 `_realtime_enabled()` 语义/开关名时，必须同步 props 偏好、watcher 门控、ui 面板提示、README/CLAUDE.md 四处**。
+
+## 2026-09-12 同步修正
+
+现役语义与验证见 `docs/specs/2026-09-12-confirm-sync-audit.md`。`undo_post` 只在撤销后执行，不是新建 undo 步的确认通知。确认门控使用 `Window.modal_operators` + 收尾轮询，防抖、重试和手动排队均遵守。`bpy.app.timers.register()` 返回 None，必须保存 callback 自身作为注销句柄。
+
+嵌套骨骼 pivot 沿父链还原未旋转模型坐标；cube pivot 结合 rest pivot 和 parent inverse。父骨骼变更时增量必须包含受影响后代。导入骨骼有稳定 `blockblend_id`；重命名保留、复制分配新 ID。整副骨架变换使用合成父组和统一缩放烘焙，非均匀/负缩放明确报错。非 XZY cube 从 matrix_basis 转换，不读旧旋转兜底。动画采样保留子帧、action slot 和姿势；非零 rest 动画导入先消除 rest 旋转；Bezier/四元数/多圈 Euler 按帧采样，不能当作无损 Bezier 曲线互转。
 
 ## 硬边界（违反就是 bug）
 
@@ -14,7 +20,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **`requireNativeModule('net')` 仅 desktop 版**。web 版检测并提示。
 
 ### 身份与 id
-- **`bpy.types.Object` 无 `.uuid`**。mcblend 体系（serialize_mc，现役）不写对象属性：id = 拉取透传存值（`blockblend_bb.id`）或名字哈希 `_stable_id(name, prefix)`。旧 serializer 体系（apply_snapshot，拉取不再使用）写 `blockblend_id` 属性。
+- **`bpy.types.Object` 无 `.uuid`**。mcblend 体系（serialize_mc，现役）cube id = 拉取透传存值（`blockblend_bb.id`），复制时去重；骨骼额外存 `blockblend_id` 保持改名身份，新骨骼分配 UUID。未管理对象兼容路径才使用名字哈希。旧 serializer 体系（apply_snapshot，拉取不再使用）写 `blockblend_id` 属性。
 - **payload 所有引用字段（bone/cube/动画）都用 id**，不用名字（Blender 会去重成 `.001`）。
 - **scene_id 是稳定 id**（`Scene.blockblend_id`）非场景名：重命名场景不触发全清重建。改 scene_id 语义/指纹键时两者同步。
 
@@ -40,7 +46,7 @@ Blender → Blockbench 实时几何同步。Blender add-on（Python）+ Blockben
 - **centered_grid 三处必须同步（F2.6）**：payload 头 `centered_grid=false`（Java 角点原点 0..16）→ loader `_center_offset` 对 cube origin/pivot + bone pivot 的 **X/Z −8** 居中 → jsonimport 写 `blockblend_centered_grid=False` → serialize_mc 反推对称 +8。改一处漏两处 = 每轮往返偏移 8px。**Y 轴不参与**。bbmodel 离线路径按 `meta.model_format`（仅 `java_block`/`java_item` 非居中）。
 
 ### serialize_mc 编辑检测（BL→BB 现役）
-- 从 Blender 当前状态反推 BB 值（不再只读 jsonimport 存值）：`obj.location`（BONE 空间，相对 bone head）→ cube pivot（`(−x·16,z·16,y·16)` 相对 bone）；`obj.rotation_euler` → cube rotation（`(−deg X,deg Z,deg Y)`，依赖 cube `rotation_mode='XZY'`，非 XZY 回退存值）；8 顶点×obj.scale → size/origin（每轴 −2·inflate，负号沿用存值）；`bone.head_local` → bone pivot（绝对模型坐标）；**bone rotation = 父矩阵逆左乘（`M_parent⁻¹ @ M_self`）的 'XZY' 欧拉**——BB 端 bone rotation 是**相对父的局部**，用世界 `matrix_local` 反推会让父转 θ、子继承 θ 又被写 θ → 父子叠加持续弯曲。
+- 从 Blender 当前状态反推 BB 值（不再只读 jsonimport 存值）：`obj.location`（BONE 空间，相对 bone head）→ cube pivot（`(−x·16,z·16,y·16)` 相对 bone）；`obj.rotation_euler` → cube rotation（`(−deg X,deg Z,deg Y)`，依赖 cube `rotation_mode='XZY'`，非 XZY 用 matrix_basis 转 XZY）；8 顶点×obj.scale → size/origin（每轴 −2·inflate，负号沿用存值）；`parent.matrix_local⁻¹ @ head_local` + 父未旋转 pivot → bone pivot（模型坐标）；**bone rotation = 父矩阵逆左乘（`M_parent⁻¹ @ M_self`）的 'XZY' 欧拉**——BB 端 bone rotation 是**相对父的局部**，用世界 `matrix_local` 反推会让父转 θ、子继承 θ 又被写 θ → 父子叠加持续弯曲。
 - **bone 数据源：Edit Mode 读 edit_bones**（Edit Mode 编辑未提交 data bones → 读旧值 → 指纹不变 → 编辑无效）。经 `_bones_of`/`_head`/`_matrix` 兼容两者。
 - **serialize_mc 懒算缓存（2026-08-23 BL 稳定性）**：① `_collect_bone_rest` 单槽内容指纹缓存（`_rest_cache_key_of`：key = bone 集 + matrix/head 值 + 存值 id/pivot/rotation + centered_grid，任何 rest/结构变化自动 miss，Edit Mode 编辑天然失效；命中共享 dict 基准，**bones 列表每次重建**——调用方 append，共享会重复）。② 几何 size/center 缓存（key = data id + name + scale + sign + inflate，**不含 verts 内容访问**——读 verts 会吃掉缓存收益；顶点编辑由 watcher 在 MESH depsgraph 事件 `clear_size_cache` 兜底，与 UV 缓存同契约；center 与 pivot 解耦 `c_model = origin − pivot + size/2`，location 变化只重算 origin 不重读 verts）。热路径 verts 读取 0 次（计数代理验证）；README 实测 937 cube 单次序列化 ≈11ms 中 8 verts 读取 + numpy 是主要分量，命中消除。清空点：MESH 事件 / 场景切换（`_serialize`）/ `stop` / `unregister`。改缓存 key 或失效点必须保持「顶点编辑靠 MESH 事件、obj 级变化进 key」的分工。
 

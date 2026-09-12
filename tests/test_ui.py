@@ -116,7 +116,7 @@ def _stub_watcher(monkeypatch, suspend=0):
     stub = types.ModuleType("blender_addon.watcher")
     stub._suspend_depth = suspend
     calls = []
-    stub.sync_now = lambda manual=False: calls.append(manual)
+    stub.sync_now = lambda manual=False, full=False: calls.append((manual, full))
     try:
         monkeypatch.setitem(sys.modules, "blender_addon.watcher", stub)
     except KeyError:
@@ -133,7 +133,7 @@ def test_push_operator_calls_sync_now_full(ui, monkeypatch):
     calls = _stub_watcher(monkeypatch)
     result, reports = _run(ui.BlockBlendPushOperator(), _scene([]))
     assert result == {'FINISHED'}
-    assert calls == [True], "必须走 sync_now 全量推送路径（manual=True）"
+    assert calls == [(True, True)], "必须走 sync_now 全量推送路径（manual=True）"
     assert reports[0][0] == {'INFO'}
 
 

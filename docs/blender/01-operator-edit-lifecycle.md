@@ -1,3 +1,5 @@
+> 2026-09-12 勘误：`undo_post` 不在 `ED_undo_push_op()` 新建 undo 步时触发，只通知实际撤销后的恢复。本文旧推导中「确认触发 undo_post」不成立。现役实现由 `Window.modal_operators` 门控和 `_on_gate_poll` 检测确认/取消收尾，另由 undo/redo handlers 同步恢复结果。已在 Blender 5.2 GUI 验证未确认不推、确认更新、取消不变；详见 [验证记录](../specs/2026-09-12-confirm-sync-audit.md)。下文保留历史研究，涉及 undo_post 的旧结论均以上述勘误为准。
+
 # 01 — Blender 编辑操作生命周期与确认事件（同步触发设计指导）
 
 > 依据：Blender **5.2.0 LTS** 源码（GitHub `blender/blender` tag `v5.2.0`）+ 本机安装版自带默认 keyconfig（2026-09-06 核对）。源码路径均省略 `source/blender/editors/` 或 `source/blender/windowmanager/` 前缀，见「源码检索路径」。

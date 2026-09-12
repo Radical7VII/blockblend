@@ -301,6 +301,9 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
             "mirror": bool(c.get("mirror") or False),
             "uv": uv,
             "texture": c.get("texture"),
+            "_blockblend_faces": raw_uv,
+            "_blockblend_texture_size": c.get("texture_size"),
+            "_blockblend_visibility": c.get("visibility", True),
         }
         bone_cubes.setdefault(bname, []).append(cube_dict)
 

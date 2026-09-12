@@ -22,6 +22,10 @@ _dirty = False
 _suppress_next_sync = False
 _retry_attempt = 0
 _retry_timer = None
+_retry_manual = False
+_retry_full = False
+_explicit_timer = None
+_explicit_request = None
 # 是否有发送线程在途（主线程读写；子线程不碰）。全量快照幂等，
 # 在途时跳过新发送不会丢数据：期间变更置 _dirty 后由 depsgraph 重新注册 timer 补发
 _sending = False
@@ -157,6 +161,11 @@ def ack_fingerprint(payload: Dict | None = None, force: bool = False) -> None:
         if force:
             # Pull 场景：apply 触发的防抖取消，基线用 BB 权威内容覆盖
             _dirty = False
+            if _timer is not None:
+                try:
+                    bpy.app.timers.unregister(_timer)
+                except (ValueError, RuntimeError):
+                    pass
             _timer = None
     if force:
         # 基线 = BL 当前 serialize（apply 后 = BB 内容）：BL 的表示才是后续
@@ -244,13 +253,19 @@ def _frame_range_changed(scene) -> bool:
     return False
 
 
+def _register_timer(callback, *, first_interval):
+    """Blender register() returns None; the callback itself is the timer handle."""
+    bpy.app.timers.register(callback, first_interval=first_interval)
+    return callback
+
+
 def _mark_dirty():
     """置脏并调度防抖 timer。depsgraph 更新与可见性轮询共用的触发入口。"""
     global _dirty, _timer
     _dirty = True
     if _timer is None:
         delay = max(0.001, _debounce_ms() / 1000.0)
-        _timer = bpy.app.timers.register(_timer_callback, first_interval=delay)
+        _timer = _register_timer(_timer_callback, first_interval=delay)
 
 
 # ── 模态编辑门控（2026-09-06，见 docs/blender/01-operator-edit-lifecycle.md）──
@@ -306,7 +321,7 @@ def _active_modal_edit() -> bool:
 def _start_gate_timer() -> None:
     global _gate_timer
     if _gate_timer is None:
-        _gate_timer = bpy.app.timers.register(
+        _gate_timer = _register_timer(
             _on_gate_poll, first_interval=_GATE_POLL_INTERVAL)
 
 
@@ -328,6 +343,11 @@ def _on_gate_poll():
     判定吞掉。
     """
     global _gate_timer, _pending_edit
+    scene = bpy.context.scene
+    if _suspend_depth or scene is None or not scene.blockblend_enabled:
+        _gate_timer = None
+        _pending_edit = False
+        return None
     if _active_modal_edit():
         return _GATE_POLL_INTERVAL
     _gate_timer = None
@@ -425,7 +445,9 @@ def _keyframe_sig(scene) -> tuple:
                 pts = tuple(
                     (round(float(kp.co[0]), 4),
                      round(float(kp.co[1]), 4),
-                     str(getattr(kp, "interpolation", "")))
+                     str(getattr(kp, "interpolation", "")),
+                     tuple(getattr(kp, "handle_left", ())),
+                     tuple(getattr(kp, "handle_right", ())))
                     for kp in (getattr(fc, "keyframe_points", []) or [])
                 )
                 sig.append((str(getattr(fc, "data_path", "")),
@@ -505,7 +527,7 @@ def _mark_pose_dirty() -> None:
             bpy.app.timers.unregister(_pose_timer)
         except ValueError:
             pass
-    _pose_timer = bpy.app.timers.register(
+    _pose_timer = _register_timer(
         _on_pose_timer, first_interval=_POSE_DEBOUNCE_MS / 1000.0)
 
 
@@ -630,7 +652,7 @@ def _start_frame_poll():
             bpy.app.timers.unregister(_frame_poll_timer)
         except ValueError:
             pass
-    _frame_poll_timer = bpy.app.timers.register(
+    _frame_poll_timer = _register_timer(
         _on_frame_poll, first_interval=_FRAME_POLL_INTERVAL)
 
 
@@ -689,9 +711,7 @@ def _on_depsgraph_update(scene, depsgraph):
         return
     if _is_pose_event(depsgraph):
         sig = _keyframe_sig(scene)
-        if _last_kf_sig is None:
-            _last_kf_sig = sig
-        elif sig != _last_kf_sig:
+        if sig != _last_kf_sig:
             _last_kf_sig = sig
             _anim_dirty = True
             _request_sync()
@@ -764,7 +784,7 @@ def _start_vis_poll():
             bpy.app.timers.unregister(_vis_timer)
         except ValueError:
             pass
-    _vis_timer = bpy.app.timers.register(_on_vis_poll,
+    _vis_timer = _register_timer(_on_vis_poll,
                                          first_interval=_VIS_POLL_INTERVAL)
 
 
@@ -791,10 +811,11 @@ def _current_bb_mode() -> str:
 
 def _send_mode(mode: str) -> None:
     """BL→BB 模式切换（后台线程 fire-and-forget）。失败只记日志不重试。"""
+    port = _port()
     def _do():
         try:
             from .client import SyncClient
-            ok, err = SyncClient.shared(_port()).post_mode(mode)
+            ok, err = SyncClient.shared(port).post_mode(mode)
             if not ok:
                 debuglog.log(f"[BL→BB] 模式切换失败({mode}): {err}")
         except Exception as e:
@@ -808,10 +829,11 @@ def _send_anim_active(anim_id: str) -> None:
     用户在 BL 激活某动画（面板设当前/新建/复制后）→ BB Animation.select()
     把它设成当前播放/编辑的动画。同 /mode 控制消息语义。
     """
+    port = _port()
     def _do():
         try:
             from .client import SyncClient
-            ok, err = SyncClient.shared(_port()).post_anim_active(anim_id)
+            ok, err = SyncClient.shared(port).post_anim_active(anim_id)
             if not ok:
                 debuglog.log(f"[BL→BB] 设当前动画失败({anim_id}): {err}")
         except Exception as e:
@@ -857,7 +879,7 @@ def _start_mode_poll():
             bpy.app.timers.unregister(_mode_timer)
         except ValueError:
             pass
-    _mode_timer = bpy.app.timers.register(_on_mode_poll,
+    _mode_timer = _register_timer(_on_mode_poll,
                                           first_interval=_MODE_POLL_INTERVAL)
 
 
@@ -900,6 +922,8 @@ def _serialize(scene):
         print(f"[blockblend] 序列化失败: {e}\n{traceback.format_exc()}")
         return None
     _anim_dirty = False
+    global _last_kf_sig
+    _last_kf_sig = _keyframe_sig(scene)
     scene.blockblend_anim_warning = (
         f"{ignored} 个 mesh 动画未同步(Bedrock cube 不能动画)"
         if ignored else "")
@@ -1051,10 +1075,14 @@ def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch,
           manual: bool = False):
     # shared 实例：跨发送复用 keep-alive 连接（实例内锁串行化）
     client = SyncClient.shared(port)
-    ok, error, warnings = client.post_sync(payload)
+    try:
+        ok, error, warnings = client.post_sync(payload)
+    except Exception as exc:
+        ok, error, warnings = False, str(exc), []
 
     def _update_ui():
         global _retry_attempt, _retry_timer, _sending, _timer, _sent_fps, _sent_fps_scene_id
+        global _retry_manual, _retry_full
         # 代际作废：stop→start 快速切换后，旧发送线程的 _update_ui 仍在
         # timer 队列。若继续执行会把**新**发送的 _outgoing_fp/_pending_next_fps
         # 当作自己发送的结果前移基线（内容不匹配 → 回声检测错乱），且误清
@@ -1079,8 +1107,9 @@ def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch,
         _sending = False
         # 在途期间产生了新变更（_dirty 被 _timer_callback 保留）：补发一次
         if _dirty and _timer is None:
-            _timer = bpy.app.timers.register(_timer_callback, first_interval=0)
+            _timer = _register_timer(_timer_callback, first_interval=0)
         if ok:
+            _retry_manual = _retry_full = False
             s.blockblend_status = "已连接"
             s.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
             s.blockblend_last_error = ""
@@ -1109,6 +1138,8 @@ def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch,
                     pass
             _retry_timer = None
         else:
+            _retry_manual = manual
+            _retry_full = "deleted" not in payload
             s.blockblend_status = "未连接"
             s.blockblend_last_error = error
             print(f"[blockblend] 推送失败: {error}")
@@ -1125,7 +1156,7 @@ def _schedule_retry():
         return
     delay = next_retry_delay(_retry_attempt)
     _retry_attempt += 1
-    _retry_timer = bpy.app.timers.register(_retry_callback, first_interval=delay)
+    _retry_timer = _register_timer(_retry_callback, first_interval=delay)
 
 
 def _retry_callback():
@@ -1142,9 +1173,12 @@ def _retry_callback():
     scene = bpy.context.scene
     if scene is None:
         return None
-    if not scene.blockblend_enabled:
+    if not scene.blockblend_enabled and not _retry_manual:
         global _retry_attempt
         _retry_attempt = 0
+        return None
+    if _active_modal_edit():
+        _schedule_retry()
         return None
     payload = _serialize(scene)
     if payload is None:
@@ -1160,10 +1194,12 @@ def _retry_callback():
     if scene_id != _sent_fps_scene_id:
         _sent_fps = None
         _sent_fps_scene_id = scene_id
-    inc_payload, next_fps = to_incremental(payload, _sent_fps)
+    inc_payload, next_fps = to_incremental(payload, None if _retry_full else _sent_fps)
     fp = payload_fingerprint(payload)
+    if fp == _last_acked_fp and not (_retry_manual or _retry_full):
+        return None
     port = _port()
-    if not _start_send(inc_payload, port, next_fps=next_fps, outgoing_fp=fp):
+    if not _start_send(inc_payload, port, next_fps=next_fps, outgoing_fp=fp, manual=_retry_manual):
         # 有在途发送：放弃本次重试。在途发送失败时 _update_ui 会重新
         # 排重试，成功则无需重试
         return None
@@ -1177,6 +1213,15 @@ def stop():
     enabled 守卫）；depsgraph 监听保持挂载，但 enabled=False 时直接短路。
     """
     global _timer, _dirty, _retry_timer, _retry_attempt, _sending, _active_send_id
+    global _explicit_timer, _explicit_request, _retry_manual, _retry_full
+    if _explicit_timer is not None:
+        try:
+            bpy.app.timers.unregister(_explicit_timer)
+        except (ValueError, RuntimeError):
+            pass
+    _explicit_timer = None
+    _explicit_request = None
+    _retry_manual = _retry_full = False
     # stop 后动画可能变：重开时强制全算（懒算缓存不可信）
     global _anim_dirty, _last_kf_sig
     global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
@@ -1217,16 +1262,35 @@ def stop():
         scene.blockblend_status = "已停止"
 
 
-def sync_now(manual: bool = False):
+def _flush_explicit_sync():
+    global _explicit_timer, _explicit_request
+    if _suspend_depth or _sending or _active_modal_edit():
+        return _GATE_POLL_INTERVAL
+    request = _explicit_request
+    _explicit_timer = None
+    _explicit_request = None
+    if request is not None:
+        sync_now(manual=request[0], full=request[1])
+    return None
+
+
+def sync_now(manual: bool = False, full: bool = False):
     """立即推送一次快照。
 
     manual=False（「开启」）：全量几何+动画，增量基线重置。
-    manual=True（「推送到 Blockbench」）：纯数据。相对当前基线增量，几何
-    没变不发 bones/cubes（避免 BB Canvas.updateAll 把 rest 打上去）；动画
-    整包带上（写 kf，不走 /pose 位移）。无基线则全量。开关未开启也执行。
+    manual=True, full=True（「推送到 Blockbench」）：完整数据对齐，关闭自动同步也能用。
+    manual=True, full=False（动画操作）：相对当前基线增量，动画整包带上；无基线则全量。
+    所有显式请求在已有发送/模态编辑结束后执行，避免漏操作或发送中间态。
     """
-    global _anim_dirty
+    global _anim_dirty, _explicit_request, _explicit_timer
     if _suspend_depth:
+        return
+    if _sending or _active_modal_edit():
+        old = _explicit_request or (False, False)
+        _explicit_request = (manual or old[0], full or old[1] or not manual)
+        if _explicit_timer is None:
+            _explicit_timer = _register_timer(_flush_explicit_sync,
+                                             first_interval=_GATE_POLL_INTERVAL)
         return
     scene = bpy.context.scene
     if scene is None:
@@ -1237,35 +1301,60 @@ def sync_now(manual: bool = False):
     if payload is None:
         return
     port = _port()
-    if manual:
+    if manual and not full:
         scene_id = payload.get("scene_id")
         prev = _sent_fps if scene_id == _sent_fps_scene_id else None
         inc, next_fps = to_incremental(payload, prev)
         inc["animations"] = list(payload.get("animations") or [])
-        _start_send(inc, port, next_fps=next_fps, manual=True)
+        _start_send(inc, port, next_fps=next_fps,
+                    outgoing_fp=payload_fingerprint(payload), manual=True)
         return
     _, next_fps = to_incremental(payload, None)
-    _start_send(payload, port, next_fps=next_fps, manual=False)
+    _start_send(payload, port, next_fps=next_fps, manual=manual)
 
 
 _HANDLER_ATTR = "_blockblend_depsgraph_handler"
 
 
 def _on_undo_post(scene):
-    """编辑算子(含变换 confirm)完成并推了 undo 步 → 补发被门控的终态。
-
-    undo_post 在 wm 层对新 undo 步创建时触发（每次确认的 REGISTER|UNDO 算子
-    一步；见 docs/blender/01-operator-edit-lifecycle.md）。拖拽中不产生 undo
-    步，故 MOUSEMOVE 中间态不会走到这里。触发时模态算子已收尾
-    （_active_modal_edit 为 False）→ _request_sync 清待发并调度一次终态。
-    redo 用同一 handler（重放也是内容变更）。
-    """
-    if not _dirty and not _pending_edit:
+    """Undo/redo restore data; they are not notifications for new undo steps."""
+    global _anim_dirty
+    current = scene if scene is not None else bpy.context.scene
+    if _suspend_depth or current is None or not current.blockblend_enabled:
         return
+    from .serialize_mc import clear_rest_cache, clear_size_cache
+    from .serializer import clear_uv_cache
+    clear_rest_cache()
+    clear_size_cache()
+    clear_uv_cache()
+    _anim_dirty = True
     _request_sync()
 
 
+def _on_load_post(_unused):
+    """A .blend load clears ordinary handlers/timers; rebuild them with fresh state."""
+    global _sent_fps, _sent_fps_scene_id, _last_acked_fp, _suspend_depth
+    unregister()
+    stop()
+    _sent_fps = None
+    _sent_fps_scene_id = None
+    _last_acked_fp = None
+    _suspend_depth = 0
+    scene = bpy.context.scene
+    if scene is not None:
+        scene.blockblend_enabled = False
+        scene.blockblend_status = "文件已切换，请开启同步"
+    register()
+
+
 def register():
+    # File loading removes ordinary callbacks. One persistent lifecycle callback
+    # rebuilds the watcher and pauses delivery until the new file is explicitly enabled.
+    for h in list(bpy.app.handlers.load_post):
+        if getattr(h, '__name__', '') == '_on_load_post':
+            bpy.app.handlers.load_post.remove(h)
+    bpy.app.handlers.persistent(_on_load_post)
+    bpy.app.handlers.load_post.append(_on_load_post)
     # 防重复注册
     existing = [h for h in bpy.app.handlers.depsgraph_update_post
                 if getattr(h, "__name__", "") == "_on_depsgraph_update"]
@@ -1285,8 +1374,7 @@ def register():
         except ValueError:
             pass
     bpy.app.handlers.frame_change_post.append(_on_frame_change)
-    # undo/redo：提交的编辑算子（含变换 confirm）结束推 undo → 在此补发被
-    # 门控的终态（不依赖模态算子探测，见 _request_sync）。redo 重放也算变更。
+    # undo/redo 只通知撤销/重做后的数据恢复；新编辑的 confirm 由 modal 门控收尾。
     for _handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         for h in [h for h in _handlers
                   if getattr(h, "__name__", "") == "_on_undo_post"]:
@@ -1301,6 +1389,9 @@ def register():
 
 
 def unregister():
+    for h in list(bpy.app.handlers.load_post):
+        if getattr(h, '__name__', '') == '_on_load_post':
+            bpy.app.handlers.load_post.remove(h)
     handlers = [h for h in bpy.app.handlers.depsgraph_update_post
                 if getattr(h, "__name__", "") == "_on_depsgraph_update"]
     for h in handlers:
@@ -1353,12 +1444,15 @@ def unregister():
                 bpy.app.timers.unregister(t)
             except ValueError:
                 pass
-    for t in (_vis_timer, _mode_timer, _pose_timer, _frame_poll_timer, _gate_timer):
+    global _explicit_timer, _explicit_request
+    for t in (_vis_timer, _mode_timer, _pose_timer, _frame_poll_timer, _gate_timer, _explicit_timer):
         if t is not None:
             try:
                 bpy.app.timers.unregister(t)
             except ValueError:
                 pass
+    _explicit_timer = None
+    _explicit_request = None
     _vis_timer = None
     _last_vis_sig = ()
     _mode_timer = None

@@ -49,7 +49,7 @@ class MockCube {
   addTo(parent, idx) { this.parent = parent; return this; }
   init() { return this; }
   extend(data) { Object.assign(this, data); return this; }
-  remove() { cubes.delete(this.uuid); }
+  remove() { cubes.delete(this.uuid); Outliner.root = Outliner.root.filter(n => n !== this); }
 }
 // pose 预览（2026-08-23）：applyExternalPose 写 group.mesh 的
 // rotation/position/scale（fix + delta）。真实 mesh 是 THREE.Mesh。
@@ -79,7 +79,7 @@ class MockGroup {
   }
   addTo(parent, idx) { this.parent = parent; return this; }
   init() { return this; }
-  remove() { groups.delete(this.uuid); }
+  remove() { groups.delete(this.uuid); Outliner.root = Outliner.root.filter(n => n !== this); }
 }
 
 globalThis.Cube = MockCube;
@@ -1116,4 +1116,90 @@ test('visibility 应用；字段缺失按可见处理（旧端兼容）', () => 
   applier.apply(cubeWith({}));
   cube = [...cubes.values()][0];
   assert.equal(cube.visibility, true, 'visibility 缺失必须按可见处理');
+});
+
+test('reload: explicit deletion resolves persisted cube and animation IDs', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart(); resetAnimMocks();
+  const p = cubeAt(0);
+  p.scene_id = 'reload-deletion-regression';
+  p.animations = [{ id: 'anim-delete', name: 'Walk', length: 1, loop: 'once', fps: 24, bones: {} }];
+  assert.equal(applier.apply(p).ok, true);
+  assert.equal(cubes.size, 1);
+  assert.equal(animations.size, 1);
+  simulatePluginRestart();
+  assert.equal(applier.apply({ ...p, bones: [], cubes: [], animations: [], deleted: ['pCube1', 'anim-delete'] }).ok, true);
+  assert.equal(cubes.size, 0);
+  assert.equal(animations.size, 0);
+});
+
+test('full alignment after incremental retains the complete deletion baseline', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart(); resetAnimMocks();
+  const p = cubeAt(0);
+  p.scene_id = 'full-after-incremental';
+  p.cubes.push({ ...p.cubes[0], id: 'other-cube' });
+  applier.apply(p);
+  applier.apply({ ...p, bones: [], cubes: [{ ...p.cubes[0], origin: [2,2,2] }], deleted: [] });
+  applier.apply({ ...p, cubes: [] });
+  assert.equal(cubes.size, 0, 'full delete must include untouched cubes from before incremental');
+});
+
+test('animation sync includes animations in both undo snapshots', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart(); resetAnimMocks();
+  const initial = Undo.initEdit, finish = Undo.finishEdit;
+  const snapshots = [];
+  Undo.initEdit = aspects => snapshots.push(aspects);
+  Undo.finishEdit = (_name, aspects) => snapshots.push(aspects);
+  try {
+    const p = cubeAt(0);
+    p.scene_id = 'animation-undo';
+    p.animations = [{ id: 'undo-anim', name: 'Walk', length: 1, loop: 'once', fps: 24, bones: {} }];
+    assert.equal(applier.apply(p).ok, true);
+    assert.equal(snapshots[0].animations.length, 0);
+    assert.equal(snapshots[1].animations.length, 1);
+  } finally {
+    Undo.initEdit = initial; Undo.finishEdit = finish;
+  }
+});
+
+test('reload: same imported IDs in a new Blender scene reuse current project nodes', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart(); resetAnimMocks();
+  const p = cubeAt(0); p.scene_id = 'before-reimport';
+  p.animations = [{ id: 'stable-anim', name: 'Walk', length: 1, loop: 'once', fps: 24, bones: {} }];
+  applier.apply(p);
+  const cube = [...cubes.values()][0];
+  simulatePluginRestart();
+  assert.equal(applier.apply({ ...p, scene_id: 'after-reimport' }).ok, true);
+  assert.equal(cubes.size, 1);
+  assert.equal([...cubes.values()][0], cube);
+  assert.equal(animations.size, 1);
+});
+
+test('reload: incremental persistence retains untouched object bindings', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart(); resetAnimMocks();
+  const p = cubeAt(0); p.scene_id = 'partial-persistence';
+  p.cubes.push({ ...p.cubes[0], id: 'untouched' });
+  applier.apply(p);
+  simulatePluginRestart();
+  applier.apply({ ...p, bones: [], cubes: [p.cubes[0]], deleted: [] });
+  simulatePluginRestart();
+  applier.apply(p);
+  assert.equal(cubes.size, 2);
+});
+
+
+test('incremental scene change never removes geometry omitted from the message', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart(); resetAnimMocks();
+  const p = cubeAt(0); p.scene_id = 'scene-before';
+  applier.apply(p);
+  const cube = [...cubes.values()][0];
+  applier.apply({ ...p, scene_id: 'scene-after', bones: [], cubes: [], deleted: [],
+    animations: [{ id: 'new-anim', name: 'Walk', length: 1, loop: 'once', fps: 24, bones: {} }] });
+  assert.equal(cubes.size, 1);
+  assert.equal([...cubes.values()][0], cube);
 });

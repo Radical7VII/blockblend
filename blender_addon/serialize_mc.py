@@ -1,28 +1,12 @@
-"""mcblend 场景 → SyncPayload（BL→BB 推送，阶段 2 几何 + 阶段 3 动画）。
+"""导入的 armature/cube → Blockbench 几何与动画快照。
 
-mcblend 场景：armature 骨骼 + cube 挂 BONE parent（keep-transform + 不翻 X
-[x,z,y]/16）。序列化**从 Blender 当前状态反推** BB 值（编辑检测）——不再只读
-jsonimport 存的原始 BB 值（blockblend_bb / blockblend_bb_bones），否则用户在
-Blender 移动/旋转/缩放后 payload 不变、BB 无反应（2026-08-21 修）。
+骨骼沿父链还原未旋转模型 pivot；cube 使用 bone rest pivot、parent inverse
+和固定尾长补偿。旋转映射 XZY → BB，几何来自当前网格与对象变换。
+统一骨架缩放烘焙进几何，整体位置/旋转由合成父组表示。
 
-反推数学（与 jsonimport 构建互逆，见 CLAUDE.md「坐标系」）：
-- cube.pivot（相对 bone 的 BB 内部坐标）= (−loc.x·16, loc.z·16, loc.y·16)，
-  loc = obj.location（BONE 空间，BL 坐标）。
-- cube.rotation（BB 内部，度）= (−deg(E.x), deg(E.z), deg(E.y))，
-  E = obj.rotation_euler（'XZY' 序，弧度；jsonimport 建对象已设 rotation_mode）。
-- cube.size = 8 顶点范围 × 16 − 2·inflate（swap 回内部序），符号沿用存值
-  （负 size = 镜像）；cube.origin = pivot + 盒中心(模型坐标) − size/2。
-- bone.pivot（BB 内部绝对）= (−head.x·16, head.z·16, head.y·16)，
-  head = bone.head_local（object mode 读 rest）。bone.rotation 从
-  matrix_local 的旋转（'XZY' 欧拉）反推。
-
-无存值的用户自建对象不参与同步（同前）；存值兜底：inflate/uv/texture/
-texture_size（阶段 2 不做 UV/材质编辑检测）；visibility 从当前状态反推（2026-09-03），rotation_mode 非
-'XZY' 或矩阵不可解（万向锁）时 rotation 回退存值。bone/cube id 优先用
-jsonimport 存的 payload id（与 BB 端一致，增量引用命中），缺省按对象名
-sha1 生成。动画（阶段 3，2026-08-23 F3）：pose bone 通道 → keyframe delta
-（_serialize_pose_animations，frame_set 采样，见 CLAUDE.md「mcblend pose bone
-动画反推」）。
+保留导入 UV/材质元数据；当前仍不导出 Blender UV/材质编辑。
+动画按相对 rest 的局部变换导出，必要时按场景帧率采样。
+具体约定与实测边界见 docs/specs/2026-09-12-confirm-sync-audit.md。
 """
 import hashlib
 import math
@@ -47,7 +31,10 @@ def _stable_id(name: str, prefix: str) -> str:
 def _scene_id(scene: Any) -> str:
     name = getattr(scene, "name", "untitled")
     bid = getattr(scene, "blockblend_id", "") or ""
-    return bid or name
+    if bid:
+        return bid
+    from .serializer import _scene_id as stable_scene_id
+    return stable_scene_id(scene, name)
 
 
 def _as_dict(v: Any) -> Any:
@@ -65,6 +52,43 @@ def _as_dict(v: Any) -> Any:
         return dict(v)
     except Exception:
         return v
+
+
+def _sync_bone_identity(arm, stored):
+    """Persist identity on bones so rename/duplicate/add keeps valid references."""
+    if not hasattr(arm, "__setitem__"):
+        return stored  # read-only/offline fixtures
+    by_id = {v.get("id"): v for v in stored.values() if isinstance(v, dict)}
+    result, seen = {}, set()
+    for b in _bones_of(arm):
+        bid = b.get("blockblend_id")
+        metadata = dict(by_id.get(bid) or stored.get(b.name) or {})
+        bid = bid or metadata.get("id") or "b" + uuid.uuid4().hex
+        if bid in seen:
+            bid = "b" + uuid.uuid4().hex
+        seen.add(bid)
+        if b.get("blockblend_id") != bid:
+            b["blockblend_id"] = bid
+        metadata["id"] = bid
+        result[b.name] = metadata
+    if result != stored:
+        arm["blockblend_bb_bones"] = result
+    return result
+
+
+def _dedupe_cube_identity(objects, arm):
+    seen = set()
+    for o in objects:
+        if getattr(o, "type", None) != 'MESH' or getattr(o, "parent", None) != arm:
+            continue
+        metadata = _as_dict(o.get("blockblend_bb"))
+        if not metadata:
+            continue
+        bid = metadata.get("id")
+        if not bid or bid in seen:
+            metadata = dict(metadata, id="c" + uuid.uuid4().hex)
+            o["blockblend_bb"] = metadata
+        seen.add(metadata["id"])
 
 
 def _empty_payload(scene: Any, scale: float) -> Dict[str, Any]:
@@ -248,6 +272,7 @@ def _rest_cache_key_of(arm: Any, stored_bones: Dict[str, Any],
             h = getattr(b, "head", None)
         parts.append((
             getattr(b, "name", ""),
+            getattr(getattr(b, "parent", None), "name", None),
             sv.get("id") if sv else None,
             tuple(float(x) for x in (sv.get("pivot") or [0.0, 0.0, 0.0]))
             if sv else None,
@@ -339,10 +364,21 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
     # 是父空间位移（见 _pose_position_delta，2026-08-23 修：绝对差在父旋转时
     # 把父旋转造成的世界位移当子自身移动 → 子 cube 飘移）。
     rest_pivot_local: Dict[str, List[float]] = {}
+    ordered = []
+    visited = set()
+    def visit(b):
+        if b.name in visited:
+            return
+        visited.add(b.name)
+        if b.parent is not None:
+            visit(b.parent)
+        ordered.append(b)
     for b in bones_source:
+        visit(b)
+    for b in ordered:
         sv = _as_dict(stored_bones.get(b.name))
         if not sv:
-            continue  # 用户自建骨骼（无存值）不参与同步
+            continue
         pivot = [float(x) for x in (sv.get("pivot") or [0.0, 0.0, 0.0])]
         rotation = [float(x) for x in (sv.get("rotation") or [0.0, 0.0, 0.0])]
         # 编辑检测：rest bone 位置/方向（object mode 读 head_local/matrix_local；
@@ -367,8 +403,12 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
                 rotation = _rotation_from_euler_xzy(e)
             # 父空间 rest head = rel（父逆后）的平移列。matrix_local 是
             # armature 空间（平移列 = head_local 绝对），必须父逆才是父空间。
-            rest_pivot_local[b.name] = _pivot_from_bl(
-                (rel[0][3], rel[1][3], rel[2][3]), centered_grid)
+            local_head = (rel[0][3], rel[1][3], rel[2][3])
+            rest_pivot_local[b.name] = _pivot_from_bl(local_head, centered_grid)
+            if b.parent is not None and b.parent.name in rest_pivot:
+                offset = _pivot_from_bl(local_head, True)
+                pivot = [rest_pivot[b.parent.name][i] + offset[i]
+                         for i in range(3)]
         except Exception:
             pass
         rest_pivot_local.setdefault(b.name, pivot)
@@ -805,6 +845,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
     def sample_one(cand: Any, allow_empty: bool):
         bone_frames: Dict[Tuple[str, str], set] = {}
         interp_at: Dict[Tuple[str, str, float], str] = {}
+        baked = set()
         for fc in _anim_fcurves(cand, arm):
             m = _pose_dp_re.match(getattr(fc, "data_path", ""))
             if not m:
@@ -813,7 +854,15 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             if bname not in bone_id_by_name:
                 continue  # 用户自建/未同步 bone 的通道不参与
             chan = _pose_channel_map[m.group(2)]
-            for kp in getattr(fc, "keyframe_points", []):
+            points = list(getattr(fc, "keyframe_points", []))
+            if (m.group(2) in ('rotation_quaternion', 'rotation_axis_angle')
+                    or any(getattr(k, 'interpolation', 'LINEAR') not in ('LINEAR', 'CONSTANT')
+                           for k in points)
+                    or (chan == 'rotation' and any(
+                        abs(float(b.co[1]) - float(a.co[1])) > math.pi
+                        for a, b in zip(points, points[1:])))):
+                baked.add((bname, chan))
+            for kp in points:
                 f = float(kp.co[0])
                 bone_frames.setdefault((bname, chan), set()).add(f)
                 interp_at[(bname, chan, f)] = getattr(kp, "interpolation",
@@ -840,12 +889,25 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 "bones": {},
                 **extra,
             }
+        # BB cannot represent Blender Bezier handles or quaternion interpolation.
+        # Bake those channels at scene-frame resolution, preserving subframe keys.
+        for key in baked:
+            frames = bone_frames.get(key)
+            if frames:
+                frames.update(range(math.ceil(min(frames)), math.floor(max(frames)) + 1))
+                for f in frames:
+                    interp_at[(*key, f)] = 'LINEAR'
         frames_all = sorted({f for fs in bone_frames.values() for f in fs})
         per_bone: Dict[Tuple[str, str], Dict[float, List[float]]] = {}
         original_frame = getattr(scene, "frame_current", 1)
+        original_subframe = getattr(scene, "frame_subframe", 0.0)
         try:
             for f in frames_all:
-                scene.frame_set(int(f))
+                whole = math.floor(f)
+                if f == whole:
+                    scene.frame_set(whole)
+                else:
+                    scene.frame_set(whole, subframe=f - whole)
                 try:
                     import bpy
                     vl = getattr(bpy.context, "view_layer", None)
@@ -870,9 +932,17 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                                                    centered_grid)
                     else:
                         val = _pose_scale_delta(pb)
-                    per_bone.setdefault((bname, chan), {})[f] = val
+                    values = per_bone.setdefault((bname, chan), {})
+                    if chan == 'rotation' and (bname, chan) in baked and values:
+                        previous = next(reversed(values.values()))
+                        delta = rotation_delta_near(val, previous)
+                        val = [previous[i] + delta[i] for i in range(3)]
+                    values[f] = val
         finally:
-            scene.frame_set(original_frame)
+            if original_subframe:
+                scene.frame_set(original_frame, subframe=original_subframe)
+            else:
+                scene.frame_set(original_frame)
         bones_out: Dict[str, Any] = {}
         for bname in sorted({k[0] for k in bone_frames} | expr_bones):
             if bname not in bone_id_by_name:
@@ -929,6 +999,32 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             **extra,
         }
 
+    pose_state = []
+    for pb in getattr(getattr(arm, "pose", None), "bones", ()) or ():
+        matrix = getattr(pb, "matrix_basis", None)
+        if matrix is not None:
+            channels = {name: tuple(getattr(pb, name)) for name in (
+                'location', 'rotation_euler', 'rotation_quaternion', 'rotation_axis_angle', 'scale')}
+            pose_state.append((pb, matrix.copy(), channels))
+    original_slot = getattr(ad, "action_slot", None) if ad is not None else None
+    def reset_pose():
+        for pb, matrix, _channels in pose_state:
+            identity = matrix.copy()
+            identity.identity()
+            pb.matrix_basis = identity
+    def restore_pose():
+        if ad is not None and original_slot is not None:
+            ad.action_slot = original_slot
+        for pb, matrix, channels in pose_state:
+            pb.matrix_basis = matrix
+            for name, value in channels.items():
+                setattr(pb, name, value)
+        try:
+            import bpy
+            bpy.context.view_layer.update()
+        except (ImportError, AttributeError):
+            pass
+
     # 单条（只有 active 且带内容）走原懒缓存：指纹不变跳过重采样。
     # 注册表场景没有 active 单条(注册表在 → 至少按 entries 走整库)；
     single_content = (not registry_arm and len(pairs) == 1
@@ -948,11 +1044,13 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         try:
             if ad is not None:
                 ad.action = active
+            reset_pose()
             e = sample_one(active, allow_empty=(managed_active or not _is_bb_origin(active)))
             anims = [e] if e is not None else []
         finally:
             if ad is not None:
                 ad.action = orig
+            restore_pose()
         result = (anims, ignored_mesh)
         _anim_last_binding, _anim_last_result = binding, result
         return result
@@ -972,14 +1070,62 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             else:
                 allow_empty = ((managed_active and cand is active)
                                or not _is_bb_origin(cand))
+            reset_pose()
             e = sample_one(cand, allow_empty)
             if e is not None:
                 out.append(e)
     finally:
         if ad is not None:
             ad.action = orig
+        restore_pose()
     _anim_last_binding, _anim_last_result = None, None
     return (out, ignored_mesh)
+
+
+def _apply_rig_transform(payload, arm, centered_grid):
+    """Represent object-mode rig transforms as a parent group and baked uniform scale."""
+    matrix = getattr(arm, "matrix_world", None)
+    if matrix is None:
+        return
+    location, rotation, scale = matrix.decompose()
+    if (max(abs(float(v)) for v in location) < 1e-7
+            and abs(float(rotation.angle)) < 1e-7
+            and max(abs(float(v)-1) for v in scale) < 1e-7):
+        return
+    if min(scale) <= 0 or max(scale) - min(scale) > 1e-6:
+        raise ValueError("骨架对象的非均匀/负缩放无法无损表示为 Blockbench 骨骼；请先应用缩放")
+    factor = float(scale[0])
+    translation = _pivot_from_bl(location, True)
+    anchor = [0.0, 0.0, 0.0] if centered_grid else [8.0, 0.0, 8.0]
+    def point(v):
+        return [anchor[i] + (v[i]-anchor[i])*factor + translation[i] for i in range(3)]
+    rid = arm.get("blockblend_rig_id")
+    if not rid:
+        rid = "rig_" + uuid.uuid4().hex
+        arm["blockblend_rig_id"] = rid
+    for bone in payload["bones"]:
+        if bone['id'] == BB_ROOT:
+            continue
+        bone['pivot'] = point(bone['pivot'])
+        if bone.get('parent') in (None, BB_ROOT):
+            bone['parent'] = rid
+    for cube in payload['cubes']:
+        cube['pivot'] = point(cube['pivot'])
+        cube['origin'] = point(cube['origin'])
+        cube['size'] = [v*factor for v in cube['size']]
+        cube['inflate'] *= factor
+    payload['bones'].insert(1, dict(id=rid, name=arm.name, parent=BB_ROOT,
+        pivot=[anchor[i]+translation[i] for i in range(3)],
+        rotation=_rotation_from_euler_xzy(rotation.to_euler('XZY'))))
+    if factor != 1.0:
+        import copy
+        payload['animations'] = copy.deepcopy(payload['animations'])
+        for animation in payload['animations']:
+            for channels in animation['bones'].values():
+                for key in channels.get('position', []):
+                    for side in ('value', 'post'):
+                        if side in key:
+                            key[side] = [v*factor for v in key[side]]
 
 
 def serialize_mc_scene(scene: Any, scale: float = 16.0,
@@ -999,9 +1145,14 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         objects = getattr(scene, "objects", [])
     armatures = [o for o in objects if getattr(o, "type", None) == 'ARMATURE']
     if not armatures:
-        return _empty_payload(scene, scale)
-    arm = armatures[0]
+        empty = _empty_payload(scene, scale)
+        return (empty, 0) if return_ignored else empty
+    managed = [o for o in armatures if o.get("blockblend_bb_bones") is not None]
+    arm = managed[0] if managed else armatures[0]
     stored_bones = _as_dict(arm.get("blockblend_bb_bones")) or {}
+    if managed:
+        stored_bones = _sync_bone_identity(arm, stored_bones)
+        _dedupe_cube_identity(objects, arm)
     # F2.6（2026-08-23）：角点原点工程（Java）标记——jsonimport 建 armature
     # 时写入（centered_grid=false，坐标已 X/Z −8 居中）。缺失 = 居中工程
     #（Bedrock 等），不偏移（旧行为）。
@@ -1025,8 +1176,8 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
             # 2026-08-21「所有 bone 到最顶层」）。与 cube.bone 同规则。
             "parent": (bone_id_by_name.get(b.parent.name, BB_ROOT)
                        if b.parent else BB_ROOT),
-            "pivot": rest_pivot[b.name],
-            "rotation": rest_rot[b.name],
+            "pivot": list(rest_pivot[b.name]),
+            "rotation": list(rest_rot[b.name]),
         })
 
     cubes: List[Dict[str, Any]] = []
@@ -1034,10 +1185,16 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         if getattr(o, "type", None) != 'MESH':
             continue
         if getattr(o, "parent_type", None) != 'BONE':
-            continue  # 只处理 mcblend 导入的 cube
+            continue
+        if getattr(o, "parent", arm) is not arm:
+            continue  # do not attach another rig's cubes to this rig
         sv = _as_dict(o.get("blockblend_bb"))
         if not sv:
             continue
+        if getattr(o, "mode", None) == 'EDIT':
+            # The edit BMesh is not written to Mesh.vertices until explicitly flushed.
+            o.update_from_editmode()
+            clear_size_cache()
         # 编辑检测：pivot 从 obj.location 反推（BONE 空间，相对 bone head）。
         # jsonimport 的 keep-transform + 校正（_P_CORRECT 直接改 BONE 空间
         # location 减 0.3，2026-08-23 起；旧实现世界平移 head−tail 在带 X/Z
@@ -1050,6 +1207,14 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         loc = tuple(float(x) for x in o.location)
         pivot = _pivot_from_bl(
             (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2]), centered_grid)
+        parent_name = getattr(o, "parent_bone", "")
+        inverse = getattr(o, "matrix_parent_inverse", None)
+        if inverse is not None and parent_name in rest_pivot:
+            local = (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2], 1.0)
+            relative = [sum(float(inverse[i][j]) * local[j] for j in range(4))
+                        for i in range(3)]
+            offset = _pivot_from_bl(relative, True)
+            pivot = [rest_pivot[parent_name][i] + offset[i] for i in range(3)]
         size_sign = [1 if float(x) >= 0 else -1
                      for x in (sv.get("size") or [0.0, 0.0, 0.0])]
         inflate = float(sv.get("inflate") or 0.0)
@@ -1099,9 +1264,16 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
                 rotation = _rotation_from_euler_xzy(o.rotation_euler)
             except Exception:
                 pass
+        elif getattr(o, "matrix_basis", None) is not None:
+            euler = _mat_to_euler_xzy(o.matrix_basis)
+            if euler is not None:
+                rotation = _rotation_from_euler_xzy(euler)
         uv: Optional[Dict[str, Any]] = None
         raw_uv = sv.get("uv")
-        if isinstance(raw_uv, dict) and raw_uv:
+        raw_faces = sv.get("uv_faces")
+        if isinstance(raw_faces, dict):
+            uv = raw_faces
+        elif isinstance(raw_uv, dict) and raw_uv:
             uv = {}
             for side, rect in raw_uv.items():
                 uv[side] = {"uv": [float(x) for x in rect], "rotation": 0}
@@ -1130,6 +1302,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         "scene_id": _scene_id(scene), "scale": float(scale),
         "bones": bones, "cubes": cubes, "animations": animations,
     }
+    _apply_rig_transform(payload, arm, centered_grid)
     if return_ignored:
         return payload, ignored_mesh
     return payload

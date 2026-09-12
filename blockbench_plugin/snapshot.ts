@@ -1,6 +1,6 @@
 /// <reference types="blockbench-types" />
 import { applier } from './applier.ts';
-import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, BoneChannel, KeyframePayload } from './types.ts';
+import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, BoneChannel, KeyframePayload, TexturePayload } from './types.ts';
 import { fnv1a } from './diff.ts';
 import { dbg, fmt, maxCubes } from './log.ts';
 
@@ -166,10 +166,10 @@ export function objectFingerprints(): Map<string, string> {
           // height 进 payload（BL 端材质名 + texture_size），uuid 不变但
           // name/尺寸变时若不进指纹，增量同步漏推 → BL 端材质名/尺寸不更新
           //（2026-08-07 修）。找不到纹理（uuid 无匹配）时回退 uuid 本身。
-          const texRef = typeof c.texture === 'string' ? c.texture
-            : (c.texture && typeof c.texture === 'object'
-              ? String((c.texture as Texture).uuid ?? '') : '');
-          const texMeta = resolveTexture(c.texture, c.faces);
+          const texRef = typeof (c as Cube & { texture?: string | Texture }).texture === 'string' ? (c as Cube & { texture?: string | Texture }).texture
+            : ((c as Cube & { texture?: string | Texture }).texture && typeof (c as Cube & { texture?: string | Texture }).texture === 'object'
+              ? String(((c as Cube & { texture?: string | Texture }).texture as Texture).uuid ?? '') : '');
+          const texMeta = resolveTexture((c as Cube & { texture?: string | Texture }).texture, c.faces);
           const texSig = texMeta
             ? `${texMeta.name}:${texMeta.width}x${texMeta.height}`
             : (texRef ? `u:${texRef}` : '');
@@ -191,7 +191,7 @@ export function objectFingerprints(): Map<string, string> {
           // 就检测不到「有变化」，增量同步直接漏推（与 BL 端 _uv_sig 对称）。
           out.set(`c:${id}`, fnv1a(
             `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${texSig}:${facesSig}:${c.visibility !== false}:${(c as Cube).mirror_uv === true}:${parentBoneId}`));
-          if ((c as Cube).children?.length) walk((c as Cube).children, parentBoneId);
+          if ((c as Cube).children?.length) walk((c as Cube).children ?? [], parentBoneId);
         }
       }
     };
@@ -431,7 +431,7 @@ function serializeAll(filter?: {
           continue;
         }
         cubeCount++;
-        const tex = resolveTexture(c.texture, c.faces);
+        const tex = resolveTexture((c as Cube & { texture?: string | Texture }).texture, c.faces);
         let uv: CubePayload['uv'] = null;
         // 六面 UV 与纹理解耦：无论有无纹理都发启用面的显式 UV——与 .bbmodel
         // 路径一致（bbmodel 文件显式存 face.uv，无纹理 cube 也带 UV；loader
