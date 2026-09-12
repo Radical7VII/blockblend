@@ -676,7 +676,9 @@ def _on_frame_poll():
     actions = tuple((a.name, bool(getattr(a, 'use_frame_range', False)),
                      float(getattr(a, 'frame_start', 0)), float(getattr(a, 'frame_end', 0)))
                     for a in getattr(bpy.data, 'actions', ()))
-    sig = (id(scene), getattr(render, 'fps', 24), getattr(render, 'fps_base', 1), actions)
+    bindings = tuple((o.name, getattr(getattr(getattr(o, 'animation_data', None), 'action', None), 'name', None))
+                     for o in getattr(scene, 'objects', ()) if getattr(o, 'type', None)=='ARMATURE')
+    sig = (id(scene), getattr(render, 'fps', 24), getattr(render, 'fps_base', 1), actions, bindings)
     had_range = _last_frame_range is not None and _last_frame_range[0] == id(scene)
     changed = _frame_range_changed(scene) and had_range
     if (_last_length_sig is not None and _last_length_sig[0] == id(scene)

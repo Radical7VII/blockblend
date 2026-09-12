@@ -9,9 +9,11 @@ bl_info = {
 }
 
 def register():
-    from . import props, watcher, ui, errors
+    from . import props, watcher, ui, errors, molang_preview, molang_ui
     props.register()
+    molang_preview.register()
     ui.register()
+    molang_ui.register()
     watcher.register()
     # 2026-08-18：BB→BL 改为手动（点「同步到 Blender」拉取 GET /snapshot），
     # 不再自动接收 BB 推送 → 不启动 receiver。receiver.py 保留（潜在复用），
@@ -20,8 +22,10 @@ def register():
 
 
 def unregister():
-    from . import props, watcher, ui, errors
+    from . import props, watcher, ui, errors, molang_preview, molang_ui
     watcher.unregister()
+    molang_ui.unregister()
     ui.unregister()
+    molang_preview.unregister()
     props.unregister()
     errors.uninstall()

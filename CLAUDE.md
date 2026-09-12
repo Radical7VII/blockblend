@@ -10,6 +10,8 @@ Blender → Blockbench 编辑确认后同步几何与动画。Blender add-on（P
 
 嵌套骨骼 pivot 沿父链还原未旋转模型坐标；cube pivot 结合 rest pivot 和 parent inverse。父骨骼变更时增量必须包含受影响后代。导入骨骼有稳定 `blockblend_id`；重命名保留、复制分配新 ID。整副骨架变换使用合成父组和统一缩放烘焙，非均匀/负缩放明确报错。非 XZY cube 从 matrix_basis 转换，不读旧旋转兜底。动画采样保留子帧、action slot 和姿势；非零 rest 动画导入先消除 rest 旋转；Bezier/四元数/多圈 Euler 按帧采样，不能当作无损 Bezier 曲线互转。
 
+面板主流程（2026-09-12）：无模型时「导入模型与动画」一次载入；有模型时显示自动同步状态和单个暂停/开始按钮。动画区不再重复展示导入入口；仅导入动画、完整推送、另导入模型及文件/网格工具放在默认折叠的 `BlockBlendMorePanel`。另导入保持新增对象语义，不能称为刷新/替换。
+
 ## 硬边界（违反就是 bug）
 
 ### 线程与生命周期
@@ -173,3 +175,8 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 一期：BL→BB 实时几何同步。二期：Empty 动画同步。三期：反向同步（拉取合并）。四期：双向同步 v2（2026-08-18 起调整为单向实时 + 手动反向）。
 原生功能迁移（UV/inflate/可见性）与导入分块的验证记录见 README「验证状态」对应日期段。
 未做：mesh 岛分解、冲突提示、NLA 多轨道、多会话。
+
+
+### Blender 原生 Action 工作流
+
+`animlib.reconcile_native_actions` 在 serialize_mc 的动作库读取前跟随原生新建/复制/改名；必须先解析已登记 ID 的所有者，再为激活的副本分配新 ID（Blender copy 会连同自定义属性复制）。名称从真实 Action 回写 entry，不能让旧 entry 名称重新覆盖用户改名。空模型导入也建立空注册表，首个原生空 Action 可直接登记。轮询签名包含 armature 当前 Action 绑定，沿确认门控请求同步。解除关联不是删除；显式同步动画删除入口在更多操作。面板不再重复提供新建/复制/改名按钮；动画区使用原生 UIList，单击切换、双击 Action 名称原地改名，名称直接绑定 Action.name，沿原生改名同步链路处理。

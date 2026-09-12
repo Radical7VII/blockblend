@@ -854,6 +854,12 @@ class GeometryImport:
         action 按 payload 序登记进 arm 注册表,顺序=BB 展示序,BL 已有轨
         (blender origin,全量导入不清)排在其后。
         """
+        if not self.animations:
+            arm = getattr(self, "armature", None)
+            if arm is not None:
+                from . import animlib
+                if not animlib.has_registry(arm):
+                    animlib.store(arm, [])
         if self.animations:
             arm = getattr(self, "armature", None)
             _anim_cleanup(self.scene, self._bpy.data, self.animations,

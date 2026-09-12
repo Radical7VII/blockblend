@@ -743,6 +743,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
     pairs = []  # [(entry|None, action)]
     meta = {}   # id(action) -> entry
     if registry_arm:
+        _al.reconcile_native_actions(_b.data, arm, scene)
+        managed_active = active is not None and is_managed(active)
         seen = set()
         for e in _al.entries(arm):
             a = _al.entry_action(_b.data, e)
@@ -1297,9 +1299,11 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         })
 
     # 动画（阶段 3）：pose bone 通道 → keyframe delta（F3，2026-08-23）
-    animations, ignored_mesh = _serialize_pose_animations(
-        scene, arm, scale, anim_dirty,
-        bone_id_by_name, rest_rot, rest_pivot_local, centered_grid)
+    from . import molang_preview
+    with molang_preview.pause():
+        animations, ignored_mesh = _serialize_pose_animations(
+            scene, arm, scale, anim_dirty,
+            bone_id_by_name, rest_rot, rest_pivot_local, centered_grid)
 
     payload = {
         "protocol": "blockblend", "version": 3, "source": "blender",

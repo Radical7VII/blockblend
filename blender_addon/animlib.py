@@ -789,3 +789,38 @@ def capture_current_scene_range(scene: Any) -> None:
         if entry is not None:
             entry.update(frame_start=fs, frame_end=fe)
             store(arm, [entry if e['id']==entry['id'] else e for e in entries(arm)])
+
+
+def reconcile_native_actions(bpy_data: Any, arm: Any, scene: Any) -> None:
+    """Follow native Action creation/copy/rename on a managed rig.
+
+    Existing entries retain their IDs. An assigned copy may carry the source ID,
+    so resolve the existing owner before adopting the copy with a fresh ID.
+    Unlinking an Action is not deletion of the animation library entry.
+    """
+    if not has_registry(arm):
+        return
+    original = entries(arm)
+    updated = []
+    owners = {}
+    for entry in original:
+        action = entry_action(bpy_data, entry)
+        if action is not None:
+            owners[entry['id']] = action
+            entry = dict(entry, name=action.name, action=action.name)
+        updated.append(entry)
+    if updated != original:
+        store(arm, updated)
+    ad = getattr(arm, 'animation_data', None)
+    active = getattr(ad, 'action', None) if ad is not None else None
+    if active is None or any(a is active for a in owners.values()):
+        return
+    inherited_id = str(_g(active, 'blockblend_id') or '')
+    source = next((e for e in updated if e['id']==inherited_id), None)
+    aid = new_animation_id() if inherited_id in owners else inherited_id or new_animation_id()
+    fs, fe = stored_frames(active)
+    add_entry(bpy_data, arm, action=active, name=active.name, anim_id=aid,
+              origin='blender', loop=_g(active, 'blockblend_loop', 'once') or 'once',
+              frame_start=fs if fs is not None else int(scene.frame_start),
+              frame_end=fe if fe is not None else int(scene.frame_end),
+              extra=source)

@@ -204,65 +204,77 @@ class BlockBlendPanel(bpy.types.Panel):
         layout = self.layout
         scene = context.scene
 
-        # 控制：开启 / 停止（核心同步开关 = 编辑完成增量推送 + 插帧自动推）。
-        # 实时附加项（模式跟随）是实验性，默认关，在偏好设置开；可见性同步是核心。
+        arm = _mcblend_arm(scene)
+        if arm is None:
+            layout.label(text="先在 Blockbench 打开模型")
+            col = layout.column(align=True)
+            col.scale_y = 1.4
+            col.operator("blockblend.pull", text="导入模型与动画", icon='IMPORT')
+            layout.label(text="导入后，确认编辑即可自动同步", icon='INFO')
+            if scene.blockblend_last_error:
+                layout.label(text=scene.blockblend_last_error, icon='ERROR')
+            return
+
         row = layout.row(align=True)
-        row.operator("blockblend.start", text="开启", icon='PLAY')
-        sub = row.row(align=True)
-        sub.enabled = scene.blockblend_enabled
-        sub.operator("blockblend.stop", text="停止", icon='CANCEL')
-
-        # 手动同步方向对：拉取（BB→BL，mcblend 式导入）与
-        # 全量推送（BL→BB，不等防抖、不依赖核心同步开关）
-        row = layout.row(align=True)
-        row.operator("blockblend.pull", text="同步到 Blender", icon='IMPORT')
-        row.operator("blockblend.push", text="推送到 Blockbench", icon='EXPORT')
-
-        # 模式跟随（2026-09-06 起常开）：Pose Mode ↔ Blockbench 动画模式
-        box = layout.box()
-        box.label(text="模式跟随: Pose Mode ↔ Blockbench 动画模式", icon='PLAY')
-        box.label(text="核心: 编辑完成增量推送 + 插帧自动推动画 + 可见性同步",
-                  icon='KEYFRAME')
-
-        # 离线导入（.bbmodel / Bedrock geometry json）在 File > Import 菜单
-        #（2026-08-23 起不再占面板按钮，见 menu_func_import）
-
-        # 状态框：状态 + 错误，错误 tooltip 全量
-        box = layout.box()
-        icon = 'LINKED' if scene.blockblend_status == "已连接" else 'UNLINKED'
-        box.label(text=f"状态: {scene.blockblend_status}", icon=icon)
-        # 接收端启动失败（端口被占）：BB→BL 推送静默失效，必须在面板明示
-        try:
-            from . import receiver
-            if receiver.start_error:
-                box.label(text=receiver.start_error, icon='ERROR')
-        except Exception:
-            pass
+        row.label(text="确认后自动同步" if scene.blockblend_enabled else "自动同步已暂停",
+                  icon='LINKED' if scene.blockblend_enabled else 'PAUSE')
+        if scene.blockblend_enabled:
+            row.operator("blockblend.stop", text="暂停", icon='PAUSE')
+        else:
+            row.operator("blockblend.start", text="开始同步", icon='PLAY')
+        layout.label(text=f"模型：{arm.name}", icon='ARMATURE_DATA')
         if scene.blockblend_last_error:
-            # Blender label 无 tooltip 参数（报错重灾区）；错误串来自 client.py 均较短，完整显示
-            box.label(text=scene.blockblend_last_error, icon='ERROR')
+            box = layout.box()
+            box.alert = True
+            box.label(text="同步失败，等待重试", icon='ERROR')
+            box.label(text=scene.blockblend_last_error)
+        elif scene.blockblend_last_sync:
+            layout.label(text=f"上次同步 {scene.blockblend_last_sync}", icon='CHECKMARK')
         if scene.blockblend_anim_warning:
-            box.label(text=scene.blockblend_anim_warning, icon='INFO')
-        if scene.blockblend_last_sync:
-            box.label(text=f"上次同步: {scene.blockblend_last_sync}")
-
-        # 工具行：吸附像素网格（把位置/尺寸对齐到 Bedrock 像素，消除小数尺寸）。
-        # 2026-08-22 移除「检查模型」（像素不对齐是正常现象，其余提示价值低）。
-        row = layout.row(align=True)
-        row.operator("blockblend.snap_grid", text="吸附像素网格", icon='SNAP_GRID')
+            layout.label(text=scene.blockblend_anim_warning, icon='INFO')
 
         _draw_anim_box(layout, scene)
 
-        # 活动 cube 的 Bedrock 专属属性：inflate 在 Blender 里没有原生载体，
-        # 存对象自定义属性并在这里给入口——否则用户根本改不到，正向同步等于
-        # 摆设。可见性不设面板开关：直接用 Blender 原生隐藏（按 H / Outliner
-        # 眼睛 / 显示器图标），保持原生交互（用户 2026-08-16 决策）。
         obj = getattr(context, "object", None)
-        if obj is not None and getattr(obj, "type", None) == 'MESH':
+        if (obj is not None and getattr(obj, "type", None) == 'MESH'
+                and obj.get("blockblend_bb") is not None):
             box = layout.box()
-            box.label(text=f"cube 属性: {obj.name}", icon='MESH_CUBE')
-            box.operator("blockblend.set_inflate", text="设置 inflate", icon='MOD_OFFSET')
-            box.label(text=f"inflate: {float(obj.get('blockblend_inflate', 0.0)):g} px")
+            box.label(text=f"方块：{obj.name}", icon='MESH_CUBE')
+            value = float(obj.get('blockblend_inflate', 0.0))
+            box.operator("blockblend.set_inflate", text=f"外扩：{value:g} 像素", icon='MOD_OFFSET')
+
+
+class BlockBlendMorePanel(bpy.types.Panel):
+    bl_label = "更多操作"
+    bl_idname = "VIEW3D_PT_blockblend_more"
+    bl_parent_id = "VIEW3D_PT_blockblend"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "BlockBlend"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        has_model = _mcblend_arm(context.scene) is not None
+        if has_model:
+            box = layout.box()
+            box.label(text="手动对齐", icon='FILE_REFRESH')
+            box.operator("blockblend.push", text="完整推送到 Blockbench", icon='EXPORT')
+            box.operator("blockblend.anim_import", text="仅从 Blockbench 导入动画", icon='IMPORT')
+            box.label(text="同一动画会更新本地内容", icon='INFO')
+            from . import animlib
+            arm = _mcblend_arm(context.scene)
+            current = animlib.current_action(arm)
+            row = box.row()
+            row.enabled = current is not None
+            op = row.operator("blockblend.anim_delete", text="删除当前同步动画", icon='TRASH')
+            op.anim_id = str(animlib._g(current, "blockblend_id") or "") if current is not None else ""
+            box = layout.box()
+            box.operator("blockblend.pull", text="另导入一套模型与动画", icon='IMPORT')
+            box.label(text="会新增对象，不替换当前模型", icon='INFO')
+        layout.operator("blockblend.import_json", text="从文件导入模型", icon='FILE_FOLDER')
+        if has_model:
+            layout.operator("blockblend.snap_grid", text="吸附像素网格", icon='SNAP_GRID')
 
 
 class BlockBlendStartOperator(bpy.types.Operator):
@@ -299,10 +311,9 @@ class BlockBlendStopOperator(bpy.types.Operator):
 
 class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
     bl_idname = "blockblend.pull"
-    bl_label = "同步到 Blender"
-    bl_description = ("从 Blockbench 拉取快照，用 mcblend 式导入（armature 骨骼、"
-                      "不翻 X 坐标）合并进场景；拉取后保持在线，Blender 编辑"
-                      "编辑完成增量同步回 Blockbench。modal 分块导入："
+    bl_label = "导入模型与动画"
+    bl_description = ("从 Blockbench 一次导入模型、贴图和动画，并开启确认后自动同步。"
+                      "每次导入会新增一套对象，不替换已有模型。导入期间可取消："
                       "UI 不卡死，ESC 取消")
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -629,48 +640,82 @@ def _sync_now_guarded(context):
         pass
 
 
-_LOOP_TEXTS = {"once": "once", "loop": "loop", "hold": "hold"}
+_LOOP_TEXTS = {"once": "单次", "loop": "循环", "hold": "保持"}
+
+
+def _anim_list_index_get(scene):
+    from . import animlib
+    arm = _mcblend_arm(scene)
+    action = animlib.current_action(arm) if arm is not None else None
+    return bpy.data.actions.find(action.name) if action is not None else -1
+
+
+def _anim_list_index_set(scene, index):
+    from . import animlib, watcher
+    arm = _mcblend_arm(scene)
+    if arm is None or not 0 <= index < len(bpy.data.actions):
+        return
+    action = bpy.data.actions[index]
+    for entry in _anim_registry(arm):
+        if animlib.entry_action(bpy.data, entry) == action:
+            if animlib.activate(scene, arm, entry["id"]):
+                watcher._send_anim_active(str(entry["id"]))
+            return
+
+
+class BLOCKBLEND_UL_animations(bpy.types.UIList):
+    """Native list selection and double-click Action name editing."""
+
+    def filter_items(self, context, data, propname):
+        from . import animlib
+        entries = _anim_registry(_mcblend_arm(context.scene))
+        order = {}
+        for index, entry in enumerate(entries):
+            action = animlib.entry_action(bpy.data, entry)
+            if action is not None:
+                order[action.as_pointer()] = index
+        actions = getattr(data, propname)
+        flags = [self.bitflag_filter_item if a.as_pointer() in order else 0
+                 for a in actions]
+        indices = sorted(range(len(actions)),
+                         key=lambda i: order.get(actions[i].as_pointer(), len(entries) + i))
+        neworder = [0] * len(actions)
+        for position, index in enumerate(indices):
+            neworder[index] = position
+        return flags, neworder
+
+    def draw_item(self, context, layout, data, item, icon,
+                  active_data, active_propname, index):
+        from . import animlib
+        arm = _mcblend_arm(context.scene)
+        entry = next((e for e in _anim_registry(arm)
+                      if animlib.entry_action(bpy.data, e) == item), None)
+        if entry is None:
+            return
+        row = layout.row(align=True)
+        row.prop(item, "name", text="", emboss=False, icon='ACTION')
+        lp = entry.get("loop") or "once"
+        op = row.operator("blockblend.anim_loop", text=_LOOP_TEXTS.get(lp, lp))
+        op.anim_id = entry["id"]
 
 
 def _draw_anim_box(layout, scene):
-    from . import animlib
     arm = _mcblend_arm(scene)
     box = layout.box()
-    row = box.row()
-    row.label(text="动画（动作库）", icon='ACTION')
-    row.operator("blockblend.anim_import", text="从BB导入", icon='IMPORT')
-    row.operator("blockblend.anim_new", text="新建", icon='ADD')
+    box.label(text="动画", icon='ACTION')
     if arm is None:
         box.label(text="无 blockblend armature（先导入模型）", icon='INFO')
         return
     entries = _anim_registry(arm)
-    cur = animlib.current_action(arm) if arm else None
-    cur_id = animlib._g(cur, "blockblend_id") if cur is not None else None
-    if not entries:
-        box.label(text="动作库为空：新建动画（列表序=BB 顺序）", icon='INFO')
-    for e in entries:
-        aid = e["id"]
-        lp = e.get("loop") or "once"
-        iscur = aid == cur_id
-        r = box.row(align=True)
-        use = r.operator("blockblend.anim_use", text="",
-                         icon='PLAY' if iscur else 'BLANK1', depress=iscur)
-        use.anim_id = aid
-        r.label(text=(e.get("name") or "?") + ("  ●当前" if iscur else ""))
-        lop = r.operator("blockblend.anim_loop",
-                         text=_LOOP_TEXTS.get(lp, lp))
-        lop.anim_id = aid
-    crow = box.row(align=True)
-    if cur is not None:
-        crow.label(text=f"当前编辑: {cur.name}")
+    if entries:
+        box.template_list("BLOCKBLEND_UL_animations", "", bpy.data, "actions",
+                          scene, "blockblend_anim_list_index",
+                          rows=min(8, max(2, len(entries))), sort_lock=True)
     else:
-        crow.label(text="当前编辑: 无")
-    d = crow.operator("blockblend.anim_dup", text="复制当前")
-    d.anim_id = cur_id or ""
-    ren = crow.operator("blockblend.anim_rename", text="改名当前")
-    ren.anim_id = cur_id or ""
-    dele = crow.operator("blockblend.anim_delete", text="删除当前")
-    dele.anim_id = cur_id or ""
+        box.label(text="暂无动画，请在动作编辑器中新建", icon='INFO')
+    box.label(text="双击动画名称可重命名", icon='INFO')
+    box.label(text="新建、复制：使用动作编辑器", icon='ACTION')
+    box.label(text="确认后自动同步到 Blockbench", icon='INFO')
 
 
 class BlockBlendAnimUseOperator(bpy.types.Operator):
@@ -908,7 +953,7 @@ class BlockBlendAnimImportOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
-_classes = (BlockBlendStartOperator, BlockBlendStopOperator,
+_classes = (BLOCKBLEND_UL_animations, BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendPushOperator,
             BlockBlendImportJsonOperator,
             BlockBlendSnapOperator,
@@ -917,7 +962,7 @@ _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendAnimNewOperator, BlockBlendAnimDupOperator,
             BlockBlendAnimRenameOperator, BlockBlendAnimDeleteOperator,
             BlockBlendAnimImportOperator,
-            BlockBlendPanel)
+            BlockBlendPanel, BlockBlendMorePanel)
 
 
 def menu_func_import(self, context):
@@ -933,6 +978,9 @@ def menu_func_import(self, context):
 
 
 def register():
+    bpy.types.Scene.blockblend_anim_list_index = bpy.props.IntProperty(
+        get=_anim_list_index_get, set=_anim_list_index_set,
+        options={'SKIP_SAVE'})
     for c in _classes:
         bpy.utils.register_class(c)
     # File > Import 菜单挂载。Blender 对同一回调重复 append 不判重，依赖
@@ -941,6 +989,8 @@ def register():
 
 
 def unregister():
+    if hasattr(bpy.types.Scene, "blockblend_anim_list_index"):
+        del bpy.types.Scene.blockblend_anim_list_index
     try:
         bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
     except (ValueError, AttributeError):
