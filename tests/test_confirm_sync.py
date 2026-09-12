@@ -130,3 +130,20 @@ def test_manual_full_retry_does_not_collapse_to_echo_or_incremental(watcher):
     with mock.patch.object(w, '_serialize', return_value=P), mock.patch.object(w, '_start_send', return_value=True) as send:
         w._retry_callback()
     assert 'deleted' not in send.call_args.args[0]
+
+
+def test_duration_metadata_poll_uses_confirm_gate(watcher):
+    w, bpy, callbacks = watcher
+    a = SimpleNamespace(name='Walk', use_frame_range=True, frame_start=1, frame_end=25)
+    bpy.data.actions = [a]
+    bpy.context.scene.frame_start = 1
+    bpy.context.scene.frame_end = 25
+    w._on_frame_poll()
+    assert not w._dirty
+    a.frame_end = 49
+    with mock.patch.object(w, '_active_modal_edit', return_value=True):
+        w._on_frame_poll()
+    assert w._pending_edit and not w._dirty
+    assert w._anim_dirty
+    w._on_gate_poll()
+    assert w._dirty

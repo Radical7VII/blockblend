@@ -1203,3 +1203,22 @@ test('incremental scene change never removes geometry omitted from the message',
   assert.equal(cubes.size, 1);
   assert.equal([...cubes.values()][0], cube);
 });
+
+
+test('explicit animation duration can grow, shrink below keys, and become zero', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart(); resetAnimMocks();
+  const p = cubeAt(0); p.scene_id = 'animation-duration';
+  p.bones.push({ id: 'duration-bone', name: 'Bone', parent: 'bb_root', pivot: [0,0,0], rotation: [0,0,0] });
+  p.animations = [{ id: 'duration', name: 'Walk', length: 4, loop: 'once', fps: 24,
+    bones: { 'duration-bone': { rotation: [{ time: 2, value: [0,45,0], interpolation: 'linear' }], position: [], scale: [] } } }];
+  applier.apply(p);
+  const a = [...animations.values()][0];
+  a.setLength = length => { a.length = Math.max(2, length); };
+  for (const length of [6, 0.5, 0]) {
+    applier.apply({ ...p, bones: [], cubes: [], deleted: [], animations: [{ ...p.animations[0], length }] });
+    assert.equal(a.length, length);
+    assert.equal(Object.values(a.animators)[0].rotation[0].time, 2);
+    assert.equal(animations.size, 1);
+  }
+});

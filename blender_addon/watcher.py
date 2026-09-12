@@ -245,10 +245,14 @@ def _has_mesh_empty_update(depsgraph) -> bool:
 def _frame_range_changed(scene) -> bool:
     """播放范围(frame_start/end)是否与上次同步时不同。"""
     global _last_frame_range
-    cur = (getattr(scene, "frame_start", None),
+    cur = (id(scene), getattr(scene, "frame_start", None),
            getattr(scene, "frame_end", None))
     if cur != _last_frame_range:
+        previous = _last_frame_range
         _last_frame_range = cur
+        if previous is not None and previous[0] == cur[0]:
+            from .animlib import capture_current_scene_range
+            capture_current_scene_range(scene)
         return True
     return False
 
@@ -645,6 +649,9 @@ def _start_frame_poll():
     基线初始化：首次轮询记录当前帧（不触发），只响应之后的帧变化。
     """
     global _frame_poll_timer, _last_frame_seen, _last_frame_change_time
+    global _last_length_sig, _last_frame_range
+    _last_length_sig = None
+    _last_frame_range = None
     _last_frame_seen = None
     _last_frame_change_time = 0.0
     if _frame_poll_timer is not None:
@@ -656,8 +663,29 @@ def _start_frame_poll():
         _on_frame_poll, first_interval=_FRAME_POLL_INTERVAL)
 
 
+_last_length_sig = None
+
+
 def _on_frame_poll():
-    """帧轮询：不再发送 pose（同 _on_frame_change）。"""
+    """Watch animation duration metadata, never the playback cursor or pose."""
+    global _last_length_sig, _anim_dirty
+    scene = bpy.context.scene
+    if scene is None or _suspend_depth or not scene.blockblend_enabled:
+        return _FRAME_POLL_INTERVAL
+    render = getattr(scene, 'render', None)
+    actions = tuple((a.name, bool(getattr(a, 'use_frame_range', False)),
+                     float(getattr(a, 'frame_start', 0)), float(getattr(a, 'frame_end', 0)))
+                    for a in getattr(bpy.data, 'actions', ()))
+    sig = (id(scene), getattr(render, 'fps', 24), getattr(render, 'fps_base', 1), actions)
+    had_range = _last_frame_range is not None and _last_frame_range[0] == id(scene)
+    changed = _frame_range_changed(scene) and had_range
+    if (_last_length_sig is not None and _last_length_sig[0] == id(scene)
+            and sig != _last_length_sig):
+        changed = True
+    _last_length_sig = sig
+    if changed:
+        _anim_dirty = True
+        _request_sync()
     return _FRAME_POLL_INTERVAL
 
 

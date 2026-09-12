@@ -771,3 +771,21 @@ def _iter_actions_wherever():
 def activate_action(scene: Any, arm: Any, action: Any) -> None:
     """兼容旧名:legacy action 切换(无注册表时等价旧行为)。"""
     _activate_action_legacy(scene, arm, action)
+
+
+def capture_current_scene_range(scene: Any) -> None:
+    """Persist an explicitly edited scene range on its current animation only."""
+    for arm in getattr(scene, 'objects', ()):
+        if getattr(arm, 'type', None) != 'ARMATURE':
+            continue
+        entry, action = current(arm)
+        if action is None:
+            action = current_action(arm)
+        if action is None:
+            continue
+        fs, fe = int(scene.frame_start), int(scene.frame_end)
+        _s(action, 'blockblend_frame_start', fs)
+        _s(action, 'blockblend_frame_end', fe)
+        if entry is not None:
+            entry.update(frame_start=fs, frame_end=fe)
+            store(arm, [entry if e['id']==entry['id'] else e for e in entries(arm)])

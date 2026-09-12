@@ -539,6 +539,8 @@ def _anim_binding(action: Any, scene: Any, scale: float, fps: float,
             _anim_id(action),
             _anim_loop(action),
             tuple(float(x) for x in fr) if fr else None,
+            bool(getattr(action, "use_frame_range", False)),
+            getattr(action, "frame_end", None),
         ),
     )
 
@@ -830,6 +832,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         return (fs, fe)
 
     def _anim_length(action: Any) -> float:
+        if getattr(action, 'use_frame_range', False) is True:
+            return round(animation_length(float(action.frame_end), fps), 4)
         _fs, _fe = _cand_frames(action)
         fe = _fe if _fe is not None \
             else float(getattr(scene, "frame_end", 250) or 250)

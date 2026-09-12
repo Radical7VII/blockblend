@@ -652,7 +652,14 @@ class Applier {
         at.addToTimeline();
       }
     }
-    if (typeof anim.setLength === 'function' && length) anim.setLength(length);
+    if (typeof anim.setLength === 'function') anim.setLength(length);
+    // Blockbench's setter clamps to the last keyframe. Blender's explicit end
+    // can be earlier: preserve that duration without deleting authored keys.
+    anim.length = length;
+    const timeline = (globalThis as any).Timeline;
+    if (Animation.selected === anim && timeline?.vue?._data) {
+      timeline.vue._data.animation_length = length;
+    }
     // preview 放到 apply() 末尾、Canvas.updateAll 之后，避免 rest 盖住动画
   }
 
