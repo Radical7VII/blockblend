@@ -1,17 +1,20 @@
-import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, Diff } from './types.js';
+import type { SyncPayload, BonePayload, CubePayload, PolyMeshPayload, AnimationPayload, Diff } from './types.js';
 
 export interface SnapshotIndex {
   scene_id: string;
   bones: Record<string, BonePayload>;
   cubes: Record<string, CubePayload>;
+  meshes: Record<string, PolyMeshPayload>;
 }
 
 export function snapshotIndex(p: SyncPayload): SnapshotIndex {
   const bones: Record<string, BonePayload> = {};
   const cubes: Record<string, CubePayload> = {};
+  const meshes: Record<string, PolyMeshPayload> = {};
   for (const b of p.bones) bones[b.id] = b;
   for (const c of p.cubes) cubes[c.id] = c;
-  return { scene_id: p.scene_id, bones, cubes };
+  for (const m of p.meshes ?? []) meshes[m.id] = m;
+  return { scene_id: p.scene_id, bones, cubes, meshes };
 }
 
 function boneSig(b: BonePayload): string {
@@ -73,6 +76,7 @@ export function computeDiff(prevPayload: SyncPayload | null, next: SyncPayload):
       sceneChanged: true,
       bones: { added: next.bones, removed: [], updated: [] },
       cubes: { added: next.cubes, removed: [], updated: [] },
+      meshes: { added: next.meshes ?? [], removed: [], updated: [] },
       animations: { added: next.animations ?? [], removed: [], updated: [] },
     };
   }
@@ -87,6 +91,7 @@ export function computeDiff(prevPayload: SyncPayload | null, next: SyncPayload):
     sceneChanged: false,
     bones: diffSet(prev.bones, nextIdx.bones, boneSig),
     cubes: diffSet(prev.cubes, nextIdx.cubes, cubeSig),
+    meshes: diffSet(prev.meshes, nextIdx.meshes, x => JSON.stringify(x)),
     animations: anims,
   };
 }

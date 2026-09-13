@@ -100,6 +100,9 @@ def _parse_cubes(bones: List[Dict[str, Any]]) -> List[Tuple[str, Dict[str, Any]]
         bone_mirror = bool(b.get("mirror") or False)
         bone_inflate = float(b.get("inflate") or 0.0)
         for i, c in enumerate(b.get("cubes") or []):
+            if c.get("_blockblend_mesh") is not None:
+                out.append((bname, c))
+                continue
             cname = str(c.get("name") or f"{bname}.{i + 1}")
             out.append((bname, {
                 "name": cname,
@@ -156,6 +159,19 @@ def _plan_import(geometry: Dict[str, Any], with_armature: bool = True,
             "parent": b.get("parent"),
         })
     cubes = _parse_cubes(bones)
+    from .polymesh import bedrock_to_element
+    for b in bones:
+        poly = b.get("poly_mesh")
+        if not isinstance(poly, dict):
+            continue
+        element = bedrock_to_element(poly, tex_w, tex_h,
+                                     f"{b.get('name') or 'bone'}.mesh")
+        element["_blockblend_visibility"] = True
+        cubes.append((str(b.get("name") or "bone"), {
+            "name": element["name"], "id": None,
+            "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
+            "_blockblend_mesh": element,
+        }))
     bone_names = {b["name"] for b in parsed_bones}
     return {
         "tex_w": tex_w,
@@ -178,7 +194,12 @@ def _plan_import(geometry: Dict[str, Any], with_armature: bool = True,
                          and b["parent"] in bone_names],
         "keep_transform": list(range(len(cubes))) if with_armature else [],
         "centered_grid": centered_grid,
-        "stats": {"bones": len(parsed_bones), "cubes": len(cubes)},
+        "stats": {"bones": len(parsed_bones),
+                  "cubes": sum(c.get("_blockblend_mesh") is None for _, c in cubes),
+                  **({"meshes": sum(c.get("_blockblend_mesh") is not None
+                                     for _, c in cubes)}
+                     if any(c.get("_blockblend_mesh") is not None
+                            for _, c in cubes) else {})},
     }
 
 
@@ -946,6 +967,9 @@ class GeometryImport:
 
     def _do_cube(self, item: Tuple[str, Dict[str, Any]]) -> None:
         """cube → Mesh（mcblend 构建序列：UV 变换前 → set_size → pivot → translate）。"""
+        if item[1].get("_blockblend_mesh") is not None:
+            self._do_poly_mesh(item)
+            return
         bpy = self._bpy
         bname, c = item
         cname = c["name"]
@@ -1032,6 +1056,66 @@ class GeometryImport:
             except Exception:
                 pass  # 离线/异常环境（fake bpy）不崩，纹理名已在存值
         self.cube_objs.append((obj, bname, rotation))
+
+    def _do_poly_mesh(self, item: Tuple[str, Dict[str, Any]]) -> None:
+        """Blockbench Mesh → Blender 多边形对象；UV 保持 Blender 每 loop 独立。"""
+        bpy = self._bpy
+        bname, c = item
+        source = c["_blockblend_mesh"]
+        verts = source.get("vertices") or {}
+        keys = list(verts)
+        indices = {key: i for i, key in enumerate(keys)}
+        faces = source.get("faces") or {}
+        face_keys, polygons = [], []
+        for key, face in faces.items():
+            corners = face.get("vertices") or []
+            if 3 <= len(corners) <= 4 and len(set(corners)) == len(corners) \
+                    and all(v in indices for v in corners):
+                face_keys.append(key)
+                polygons.append(tuple(indices[v] for v in corners))
+        # Mesh 的顶点是相对 pivot 的本地坐标。BB 内部 X 反号与 cube
+        # loader._flip_pivot 相同；Y/Z 对换，与 jsonimport._mc_vec 一致。
+        xyz = [(-float(verts[k][0]) / 16.0,
+                float(verts[k][2]) / 16.0,
+                float(verts[k][1]) / 16.0) for k in keys]
+        mesh = bpy.data.meshes.new(c["name"])
+        mesh.from_pydata(xyz, [], polygons)
+        obj = bpy.data.objects.new(c["name"], mesh)
+        self.scene.collection.objects.link(obj)
+        self._created.append(obj)
+        obj.rotation_mode = 'XZY'
+        obj.location = _mc_vec(c["pivot"])
+        mesh_size = c.get("_blockblend_texture_size") or [self.tex_w, self.tex_h]
+        tex_w = float(mesh_size[0] or 16)
+        tex_h = float(mesh_size[1] or 16)
+        if polygons:
+            layer = mesh.uv_layers.new()
+            for poly, fkey in zip(mesh.polygons, face_keys):
+                f = faces[fkey]
+                for li, vkey in zip(poly.loop_indices, f["vertices"]):
+                    u, v = (f.get("uv") or {}).get(vkey, (0.0, 0.0))
+                    layer.data[li].uv = (float(u) / tex_w, 1.0 - float(v) / tex_h)
+        obj["blockblend_bb"] = {
+            "id": c.get("id"), "type": "mesh",
+            "vertex_keys": keys, "face_keys": face_keys,
+            "face_textures": [faces[k].get("texture") or "" for k in face_keys],
+            "seams": source.get("seams") or {},
+            "shading": source.get("shading") or "flat",
+            "visibility": c.get("_blockblend_visibility", True),
+            "texture_size": [tex_w, tex_h],
+        }
+        textures = self.plan.get("textures") or []
+        if textures:
+            name = textures[0].get("name")
+            if name:
+                try:
+                    from .importer import _ensure_material_nodes
+                    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+                    mesh.materials.append(mat)
+                    _ensure_material_nodes(mat, name)
+                except Exception:
+                    pass
+        self.cube_objs.append((obj, bname, c.get("rotation") or [0, 0, 0]))
 
     def _uv_converter_for(self):
         """UV 坐标转换器（懒建：mcimport 惰性 import）。"""

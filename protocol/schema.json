@@ -5,7 +5,7 @@
   "required": ["protocol", "version", "source", "scene_id", "scale", "bones", "cubes", "animations"],
   "properties": {
     "protocol": { "const": "blockblend" },
-    "version": { "const": 3 },
+    "version": { "enum": [3, 4] },
     "source": { "enum": ["blender", "blockbench"] },
     "scene_id": { "type": "string" },
     "scale": { "type": "number", "minimum": 0 },
@@ -87,6 +87,33 @@
         }
       }
     },
+    "meshes": {
+      "type": "array",
+      "description": "v4 Blockbench Mesh；顶点是相对 pivot 的本地像素坐标，UV 为左上原点的像素坐标。",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "bone", "pivot", "rotation", "vertices", "faces"],
+        "properties": {
+          "id": { "type": "string" }, "name": { "type": "string" },
+          "bone": { "type": "string" },
+          "pivot": { "$ref": "#/$defs/vec3" },
+          "rotation": { "$ref": "#/$defs/vec3" },
+          "vertices": { "type": "object", "additionalProperties": { "$ref": "#/$defs/vec3" } },
+          "faces": { "type": "object", "additionalProperties": {
+            "type": "object", "required": ["vertices", "uv"],
+            "properties": {
+              "vertices": { "type": "array", "items": { "type": "string" }, "minItems": 3, "maxItems": 4 },
+              "uv": { "type": "object", "additionalProperties": { "$ref": "#/$defs/vec2" } },
+              "texture": { "type": ["string", "null"] }
+            }
+          } },
+          "texture_size": { "$ref": "#/$defs/vec2" },
+          "seams": { "type": "object", "additionalProperties": { "enum": ["auto", "join", "divide"] } },
+          "shading": { "enum": ["flat", "smooth"] },
+          "visibility": { "type": "boolean" }
+        }
+      }
+    },
     "animations": {
       "type": "array",
       "items": {
@@ -124,6 +151,8 @@
     }
   },
   "$defs": {
+    "vec3": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+    "vec2": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
     "cube_face_uv": {
       "type": "object",
       "required": ["uv"],

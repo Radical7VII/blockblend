@@ -122,6 +122,25 @@ def _element_to_cube(el: Dict[str, Any], centered: bool = True) -> Dict[str, Any
     }
 
 
+def _element_to_poly(el: Dict[str, Any], centered: bool = True) -> Dict[str, Any]:
+    """.bbmodel Mesh 元素保持 key/逐角 UV；交给 jsonimport 建真实网格。"""
+    pivot = el.get("origin") or [0.0, 0.0, 0.0]
+    if not centered:
+        pivot = _center_offset(pivot)
+    return {
+        "name": str(el.get("name") or "mesh"), "id": el.get("uuid"),
+        "pivot": _flip_pivot(pivot),
+        "rotation": _flip_rotation(el.get("rotation")),
+        "_blockblend_visibility": el.get("visibility", True),
+        "_blockblend_mesh": {
+            "vertices": el.get("vertices") or {},
+            "faces": el.get("faces") or {},
+            "seams": el.get("seams") or {},
+            "shading": el.get("shading") or "flat",
+        },
+    }
+
+
 def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
     """bbmodel JSON → Bedrock geometry dict（minecraft:geometry[0] 同构）。
 
@@ -157,17 +176,21 @@ def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
                         bones.append({"name": "root", "parent": None,
                                       "pivot": [0, 0, 0],
                                       "rotation": [0, 0, 0], "cubes": []})
-                    bones[-1]["cubes"].append(_element_to_cube(el, centered))
+                    bones[-1]["cubes"].append(
+                        _element_to_poly(el, centered) if el.get("type") == "mesh"
+                        else _element_to_cube(el, centered))
                 continue
             if not isinstance(node, dict):
                 continue
-            if node.get("type") == "cube":
+            if node.get("type") in ("cube", "mesh"):
                 el = elements.get(node.get("uuid")) or node
                 if not bones:
                     bones.append({"name": "root", "parent": None,
                                   "pivot": [0, 0, 0], "rotation": [0, 0, 0],
                                   "cubes": []})
-                bones[-1]["cubes"].append(_element_to_cube(el, centered))
+                bones[-1]["cubes"].append(
+                    _element_to_poly(el, centered) if el.get("type") == "mesh"
+                    else _element_to_cube(el, centered))
                 walk(node.get("children"), parent)
             else:
                 # group（bbmodel 的 group 无 type 字段）
@@ -217,6 +240,7 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
     """
     bones = payload.get("bones") or []
     cubes = payload.get("cubes") or []
+    meshes = payload.get("meshes") or []
     # F2.6（2026-08-23）：BB 工程坐标系是否居中。false = 角点原点
     #（Java block/item，0..16）→ 导入时 X/Z −8 居中统一语义。
     centered = bool(payload.get("centered_grid", True))
@@ -225,7 +249,8 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
         if b.get("id") != "bb_root":
             id_to_name[b["id"]] = str(b.get("name") or b["id"])
     # 顶层 cube 兜底根 bone（mcblend 模型 cube 总在某 bone 下）
-    needs_root = any((c.get("bone") or "bb_root") == "bb_root" for c in cubes)
+    needs_root = any((c.get("bone") or "bb_root") == "bb_root"
+                     for c in [*cubes, *meshes])
     root_name = "root"
     if needs_root:
         id_to_name["bb_root"] = root_name
@@ -255,6 +280,10 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
         bone_cubes[name] = []
 
     tex_w = tex_h = 16
+    if meshes and payload.get("textures"):
+        first = payload["textures"][0]
+        tex_w = int(first.get("width") or 16)
+        tex_h = int(first.get("height") or 16)
     for c in cubes:
         ts = c.get("texture_size")
         if ts:
@@ -263,6 +292,10 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
                 break
             except (TypeError, ValueError):
                 pass
+    if meshes:
+        ts = meshes[0].get("texture_size")
+        if isinstance(ts, (list, tuple)) and len(ts) == 2:
+            tex_w, tex_h = int(ts[0]), int(ts[1])
 
     for c in cubes:
         bone_id = c.get("bone") or "bb_root"
@@ -307,6 +340,22 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
         bone_cubes.setdefault(bname, []).append(cube_dict)
 
+    for m in meshes:
+        bname = id_to_name.get(m.get("bone") or "bb_root")
+        if bname is None:
+            continue
+        pivot = m.get("pivot") or [0.0, 0.0, 0.0]
+        if not centered:
+            pivot = _center_offset(pivot)
+        bone_cubes.setdefault(bname, []).append({
+            "name": str(m.get("name") or m.get("id") or "mesh"),
+            "id": m.get("id"), "_blockblend_mesh": m,
+            "pivot": _flip_pivot(pivot),
+            "rotation": _flip_rotation(m.get("rotation")),
+            "_blockblend_visibility": m.get("visibility", True),
+            "_blockblend_texture_size": m.get("texture_size"),
+        })
+
     for b in out_bones:
         b["cubes"] = bone_cubes.get(b["name"], [])
 
@@ -321,6 +370,39 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
         "_blockblend_centered_grid": centered,
         "bones": out_bones,
     }]}
+
+
+def payload_to_bedrock_geometry(payload: Dict[str, Any],
+                                identifier: str = "geometry.blockblend") -> Dict[str, Any]:
+    """Managed Blender snapshot → directly exportable MesHY-compatible geometry."""
+    from .polymesh import elements_to_bedrock
+    geometry = payload_to_geometry(payload)["minecraft:geometry"][0]
+    desc = geometry["description"]
+    desc["identifier"] = identifier
+    width = float(desc["texture_width"])
+    height = float(desc["texture_height"])
+    by_id = {b["id"]: b for b in payload.get("bones") or []}
+    by_name = {b["name"]: b for b in geometry["bones"]}
+    for bone in geometry["bones"]:
+        bone.pop("id", None)
+        bone["cubes"] = [{k: v for k, v in c.items()
+                          if not k.startswith("_blockblend_") and k != "id"}
+                         for c in bone["cubes"] if "_blockblend_mesh" not in c]
+    for mid, grouped in _group_meshes(payload.get("meshes") or []).items():
+        source = by_id.get(mid)
+        name = source["name"] if source else "root"
+        target = by_name.get(name)
+        if target is not None:
+            target["poly_mesh"] = elements_to_bedrock(grouped, width, height)
+    geometry.pop("_blockblend_centered_grid", None)
+    return {"format_version": "1.12.0", "minecraft:geometry": [geometry]}
+
+
+def _group_meshes(meshes: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for mesh in meshes:
+        out.setdefault(mesh.get("bone") or "bb_root", []).append(mesh)
+    return out
 
 
 def load_geometry_dict(path: str) -> Tuple[Optional[Dict[str, Any]], str]:

@@ -35,6 +35,26 @@ export interface CubePayload {
   visibility?: boolean;
 }
 
+/** Blockbench Mesh 的本地坐标与拓扑；顶点/面 key 在往返中保持稳定。 */
+export interface PolyMeshPayload {
+  id: string;
+  name: string;
+  bone: string;
+  pivot: [number, number, number];
+  rotation: [number, number, number];
+  vertices: Record<string, [number, number, number]>;
+  faces: Record<string, {
+    vertices: string[];
+    uv: Record<string, [number, number]>;
+    texture: string | null;
+  }>;
+  /** MesHY 以工程纹理宽高把 UV 像素值归一化到 Bedrock。 */
+  texture_size?: [number, number];
+  seams?: Record<string, 'auto' | 'join' | 'divide'>;
+  shading?: 'flat' | 'smooth';
+  visibility?: boolean;
+}
+
 
 export interface TexturePayload {
   /** 纹理名（与 cube.texture / 材质名对应） */
@@ -48,7 +68,7 @@ export interface TexturePayload {
 export interface SyncPayload {
   protocol: 'blockblend';
   /** v3（2026-08-04）：新增 deleted 字段（增量同步）。旧端（v2）会拒绝 v3。 */
-  version: 3;
+  version: 3 | 4;
   source: 'blender' | 'blockbench';
   scene_id: string;
   scale: number;
@@ -56,6 +76,8 @@ export interface SyncPayload {
   seq?: number;
   bones: BonePayload[];
   cubes: CubePayload[];
+  /** v4：多边形网格；v3 不携带。 */
+  meshes?: PolyMeshPayload[];
   animations: AnimationPayload[];
   /** 纹理位图（BB→BL，2026-08-18）：BL 端据此创建 Blender image 赋给材质。
    *  可选：旧端/无位图时不带，BL 端用户手动指定图像。 */
@@ -111,6 +133,7 @@ export interface AnimationDiff {
 export interface Diff {
   bones: BoneDiff;
   cubes: CubeDiff;
+  meshes: { added: PolyMeshPayload[]; removed: string[]; updated: PolyMeshPayload[] };
   animations: AnimationDiff;
   sceneChanged: boolean;
 }

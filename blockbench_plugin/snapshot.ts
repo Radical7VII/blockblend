@@ -1,6 +1,6 @@
 /// <reference types="blockbench-types" />
 import { applier } from './applier.ts';
-import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, BoneChannel, KeyframePayload, TexturePayload } from './types.ts';
+import type { SyncPayload, BonePayload, CubePayload, PolyMeshPayload, AnimationPayload, BoneChannel, KeyframePayload, TexturePayload } from './types.ts';
 import { fnv1a } from './diff.ts';
 import { dbg, fmt, maxCubes } from './log.ts';
 
@@ -40,6 +40,32 @@ export function decidePush(
 const ROOT_ID = 'bb_root';
 
 const FACE_DIRS = ['north', 'east', 'south', 'west', 'up', 'down'] as const;
+
+function meshPayload(m: Mesh, bone: string): PolyMeshPayload {
+  const vertices: PolyMeshPayload['vertices'] = {};
+  for (const [key, xyz] of Object.entries(m.vertices ?? {})) {
+    vertices[key] = [...xyz] as [number, number, number];
+  }
+  const faces: PolyMeshPayload['faces'] = {};
+  for (const [key, face] of Object.entries(m.faces ?? {})) {
+    const uv: Record<string, [number, number]> = {};
+    for (const v of face.vertices) {
+      if (face.uv?.[v]) uv[v] = [...face.uv[v]] as [number, number];
+    }
+    faces[key] = { vertices: [...face.vertices], uv,
+      texture: typeof face.texture === 'string' ? face.texture
+        : (face.texture && typeof face.texture === 'object'
+          ? String((face.texture as Texture).uuid) : null) };
+  }
+  return { id: applier.getMeshId(m) ?? m.uuid, name: m.name, bone,
+    pivot: [...m.origin] as [number, number, number],
+    rotation: [...m.rotation] as [number, number, number],
+    vertices, faces,
+    texture_size: [Number(typeof Project === 'undefined' ? 16 : Project.texture_width ?? 16),
+      Number(typeof Project === 'undefined' ? 16 : Project.texture_height ?? 16)],
+    seams: { ...(m.seams ?? {}) }, shading: m.shading,
+    visibility: m.visibility !== false };
+}
 
 // BB 工程坐标系是否居中（F2.6，2026-08-23）：Format.centered_grid。
 // false（Java block/item）= 角点原点 0..16，BL 端导入需 X/Z −8 居中；
@@ -192,6 +218,10 @@ export function objectFingerprints(): Map<string, string> {
           out.set(`c:${id}`, fnv1a(
             `c:${c.name}:${c.from.join(',')}:${c.to.join(',')}:${c.origin.join(',')}:${c.rotation.join(',')}:${c.inflate}:${stretch}:${texSig}:${facesSig}:${c.visibility !== false}:${(c as Cube).mirror_uv === true}:${parentBoneId}`));
           if ((c as Cube).children?.length) walk((c as Cube).children ?? [], parentBoneId);
+        } else if (n.type === 'mesh') {
+          const m = n as Mesh;
+          const p = meshPayload(m, parentBoneId);
+          out.set(`m:${p.id}`, fnv1a(JSON.stringify(p)));
         }
       }
     };
@@ -276,12 +306,13 @@ export function serializeIncremental(
     if ('error' in all) return { ok: false, error: all.error };
     const payload: SyncPayload = {
       protocol: 'blockblend',
-      version: 3,
+      version: all.meshes.length ? 4 : 3,
       source: 'blockbench',
       scene_id: Project?.name ?? 'untitled',
       scale: 1.0,
       bones: all.bones,
       cubes: all.cubes,
+      meshes: all.meshes,
       animations: all.animations,
       textures: serializeTextures(),
       centered_grid: centeredGrid(),
@@ -294,6 +325,7 @@ export function serializeIncremental(
   // 提取），大工程每次编辑都白做全量活，改一处动全身。
   const changedBones = new Set<string>();
   const changedCubes = new Set<string>();
+  const changedMeshes = new Set<string>();
   const changedAnims = new Set<string>();
   const deleted: string[] = [];
   for (const [key, fp] of currFps) {
@@ -302,6 +334,7 @@ export function serializeIncremental(
       const id = key.slice(2);
       if (prefix === 'b') changedBones.add(id);
       else if (prefix === 'c') changedCubes.add(id);
+      else if (prefix === 'm') changedMeshes.add(id);
       else if (prefix === 'a') changedAnims.add(id);
     }
   }
@@ -324,6 +357,9 @@ export function serializeIncremental(
         const c = n as Cube;
         parentOf.set(applier.getCubeId(c) ?? c.uuid, parentBoneId);
         if (c.children?.length) collectParents(c.children, parentBoneId);
+      } else if (n.type === 'mesh') {
+        const m = n as Mesh;
+        parentOf.set(applier.getMeshId(m) ?? m.uuid, parentBoneId);
       }
     }
   };
@@ -340,22 +376,25 @@ export function serializeIncremental(
   };
   for (const id of changedBones) expandAncestors(id);
   for (const id of changedCubes) expandAncestors(id);
+  for (const id of changedMeshes) expandAncestors(id);
 
   const all = serializeAll({
     bones: expandedBones,
     cubes: changedCubes,
+    meshes: changedMeshes,
     anims: changedAnims,
   });
   if ('error' in all) return { ok: false, error: all.error };
 
   const payload: SyncPayload = {
     protocol: 'blockblend',
-    version: 3,
+    version: all.meshes.length || [...prevFps.keys()].some(k => k.startsWith('m:')) ? 4 : 3,
     source: 'blockbench',
     scene_id: Project?.name ?? 'untitled',
     scale: 1.0,
     bones: all.bones,
     cubes: all.cubes,
+    meshes: all.meshes,
     animations: all.animations,
     textures: serializeTextures(),
     deleted,
@@ -374,9 +413,9 @@ export function serializeIncremental(
  * 增量变化对象必须完整发送（否则永远不同步）。
  */
 function serializeAll(filter?: {
-  bones: Set<string>; cubes: Set<string>; anims: Set<string>;
+  bones: Set<string>; cubes: Set<string>; meshes: Set<string>; anims: Set<string>;
 }):
-  | { bones: BonePayload[]; cubes: CubePayload[]; animations: AnimationPayload[] }
+  | { bones: BonePayload[]; cubes: CubePayload[]; meshes: PolyMeshPayload[]; animations: AnimationPayload[] }
   | { error: string } {
   // 2026-08-16：不再要求 Format.id==='bedrock'。序列化只遍历 outliner 的
   // group/cube 节点（通用 Blockbench 属性），与格式无关——用户在非 Bedrock
@@ -388,6 +427,7 @@ function serializeAll(filter?: {
   }
 
   const bones: BonePayload[] = [];
+  const meshes: PolyMeshPayload[] = [];
   if (!filter) {
     // 全量模式：合成根恒在（BB 端 rootGroup 引用）
     bones.push({ id: ROOT_ID, name: ROOT_ID, parent: null, pivot: [0, 0, 0], rotation: [0, 0, 0] });
@@ -498,6 +538,10 @@ function serializeAll(filter?: {
         });
         dbg(`[BB→BL] cube ${c.name}(${id}) origin=${fmt(gorigin)} size=${fmt(gsize)} pivot=${fmt(c.origin)} rot=${fmt(c.rotation)} bone=${parentBoneId}`);
         if (c.children?.length) walk(c.children, parentBoneId);
+      } else if (node.type === 'mesh') {
+        const m = node as Mesh;
+        const id = applier.getMeshId(m) ?? m.uuid;
+        if (!filter || filter.meshes.has(id)) meshes.push(meshPayload(m, parentBoneId));
       }
     }
   };
@@ -538,7 +582,7 @@ function serializeAll(filter?: {
     });
   }
 
-  return { bones, cubes, animations };
+  return { bones, cubes, meshes, animations };
 }
 
 export function serializeProject(): SnapshotResult {
@@ -546,12 +590,13 @@ export function serializeProject(): SnapshotResult {
   if ('error' in all) return { ok: false, error: all.error };
   const payload: SyncPayload = {
     protocol: 'blockblend',
-    version: 3,
+    version: all.meshes.length ? 4 : 3,
     source: 'blockbench',
     scene_id: Project?.name ?? 'untitled',
     scale: 1.0, // 恒发 1.0,Blender 端用本地偏好 scale 换算
     bones: all.bones,
     cubes: all.cubes,
+    meshes: all.meshes,
     animations: all.animations,
     textures: serializeTextures(),
     centered_grid: centeredGrid(),

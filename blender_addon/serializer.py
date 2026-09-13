@@ -1274,6 +1274,14 @@ def object_fingerprints(payload: Dict) -> Dict[str, str]:
             f"cube|{c.get('name')}|{parent}|{local_o}|{c.get('size')}|"
             f"{local_pv}|{c.get('rotation')}|{c.get('inflate')}|{c.get('uv')}|"
             f"{c.get('texture')}|{c.get('texture_size')}|{c.get('visibility')}")
+    for m in payload.get("meshes") or []:
+        parent = m.get("bone") or BB_ROOT
+        pp = abs_p.get(parent, [0.0, 0.0, 0.0])
+        local_pv = _sub3(_vec3(m.get("pivot")), pp)
+        fps[f"m:{m['id']}"] = _stable_hash(
+            f"mesh|{m.get('name')}|{parent}|{local_pv}|{m.get('rotation')}|"
+            f"{m.get('vertices')}|{m.get('faces')}|{m.get('seams')}|"
+            f"{m.get('shading')}|{m.get('visibility')}")
     for a in payload.get("animations") or []:
         fps[f"a:{a['id']}"] = _stable_hash(
             str(a))
@@ -1322,7 +1330,12 @@ def to_incremental(payload: Dict,
     changed_cubes = {c["id"] for c in inc["cubes"]}
     inc["cubes"] = [c for c in payload.get("cubes") or []
                     if c["id"] in changed_cubes or c.get("bone") in affected]
+    inc["meshes"] = [m for m in payload.get("meshes") or []
+                     if curr_fps.get(f"m:{m['id']}") != prev_fps.get(f"m:{m['id']}")
+                     or m.get("bone") in affected]
     inc["animations"] = _changed("a", payload.get("animations") or [])
     # 上次有、当前没有的对象 → 显式删除（去前缀，与 BB 端 slice(2) 一致）
     inc["deleted"] = [k[2:] for k in prev_fps if k not in curr_fps]
+    if any(k.startswith("m:") for k in prev_fps):
+        inc["version"] = 4
     return inc, curr_fps

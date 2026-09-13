@@ -1120,6 +1120,13 @@ def _apply_rig_transform(payload, arm, centered_grid):
         cube['origin'] = point(cube['origin'])
         cube['size'] = [v*factor for v in cube['size']]
         cube['inflate'] *= factor
+    for mesh in payload.get('meshes', []):
+        mesh['pivot'] = point(mesh['pivot'])
+        mesh['vertices'] = {
+            key: [v * factor for v in xyz]
+            for key, xyz in mesh['vertices'].items()}
+        if mesh.get('bone') in (None, BB_ROOT):
+            mesh['bone'] = rid
     payload['bones'].insert(1, dict(id=rid, name=arm.name, parent=BB_ROOT,
         pivot=[anchor[i]+translation[i] for i in range(3)],
         rotation=_rotation_from_euler_xzy(rotation.to_euler('XZY'))))
@@ -1187,6 +1194,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         })
 
     cubes: List[Dict[str, Any]] = []
+    meshes: List[Dict[str, Any]] = []
     for o in objects:
         if getattr(o, "type", None) != 'MESH':
             continue
@@ -1196,11 +1204,45 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
             continue  # do not attach another rig's cubes to this rig
         sv = _as_dict(o.get("blockblend_bb"))
         if not sv:
-            continue
+            # 绑定到已管理 armature 骨骼的新 Blender 网格是 poly mesh，不再
+            # 悄悄跳过。已导入 cube 始终有 metadata，仍走原来的 box 路径。
+            if not managed:
+                continue
+            sv = {"type": "mesh", "id": "m" + uuid.uuid4().hex,
+                  "texture_size": [16, 16]}
+            o["blockblend_bb"] = sv
         if getattr(o, "mode", None) == 'EDIT':
             # The edit BMesh is not written to Mesh.vertices until explicitly flushed.
             o.update_from_editmode()
             clear_size_cache()
+        if sv.get("type") == "mesh":
+            loc = tuple(float(x) for x in o.location)
+            pivot = _pivot_from_bl(
+                (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2]), centered_grid)
+            parent_name = getattr(o, "parent_bone", "")
+            inverse = getattr(o, "matrix_parent_inverse", None)
+            if inverse is not None and parent_name in rest_pivot:
+                local = (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2], 1.0)
+                relative = [sum(float(inverse[i][j]) * local[j]
+                                for j in range(4)) for i in range(3)]
+                offset = _pivot_from_bl(relative, True)
+                pivot = [rest_pivot[parent_name][i] + offset[i]
+                         for i in range(3)]
+            rotation = [0.0, 0.0, 0.0]
+            if getattr(o, "rotation_mode", None) == "XZY":
+                rotation = _rotation_from_euler_xzy(o.rotation_euler)
+            elif getattr(o, "matrix_basis", None) is not None:
+                euler = _mat_to_euler_xzy(o.matrix_basis)
+                if euler is not None:
+                    rotation = _rotation_from_euler_xzy(euler)
+            from .polymesh import blender_to_element
+            element = blender_to_element(
+                o, sv, pivot, rotation,
+                bone_id_by_name.get(o.parent_bone or "", BB_ROOT))
+            element["id"] = sv.get("id") or _stable_id(o.name, "m")
+            element["visibility"] = _cube_visible(o)
+            meshes.append(element)
+            continue
         # 编辑检测：pivot 从 obj.location 反推（BONE 空间，相对 bone head）。
         # jsonimport 的 keep-transform + 校正（_P_CORRECT 直接改 BONE 空间
         # location 减 0.3，2026-08-23 起；旧实现世界平移 head−tail 在带 X/Z
@@ -1308,9 +1350,12 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
     payload = {
         "protocol": "blockblend", "version": 3, "source": "blender",
         "scene_id": _scene_id(scene), "scale": float(scale),
-        "bones": bones, "cubes": cubes, "animations": animations,
+        "bones": bones, "cubes": cubes, "meshes": meshes,
+        "animations": animations,
     }
     _apply_rig_transform(payload, arm, centered_grid)
+    if meshes:
+        payload["version"] = 4
     if return_ignored:
         return payload, ignored_mesh
     return payload

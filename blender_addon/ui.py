@@ -111,6 +111,7 @@ class _ChunkedImportMixin:
         scene.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
         scene.blockblend_last_error = ""
         summary = (f"已导入: bones {stats['bones']}, cubes {stats['cubes']}"
+                   + (f", meshes {stats['meshes']}" if stats.get('meshes') else "")
                    + (f", animations {stats['animations']}"
                       if stats.get('animations') else "")
                    + ("；已创建骨骼(armature)" if arm is not None else "")
@@ -274,6 +275,7 @@ class BlockBlendMorePanel(bpy.types.Panel):
             box.label(text="会新增对象，不替换当前模型", icon='INFO')
         layout.operator("blockblend.import_json", text="从文件导入模型", icon='FILE_FOLDER')
         if has_model:
+            layout.operator("blockblend.export_geometry", text="导出基岩版 Poly Mesh", icon='EXPORT')
             layout.operator("blockblend.snap_grid", text="吸附像素网格", icon='SNAP_GRID')
 
 
@@ -467,6 +469,45 @@ class BlockBlendImportJsonOperator(_ChunkedImportMixin, bpy.types.Operator):
                                        with_armature=True)
         except Exception as e:
             self._fail(context, f"导入失败: {e}")
+
+
+class BlockBlendExportGeometryOperator(bpy.types.Operator):
+    bl_idname = "blockblend.export_geometry"
+    bl_label = "导出基岩版 Poly Mesh"
+    bl_description = "将当前骨架、cube 和 Poly Mesh（包含 UV）导出为 MesHY 兼容的 Bedrock geometry JSON"
+    bl_options = {'REGISTER'}
+
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    filename_ext = ".geo.json"
+
+    def invoke(self, context, event):
+        self.filepath = f"{context.scene.name}.geo.json"
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        if not self.filepath:
+            self.report({'ERROR'}, "请先选择导出文件")
+            return {'CANCELLED'}
+        try:
+            import json
+            import re
+            from .serialize_mc import serialize_mc_scene
+            from .loader import payload_to_bedrock_geometry
+            payload = serialize_mc_scene(context.scene)
+            if not payload.get("meshes"):
+                self.report({'ERROR'}, "当前同步骨架没有 Poly Mesh")
+                return {'CANCELLED'}
+            name = re.sub(r'[^a-z0-9_.-]+', '_', context.scene.name.lower())
+            geometry = payload_to_bedrock_geometry(payload, f"geometry.{name}")
+            with open(self.filepath, "w", encoding="utf-8") as stream:
+                json.dump(geometry, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+        except (OSError, ValueError, TypeError) as exc:
+            self.report({'ERROR'}, f"导出失败: {exc}")
+            return {'CANCELLED'}
+        self.report({'INFO'}, "已导出 Bedrock Poly Mesh（含逐角 UV）")
+        return {'FINISHED'}
 
 
 class BlockBlendSnapOperator(bpy.types.Operator):
@@ -955,7 +996,7 @@ class BlockBlendAnimImportOperator(bpy.types.Operator):
 
 _classes = (BLOCKBLEND_UL_animations, BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendPushOperator,
-            BlockBlendImportJsonOperator,
+            BlockBlendImportJsonOperator, BlockBlendExportGeometryOperator,
             BlockBlendSnapOperator,
             BlockBlendInflateOperator,
             BlockBlendAnimUseOperator, BlockBlendAnimLoopOperator,

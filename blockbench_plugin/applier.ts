@@ -3,7 +3,7 @@ declare const Animation: typeof _Animation;
 type Animation = _Animation;
 /// <reference types="three" />
 /// <reference types="blockbench-types" />
-import type { SyncPayload, BonePayload, CubePayload, AnimationPayload, KeyframePayload, Diff, PosePayload, PoseBone } from './types.ts';
+import type { SyncPayload, BonePayload, CubePayload, PolyMeshPayload, AnimationPayload, KeyframePayload, Diff, PosePayload, PoseBone } from './types.ts';
 import { computeDiff, snapshotIndex, type SnapshotIndex } from './diff.ts';
 import { dbg, fmt, maxCubes } from './log.ts';
 
@@ -24,6 +24,7 @@ const LS_KEY = 'blockblend_idmap';
 
 interface IdMap {
   cubes: Record<string, string>; // node uuid → Blender payload id
+  meshes: Record<string, string>;
   bones: Record<string, string>;
   anims: Record<string, string>;
 }
@@ -32,6 +33,7 @@ class Applier {
   private lastPayload: SyncPayload | null = null;
   private boneNodes: Record<string, Group> = {};
   private cubeNodes: Record<string, Cube> = {};
+  private meshNodes: Record<string, Mesh> = {};
   private animNodes: Record<string, Animation> = {};
   private animWarnings: string[] = [];
   private sceneId: string | null = null;
@@ -43,7 +45,7 @@ class Applier {
   // 真变了（签名不同）才全量按协议重写（含「缺席面 = disabled」语义）。
   private appliedFaces: WeakMap<Cube, string | null> = new WeakMap();
   // 当前 scene 的持久化绑定(apply 时载入,findXById 正向反查用,限定当前 scene)
-  private idMap: IdMap = { cubes: {}, bones: {}, anims: {} };
+  private idMap: IdMap = { cubes: {}, meshes: {}, bones: {}, anims: {} };
   // localStorage 全表合并缓存(惰性)。getXxx 反查用:拉取序列化路径不经 apply,
   // 重启后首次拉取也必须能恢复绑定,故不依赖 scene 上下文,按 node.uuid 全表查。
   private persisted: IdMap | null = null;
@@ -77,6 +79,7 @@ class Applier {
   // 内存表会话内最新;miss 时回退 localStorage 持久化绑定(跨会话)
   public boneIds: Map<Group, string> = new Map();
   public cubeIds: Map<Cube, string> = new Map();
+  public meshIds: Map<Mesh, string> = new Map();
   public animIds: Map<Animation, string> = new Map();
 
   getBoneId(g: Group): string | undefined {
@@ -84,6 +87,9 @@ class Applier {
   }
   getCubeId(c: Cube): string | undefined {
     return this.cubeIds.get(c) ?? this.persistedTable().cubes[c.uuid];
+  }
+  getMeshId(m: Mesh): string | undefined {
+    return this.meshIds.get(m) ?? this.persistedTable().meshes?.[m.uuid];
   }
   getAnimId(a: Animation): string | undefined {
     return this.animIds.get(a) ?? this.persistedTable().anims[a.uuid];
@@ -113,13 +119,14 @@ class Applier {
   // 唯一,跨 scene 合并无冲突;分区仅用于写入隔离与场景替换清理)
   private persistedTable(): IdMap {
     if (this.persisted) return this.persisted;
-    const merged: IdMap = { cubes: {}, bones: {}, anims: {} };
+    const merged: IdMap = { cubes: {}, meshes: {}, bones: {}, anims: {} };
     try {
       const all = JSON.parse(globalThis.localStorage?.getItem(LS_KEY) ?? '{}');
       for (const key of Object.keys(all ?? {})) {
         const entry = all[key];
         if (!entry || typeof entry !== 'object') continue;
         Object.assign(merged.cubes, entry.cubes ?? {});
+        Object.assign(merged.meshes, entry.meshes ?? {});
         Object.assign(merged.bones, entry.bones ?? {});
         Object.assign(merged.anims, entry.anims ?? {});
       }
@@ -133,7 +140,7 @@ class Applier {
   // 载入当前 scene 的持久化绑定(localStorage 不可用时静默降级为空表)
   private loadIdMap(sceneId: string) {
     this.sceneId = sceneId;
-    this.idMap = { cubes: {}, bones: {}, anims: {} };
+    this.idMap = { cubes: {}, meshes: {}, bones: {}, anims: {} };
     try {
       const raw = globalThis.localStorage?.getItem(LS_KEY);
       if (raw) {
@@ -152,16 +159,19 @@ class Applier {
     try {
       const cubes: Record<string, string> = { ...this.idMap.cubes };
       for (const [node, id] of this.cubeIds) cubes[node.uuid] = id;
+      const meshes: Record<string, string> = { ...(this.idMap.meshes ?? {}) };
+      for (const [node, id] of this.meshIds) meshes[node.uuid] = id;
       const bones: Record<string, string> = { ...this.idMap.bones };
       for (const [node, id] of this.boneIds) bones[node.uuid] = id;
       const anims: Record<string, string> = { ...this.idMap.anims };
       for (const [node, id] of this.animIds) anims[node.uuid] = id;
       const all = JSON.parse(globalThis.localStorage?.getItem(LS_KEY) ?? '{}');
-      this.idMap = { cubes, bones, anims };
+      this.idMap = { cubes, meshes, bones, anims };
       all[this.sceneId] = this.idMap;
       globalThis.localStorage?.setItem(LS_KEY, JSON.stringify(all));
       const merged = this.persistedTable();
       Object.assign(merged.cubes, cubes);
+      Object.assign(merged.meshes, meshes);
       Object.assign(merged.bones, bones);
       Object.assign(merged.anims, anims);
     } catch {
@@ -246,17 +256,18 @@ class Applier {
     const nC = Object.keys(this.cubeNodes).length;
     dbg(`[BL→BB] clearAll 删除 b=${nB} c=${nC} clearPersisted=${clearPersisted}`);
     for (const id in this.cubeNodes) { this.cubeNodes[id]?.remove(); }
+    for (const id in this.meshNodes) { this.meshNodes[id]?.remove(); }
     for (const id in this.boneNodes) {
       if (id !== ROOT_ID) this.boneNodes[id]?.remove();
     }
     for (const id in this.animNodes) { this.animNodes[id]?.remove(false, false); }
-    this.boneNodes = {}; this.cubeNodes = {}; this.animNodes = {};
-    this.boneIds.clear(); this.cubeIds.clear(); this.animIds.clear();
+    this.boneNodes = {}; this.cubeNodes = {}; this.meshNodes = {}; this.animNodes = {};
+    this.boneIds.clear(); this.cubeIds.clear(); this.meshIds.clear(); this.animIds.clear();
     this.animWarnings = [];
     // 仅真正切换 Blender 场景时作废持久化绑定(节点全删,残留会误导复用);
     // 重启后首次同步(lastPayload=null)保留,供 findXById 复用既有节点
     if (clearPersisted) {
-      this.idMap = { cubes: {}, bones: {}, anims: {} };
+      this.idMap = { cubes: {}, meshes: {}, bones: {}, anims: {} };
       if (this.sceneId) {
         try {
           const all = JSON.parse(globalThis.localStorage?.getItem(LS_KEY) ?? '{}');
@@ -293,9 +304,14 @@ class Applier {
     this.loadIdMap(payload.scene_id);
     let uuidBones = this.indexUuidBones();
     let uuidCubes = this.indexUuidCubes();
+    let uuidMeshes = this.indexUuidMeshes();
     const animationItems = () => typeof AnimationItem !== 'undefined'
       ? [...AnimationItem.all] as Animation[] : [];
-    const undoAspects = { outliner: true, elements: Cube.all, selection: true,
+    const meshEdits = diff.meshes.added.length + diff.meshes.updated.length
+      + diff.meshes.removed.length;
+    const undoAspects = { outliner: true,
+      elements: meshEdits && typeof Mesh !== 'undefined' ? [...Cube.all, ...Mesh.all] : Cube.all,
+      selection: true,
       animations: animationItems() };
     Undo.initEdit(undoAspects);
     try {
@@ -305,9 +321,11 @@ class Applier {
         this.clearAll(sceneSwitched);
         uuidBones = this.indexUuidBones();
         uuidCubes = this.indexUuidCubes();
+        uuidMeshes = this.indexUuidMeshes();
       }
       this.applyBones(payload, diff, uuidBones);
       this.applyCubes(diff, uuidCubes, uuidBones);
+      this.applyMeshes(diff, uuidMeshes, uuidBones);
       const hasAnimPayload = (payload.animations?.length ?? 0) > 0;
       const hasAnimDelete = (payload.deleted ?? []).some((id) =>
         this.animNodes[id] ?? this.findAnimById(id) ?? animationItems().find(a => a.uuid === id));
@@ -324,6 +342,7 @@ class Applier {
         this.lastPayload = { ...payload,
           bones: merge(this.lastPayload.bones, payload.bones),
           cubes: merge(this.lastPayload.cubes, payload.cubes),
+          meshes: merge(this.lastPayload.meshes ?? [], payload.meshes ?? []),
           animations: merge(this.lastPayload.animations ?? [], payload.animations ?? []) };
       } else {
         this.lastPayload = payload;
@@ -336,7 +355,8 @@ class Applier {
       // 再 preview 一次让关键帧盖上去。
       const geomChanged = diff.bones.added.length + diff.bones.updated.length
         + diff.bones.removed.length + diff.cubes.added.length
-        + diff.cubes.updated.length + diff.cubes.removed.length;
+        + diff.cubes.updated.length + diff.cubes.removed.length
+        + diff.meshes.added.length + diff.meshes.updated.length + diff.meshes.removed.length;
       if (geomChanged) Canvas.updateAll();
       const animate = (typeof Animator !== 'undefined' && Animator.open)
         || (typeof Modes !== 'undefined' && Modes && typeof Modes === 'object'
@@ -375,6 +395,7 @@ class Applier {
       sceneChanged: this.lastPayload !== null && this.lastPayload.scene_id !== payload.scene_id,
       bones: { added: payload.bones, removed, updated: [] },
       cubes: { added: payload.cubes, removed, updated: [] },
+      meshes: { added: payload.meshes ?? [], removed, updated: [] },
       animations: { added: payload.animations ?? [], removed, updated: [] },
     };
   }
@@ -425,6 +446,57 @@ class Applier {
     }
     for (const n of Outliner.root ?? []) collect(n);
     return m;
+  }
+
+  private indexUuidMeshes(): Map<string, Mesh> {
+    const result = new Map<string, Mesh>();
+    const collect = (node: OutlinerNode) => {
+      if (node.type === 'mesh') result.set(node.uuid, node as Mesh);
+      for (const child of ((node as Group).children ?? [])) collect(child);
+    };
+    for (const node of Outliner.root ?? []) collect(node);
+    return result;
+  }
+
+  private applyMeshes(diff: Diff, byUuid: Map<string, Mesh>, bones: Map<string, Group>) {
+    if (diff.meshes.added.length + diff.meshes.updated.length
+        && (Format?.id === 'bedrock' || Format?.id === 'bedrock_old')
+        && !Format.meshes) {
+      throw new Error('基岩版 Mesh 同步需要先在 Blockbench 安装并启用 MesHY 插件');
+    }
+    for (const id of diff.meshes.removed) {
+      const bindings = { ...this.persistedTable().meshes, ...this.idMap.meshes };
+      const uuid = Object.keys(bindings).find(k => bindings[k] === id);
+      const mesh = this.meshNodes[id] ?? byUuid.get(id) ?? (uuid && byUuid.get(uuid));
+      if (mesh) { mesh.remove(); this.meshIds.delete(mesh); }
+      delete this.meshNodes[id];
+    }
+    for (const item of [...diff.meshes.added, ...diff.meshes.updated]) {
+      const bindings = { ...this.persistedTable().meshes, ...this.idMap.meshes };
+      const uuid = Object.keys(bindings).find(k => bindings[k] === item.id);
+      let mesh = this.meshNodes[item.id] ?? byUuid.get(item.id) ?? (uuid && byUuid.get(uuid));
+      if (!mesh) {
+        if (typeof Mesh === 'undefined' || typeof MeshFace === 'undefined') {
+          throw new Error('当前 Blockbench 格式不支持 Mesh 元素');
+        }
+        mesh = new Mesh({ name: item.name, vertices: {}, origin: item.pivot,
+          rotation: item.rotation });
+        mesh.addTo(this.resolveBone(item.bone, bones) ?? 'root', 0);
+        mesh.init();
+      }
+      mesh.extend({ name: item.name, origin: [...item.pivot],
+        rotation: [...item.rotation], visibility: item.visibility !== false,
+        shading: item.shading ?? 'flat' });
+      mesh.vertices = Object.fromEntries(Object.entries(item.vertices).map(([k, v]) => [k, [...v]]));
+      mesh.faces = Object.fromEntries(Object.entries(item.faces).map(([k, f]) =>
+        [k, new MeshFace(mesh!, { vertices: [...f.vertices], uv: { ...f.uv },
+          texture: f.texture ?? false })]));
+      mesh.seams = { ...(item.seams ?? {}) };
+      const parent = this.resolveBone(item.bone, bones) ?? 'root';
+      if (mesh.parent !== parent) mesh.addTo(parent, 0);
+      this.meshNodes[item.id] = mesh;
+      this.meshIds.set(mesh, item.id);
+    }
   }
 
   private rootGroup(): Group | undefined { return this.boneNodes[ROOT_ID]; }

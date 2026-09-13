@@ -83,6 +83,24 @@ class MockGroup {
 }
 
 globalThis.Cube = MockCube;
+const polyMeshes = new Map();
+class MockPolyMesh {
+  static get all() { return [...polyMeshes.values()]; }
+  constructor(opts) {
+    this.type = 'mesh'; this.uuid = `poly_${polyMeshes.size + 1}`;
+    this.name = opts.name; this.origin = opts.origin;
+    this.rotation = opts.rotation; this.vertices = {}; this.faces = {};
+    this.parent = null; this.children = [];
+    polyMeshes.set(this.uuid, this); Outliner.root.push(this);
+  }
+  addTo(parent) { this.parent = parent; return this; }
+  init() { return this; }
+  extend(data) { Object.assign(this, data); return this; }
+  remove() { polyMeshes.delete(this.uuid); Outliner.root = Outliner.root.filter(n => n !== this); }
+}
+class MockPolyFace { constructor(mesh, data) { Object.assign(this, data); this.mesh = mesh; } }
+globalThis.Mesh = MockPolyMesh;
+globalThis.MeshFace = MockPolyFace;
 globalThis.Group = MockGroup;
 globalThis.Outliner = { root: [], nodes: [], add() {} };
 globalThis.Format = { id: 'bedrock' };
@@ -186,6 +204,43 @@ const cubeAt = (x) => ({
     origin: [x, x, x], size: [1,1,1], pivot: [x+0.5, x+0.5, x+0.5],
     rotation: [0,0,0], inflate: 0,
   }],
+});
+
+test('v4 Mesh 新建与逐角 UV 更新复用同一元素', () => {
+  cubes.clear(); groups.clear(); polyMeshes.clear(); Outliner.root = [];
+  lsStore.clear(); simulatePluginRestart();
+  Format.meshes = true; // MesHY 启用时设 Format.meshes=true
+  const item = { id: 'poly1', name: 'Poly', bone: 'bb_root',
+    pivot: [0, 0, 0], rotation: [0, 0, 0],
+    vertices: { a: [0, 0, 0], b: [1, 0, 0], c: [0, 1, 0] },
+    faces: { f0: { vertices: ['a', 'b', 'c'], uv: {
+      a: [0, 0], b: [16, 0], c: [0, 16] }, texture: null } },
+  };
+  const payload = { ...cubeAt(0), scene_id: 'poly-test', version: 4,
+    cubes: [], meshes: [item] };
+  assert.equal(applier.apply(payload).ok, true);
+  const mesh = [...polyMeshes.values()][0];
+  assert.deepEqual(mesh.faces.f0.uv.c, [0, 16]);
+  const updated = { ...item, faces: { f0: { ...item.faces.f0,
+    uv: { ...item.faces.f0.uv, c: [8, 16] } } } };
+  assert.equal(applier.apply({ ...payload, meshes: [updated] }).ok, true);
+  assert.equal(polyMeshes.size, 1);
+  assert.strictEqual([...polyMeshes.values()][0], mesh);
+  assert.deepEqual(mesh.faces.f0.uv.c, [8, 16]);
+  Format.meshes = false;
+});
+
+test('MesHY 未启用时拒绝基岩 Mesh，避免看得见却导不出', () => {
+  cubes.clear(); groups.clear(); polyMeshes.clear(); Outliner.root = [];
+  lsStore.clear(); simulatePluginRestart();
+  Format.meshes = false;
+  const payload = { ...cubeAt(0), scene_id: 'poly-no-meshy', version: 4,
+    cubes: [], meshes: [{ id: 'm', name: 'M', bone: 'bb_root',
+      pivot: [0, 0, 0], rotation: [0, 0, 0],
+      vertices: {}, faces: {} }] };
+  const r = applier.apply(payload);
+  assert.equal(r.ok, false);
+  assert.match(r.error, /MesHY/);
 });
 
 test('非 Bedrock 格式也能 apply（不要求格式，只要求 Outliner 就绪）', () => {

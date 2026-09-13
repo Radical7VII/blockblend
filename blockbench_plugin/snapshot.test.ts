@@ -50,6 +50,17 @@ class MockCube {
     this.faces = opts.faces ?? undefined;
   }
 }
+
+class MockPolyMesh {
+  type = 'mesh'; uuid = nextUuid('m'); name = 'Poly';
+  origin: [number, number, number] = [1, 2, 3];
+  rotation: [number, number, number] = [0, 0, 0];
+  shading = 'flat'; visibility = true; seams = {};
+  vertices = { a: [0, 0, 0], b: [2, 0, 0], c: [0, 2, 0] };
+  faces = { tri: { vertices: ['a', 'b', 'c'], uv: {
+    a: [0, 0], b: [32, 0], c: [0, 16],
+  }, texture: null } };
+}
 class MockTexture {
   uuid: string;
   name: string;
@@ -209,6 +220,26 @@ test('group 层级 parent 链', () => {
   assert.equal(byName['Inner'].parent, byName['Outer'].id, '子 group 的 parent 指向父 group 的 id');
   assert.deepEqual(byName['Inner'].pivot, [1, 2, 3]);
   assert.deepEqual(byName['Inner'].rotation, [10, 20, 30]);
+});
+
+test('Mesh 逐角 UV/拓扑进入 v4 快照，UV 编辑进入增量', () => {
+  reset();
+  const mesh = new MockPolyMesh();
+  Outliner.root = [mesh];
+  const payload = (serializeProject() as { ok: true; payload: any }).payload;
+  assert.equal(payload.version, 4);
+  assert.equal(payload.cubes.length, 0);
+  assert.deepEqual(payload.meshes[0].faces.tri.uv.c, [0, 16]);
+  const first = serializeIncremental(new Map());
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  mesh.faces.tri.uv.c = [8, 16];
+  const changed = serializeIncremental(first.nextFps);
+  assert.equal(changed.ok, true);
+  if (changed.ok) {
+    assert.equal(changed.payload.version, 4);
+    assert.deepEqual(changed.payload.meshes[0].faces.tri.uv.c, [8, 16]);
+  }
 });
 
 test('cube inflate 烘焙进 origin/size', () => {
