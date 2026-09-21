@@ -840,6 +840,9 @@ class Applier {
       if (!face) continue; // 该方向的面不存在 → 跳过，不报错
       const data = c.uv[dir];
       if (!data) { face.extend({ enabled: false }); continue; }
+      const faceTex = data.texture
+        ? textures.find((t) => t.name === data.texture)
+        : tex;
       // 纹理只指派给**原本没有**贴图的面：Blender 一个对象只有一个材质名，
       // 无法表达 BB 的 per-face 贴图（六面各贴不同纹理是 bbmodel 常见用法）。
       // 若无条件覆盖，用户在 Blender 里移动一次 cube（纯几何编辑，BL 顺带
@@ -849,7 +852,8 @@ class Applier {
         uv: [...data.uv] as [number, number, number, number],
         rotation: data.rotation ?? 0,
         enabled: true,
-        ...(tex && !face.texture ? { texture: tex.uuid } : {}),
+        ...(faceTex && (data.texture || !face.texture)
+          ? { texture: faceTex.uuid } : {}),
       });
     }
     this.appliedFaces.set(cube, sig);
@@ -861,7 +865,7 @@ class Applier {
     for (const dir of FACE_DIRS) {
       const data = c.uv?.[dir];
       parts.push(data
-        ? `${data.uv[0]},${data.uv[1]},${data.uv[2]},${data.uv[3]},${data.rotation ?? 0}`
+        ? `${data.uv[0]},${data.uv[1]},${data.uv[2]},${data.uv[3]},${data.rotation ?? 0},${data.texture ?? ''}`
         : '-');
     }
     parts.push(`tex:${c.texture ?? ''}`);

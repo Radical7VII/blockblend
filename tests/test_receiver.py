@@ -79,8 +79,12 @@ def _fake_bpy(enabled=True):
 
 def test_validate_payload_accepts_valid():
     assert validate_payload(_payload()) is None
-    assert validate_payload(_payload(source="blender")) is None
     assert validate_payload(_payload(domains=["model", "animation"])) is None
+
+
+def test_validate_payload_rejects_wrong_source_direction():
+    """BB→BL 接收端不能把误发的 Blender→BB 包当作拉取快照应用。"""
+    assert validate_payload(_payload(source="blender")) == "protocol mismatch"
 
 
 def test_validate_payload_rejects_wrong_protocol():

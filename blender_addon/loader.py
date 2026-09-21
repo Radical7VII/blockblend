@@ -316,7 +316,8 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
                     continue
                 if u1 - u0 == 0.0 and v1 - v0 == 0.0:
                     continue  # autouv 元素：jsonimport 用默认 box UV 兜底
-                uv[side] = {"uv": [u0, v0], "uv_size": [u1 - u0, v1 - v0]}
+                uv[side] = {"uv": [u0, v0], "uv_size": [u1 - u0, v1 - v0],
+                            "texture": f.get("texture")}
         origin = [float(x) for x in (c.get("origin") or [0.0, 0.0, 0.0])]
         size = [float(x) for x in (c.get("size") or [0.0, 0.0, 0.0])]
         c_pivot = c.get("pivot") or [0.0, 0.0, 0.0]

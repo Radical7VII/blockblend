@@ -104,6 +104,10 @@ class _ChunkedImportMixin:
         """导入完成：状态/摘要/单步 Undo。子类可先做 ack 再调 super()。"""
         stats = self._job.stats
         arm = self._job.armature
+        # 新导入模型自动成为活动模型；之后多个模型并存时，用户可在面板
+        # 明确切换，序列化和动画操作会使用同一选择。
+        if arm is not None and hasattr(context.scene, "blockblend_active_armature"):
+            context.scene.blockblend_active_armature = arm
         self._cleanup_modal(context, resume=True)
         from datetime import datetime
         scene = context.scene
@@ -188,10 +192,51 @@ def _mesh_objects(scene):
 
 def _mcblend_arm(scene):
     """场景里 blockblend mcblend 导入的 armature（动画载体）。"""
-    for o in getattr(scene, "objects", ()) or ():
-        if getattr(o, "type", None) == 'ARMATURE'                 and o.get("blockblend_bb_bones"):
-            return o
+    managed = [o for o in (getattr(scene, "objects", ()) or ())
+               if getattr(o, "type", None) == 'ARMATURE'
+               and o.get("blockblend_bb_bones")]
+    selected = getattr(scene, "blockblend_active_armature", None)
+    if selected in managed:
+        return selected
+    active = getattr(bpy.context, "active_object", None)
+    if active in managed:
+        return active
+    if managed:
+        return managed[0]
     return None
+
+
+def _remove_managed_model(scene, arm):
+    """删除一个 mcblend 导入模型及其直属 BlockBlend 对象。
+
+    只触碰带 BlockBlend 身份元数据、且属于指定 armature 的对象；用户的
+    其它 Blender 对象和其它模型保持不变。子对象先删，避免 Blender 在
+    删除父级时留下悬挂 parent/孤立 mesh。
+    """
+    if arm is None:
+        return 0
+    objects = list(getattr(scene, "objects", ()) or ())
+    doomed = []
+    for obj in objects:
+        if obj is arm:
+            doomed.append(obj)
+            continue
+        if getattr(obj, "type", None) != 'MESH':
+            continue
+        if getattr(obj, "parent", None) is arm and obj.get("blockblend_bb") is not None:
+            doomed.append(obj)
+    # 先清理 mesh，再清理 armature；data API 可在 operator/撤销上下文中安全运行。
+    for obj in reversed(doomed):
+        try:
+            bpy.data.objects.remove(obj, do_unlink=True)
+        except Exception:
+            try:
+                scene.objects.unlink(obj)
+            except Exception:
+                pass
+    if getattr(scene, "blockblend_active_armature", None) is arm:
+        scene.blockblend_active_armature = None
+    return len(doomed)
 
 
 class BlockBlendPanel(bpy.types.Panel):
@@ -211,6 +256,7 @@ class BlockBlendPanel(bpy.types.Panel):
             col = layout.column(align=True)
             col.scale_y = 1.4
             col.operator("blockblend.pull", text="导入模型与动画", icon='IMPORT')
+            layout.prop(scene, "blockblend_replace_on_pull", text="拉取时替换活动模型")
             layout.label(text="导入后，确认编辑即可自动同步", icon='INFO')
             if scene.blockblend_last_error:
                 layout.label(text=scene.blockblend_last_error, icon='ERROR')
@@ -224,6 +270,12 @@ class BlockBlendPanel(bpy.types.Panel):
         else:
             row.operator("blockblend.start", text="开始同步", icon='PLAY')
         layout.label(text=f"模型：{arm.name}", icon='ARMATURE_DATA')
+        managed = [o for o in (getattr(scene, "objects", ()) or ())
+                   if getattr(o, "type", None) == 'ARMATURE'
+                   and o.get("blockblend_bb_bones")]
+        if len(managed) > 1 and hasattr(scene, "blockblend_active_armature"):
+            layout.prop(scene, "blockblend_active_armature", text="活动模型")
+        layout.prop(scene, "blockblend_replace_on_pull", text="拉取时替换活动模型")
         if scene.blockblend_last_error:
             box = layout.box()
             box.alert = True
@@ -315,7 +367,7 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
     bl_idname = "blockblend.pull"
     bl_label = "导入模型与动画"
     bl_description = ("从 Blockbench 一次导入模型、贴图和动画，并开启确认后自动同步。"
-                      "每次导入会新增一套对象，不替换已有模型。导入期间可取消："
+                      "默认新增一套对象，也可勾选替换当前活动模型。导入期间可取消："
                       "UI 不卡死，ESC 取消")
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -360,6 +412,12 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
             # _ensure_material_nodes 按纹理名赋图——texture 直接带过来。
             # 导入期间挂起 watcher：分块 flush 会持续触发 depsgraph，不挂起
             # 会把半成品场景推给 Blockbench。
+            if getattr(context.scene, "blockblend_replace_on_pull", False):
+                old_arm = _mcblend_arm(context.scene)
+                if old_arm is not None:
+                    removed = _remove_managed_model(context.scene, old_arm)
+                    if removed:
+                        context.scene.blockblend_last_sync = "已替换旧模型"
             from . import watcher
             watcher.suspend()
             self._suspended = True

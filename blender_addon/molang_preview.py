@@ -22,6 +22,22 @@ _paused = 0
 _error = ""
 
 
+def _active_animation_arm(scene):
+    """选择 Molang 预览使用的 armature，与主序列化规则保持一致。"""
+    import bpy
+    candidates = [o for o in (getattr(scene, "objects", ()) or ())
+                  if getattr(o, "type", None) == 'ARMATURE'
+                  and o.get("blockblend_bb_bones") is not None
+                  and animlib.current_action(o) is not None]
+    selected = getattr(scene, "blockblend_active_armature", None)
+    if selected in candidates:
+        return selected
+    active = getattr(bpy.context, "active_object", None)
+    if active in candidates:
+        return active
+    return candidates[0] if candidates else None
+
+
 @contextlib.contextmanager
 def pause():
     global _paused
@@ -221,8 +237,7 @@ def on_frame(scene):
     if arm is None or animlib.active_id(arm) != _action_id:
         if arm is not None:
             restore_pose(scene, arm)
-        arm = next((o for o in scene.objects if o.type == 'ARMATURE'
-                    and animlib.current_action(o) is not None), None)
+        arm = _active_animation_arm(scene)
         if arm is None:
             return
         refresh(scene, arm)
@@ -255,8 +270,7 @@ def register():
 
 def _toggle(self, context):
     if self.blockblend_molang_preview:
-        arm = next((o for o in self.objects if o.type == 'ARMATURE'
-                    and animlib.current_action(o) is not None), None)
+        arm = _active_animation_arm(self)
         if arm:
             refresh(self, arm)
             apply(self, arm)

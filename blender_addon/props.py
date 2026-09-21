@@ -88,6 +88,16 @@ def register():
         name="BlockBlend Scene ID", default="",
         description="场景稳定标识；无需手动设置，插件自动生成",
     )
+    # 多模型场景的显式活动模型。序列化、动画库和面板都应使用同一套
+    # armature，不能因为对象列表顺序变化而把另一套模型推到 Blockbench。
+    bpy.types.Scene.blockblend_active_armature = bpy.props.PointerProperty(
+        name="BlockBlend 活动模型", type=bpy.types.Object,
+        description="当前同步的 BlockBlend armature；留空时使用当前活动对象或首个模型",
+    )
+    bpy.types.Scene.blockblend_replace_on_pull = bpy.props.BoolProperty(
+        name="拉取时替换活动模型", default=False,
+        description="拉取 Blockbench 模型前删除当前活动的 BlockBlend 模型，避免重复导入",
+    )
 
 
 def unregister():
@@ -102,6 +112,10 @@ def unregister():
         delattr(bpy.types.Object, "blockblend_id")
     if hasattr(bpy.types.Scene, "blockblend_id"):
         delattr(bpy.types.Scene, "blockblend_id")
+    if hasattr(bpy.types.Scene, "blockblend_active_armature"):
+        delattr(bpy.types.Scene, "blockblend_active_armature")
+    if hasattr(bpy.types.Scene, "blockblend_replace_on_pull"):
+        delattr(bpy.types.Scene, "blockblend_replace_on_pull")
     try:
         bpy.utils.unregister_class(BlockBlendPreferences)
     except RuntimeError:

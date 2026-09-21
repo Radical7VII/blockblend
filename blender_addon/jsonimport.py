@@ -1022,6 +1022,8 @@ class GeometryImport:
                 u0, v0 = (float(x) for x in (f.get("uv") or [0.0, 0.0]))
                 du, dv = (float(x) for x in
                           (f.get("uv_size") or [0.0, 0.0]))
+                # blockblend_bb.uv 保持旧版的矩形数组契约；面级纹理保留在
+                # blockblend_bb.uv_faces 中，避免旧回退路径读到 dict 破坏。
                 bb_uv[side] = [u0, v0, u0 + du, v0 + dv]
         if self._flip_origin is None:
             from .loader import _flip_origin, _flip_pivot, _flip_rotation
@@ -1034,6 +1036,9 @@ class GeometryImport:
             "pivot": self._flip_pivot(pivot),
             "rotation": self._flip_rotation(rotation),
             "inflate": inflate,
+            # 保留 Minecraft mirror 语义，正向 UV 反推时需要与导入时使用
+            # 同一套 CubePolygons 循环序；不把它烘焙丢失。
+            "mirror": mirror,
             "uv": bb_uv,
             "texture_size": c.get("_blockblend_texture_size") or ([self.tex_w, self.tex_h] if bb_uv else None),
             "uv_faces": c.get("_blockblend_faces"),
@@ -1047,12 +1052,29 @@ class GeometryImport:
             try:
                 from .importer import _ensure_material_nodes
                 mats = bpy.data.materials
-                mat = mats.get(tex) or mats.new(tex)
-                if len(obj.data.materials) == 0:
-                    obj.data.materials.append(mat)
-                else:
-                    obj.data.materials[0] = mat
-                _ensure_material_nodes(mat, tex)
+                names = [tex]
+                if isinstance(uv, dict):
+                    names.extend(str(f.get("texture")) for f in uv.values()
+                                 if f.get("texture"))
+                for name in dict.fromkeys(names):
+                    mat = mats.get(name) or mats.new(name)
+                    if obj.data.materials.get(name) is None:
+                        obj.data.materials.append(mat)
+                    _ensure_material_nodes(mat, name)
+                # 面级纹理只有在 Blender 有多个材质槽时才写入 polygon；
+                # 单材质 cube 仍保留 Blockbench 原有 per-face 纹理，避免
+                # 一次普通 Blender 几何编辑抹掉 BB 专属面贴图。
+                if len(obj.data.materials) > 1 and isinstance(uv, dict):
+                    for side, cube_polygon in zip(
+                            ("east", "north", "west", "south", "up", "down"), cp):
+                        face_data = uv.get(side) or {}
+                        face_name = face_data.get("texture")
+                        if not face_name:
+                            continue
+                        mat = obj.data.materials.get(str(face_name))
+                        if mat is not None:
+                            cube_polygon.side.material_index = list(
+                                obj.data.materials).index(mat)
             except Exception:
                 pass  # 离线/异常环境（fake bpy）不崩，纹理名已在存值
         self.cube_objs.append((obj, bname, rotation))

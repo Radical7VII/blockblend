@@ -4,7 +4,8 @@
 和固定尾长补偿。旋转映射 XZY → BB，几何来自当前网格与对象变换。
 统一骨架缩放烘焙进几何，整体位置/旋转由合成父组表示。
 
-保留导入 UV/材质元数据；当前仍不导出 Blender UV/材质编辑。
+保留导入 UV/材质元数据；mcblend 严格 cube 会反向导出当前 Blender UV，
+无法可靠识别的 UV 安全保留 Blockbench 原值。
 动画按相对 rest 的局部变换导出，必要时按场景帧率采样。
 具体约定与实测边界见 docs/specs/2026-09-12-confirm-sync-audit.md。
 """
@@ -232,6 +233,10 @@ _rest_cache_val: Optional[tuple] = None  # (bone_id_by_name, rest_pivot, rest_ro
 # clear_size_cache 兜底（与 UV 缓存同契约）；obj 级变化（改名/缩放/
 # sign/inflate）进 key 自动 miss。
 _size_cache: Dict[tuple, tuple] = {}
+# mcblend cube UV 反推缓存：UV 不随 bone 拖动变化；MESH depsgraph 事件由
+# clear_size_cache() 一并失效。缓存 None 也要记录，避免非 cube 每次重复跑
+# CubePolygonsSolver。
+_mc_uv_cache: Dict[tuple, Any] = {}
 
 
 def clear_rest_cache() -> None:
@@ -244,6 +249,7 @@ def clear_rest_cache() -> None:
 def clear_size_cache() -> None:
     """清几何 size/center 缓存（MESH 数据块事件/场景切换/stop 时调用）。"""
     _size_cache.clear()
+    _mc_uv_cache.clear()
 
 
 def _rest_cache_key_of(arm: Any, stored_bones: Dict[str, Any],
@@ -520,6 +526,45 @@ def _anim_fcurves(action: Any, arm: Any):
     return list(getattr(cb, "fcurves", []))
 
 
+def _action_sampling_slot(action: Any, preferred: Any = None) -> Any:
+    """返回 Action 对应的采样 slot，兼容 Blender 4.4+ 多 slot Action。"""
+    if preferred is not None:
+        try:
+            if preferred in (getattr(action, "slots", None) or ()):
+                return preferred
+        except Exception:
+            pass
+    try:
+        slots = getattr(action, "slots", None)
+        return slots[0] if slots and len(slots) else None
+    except (AttributeError, IndexError, TypeError):
+        return None
+
+
+def _set_action_for_sampling(animation_data: Any, action: Any) -> Any:
+    """切换 Action 并尽力切换其 slot，返回切换前 slot 供恢复。
+
+    Blender 4.4+ 的 Action.fcurves 已迁移到 slot/channelbag；只设置
+    ``animation_data.action`` 而不设置 ``action_slot`` 时，求值姿态和
+    channelbag 可能仍引用旧 Action 的 slot，导致多 Action 导出读错通道。
+    旧 Blender 没有 action_slot 时保持原行为。
+    """
+    if animation_data is None:
+        return None
+    old_slot = getattr(animation_data, "action_slot", None)
+    try:
+        animation_data.action = action
+    except Exception:
+        return old_slot
+    slot = _action_sampling_slot(action)
+    if slot is not None and hasattr(animation_data, "action_slot"):
+        try:
+            animation_data.action_slot = slot
+        except Exception:
+            pass
+    return old_slot
+
+
 def _anim_binding(action: Any, scene: Any, scale: float, fps: float,
                   ignored_mesh: int, bone_channels: tuple) -> tuple:
     """动画绑定结构指纹（便宜，不读 keyframe 值）。
@@ -649,6 +694,21 @@ def _pose_delta_zero(rot: List[float], pos: List[float], scl: List[float],
         if abs(v - 1.0) > _POSE_DELTA_EPS:
             return False
     return True
+
+
+def _expanded_bake_frames(frames: Any) -> set:
+    """把需要烘焙的关键帧范围扩展为包含端点的整数场景帧。
+
+    Blender 的 Bezier/quaternion/大幅旋转通道不能直接映射成 Minecraft
+    插值；采样器需要在原始 subframe 键与整数场景帧上求值。该纯函数独立
+    出来供离线 golden test 锁定边界，调用方再把结果写回通道帧集合。
+    """
+    expanded = set(frames or ())
+    if not expanded:
+        return expanded
+    expanded.update(range(math.ceil(min(expanded)),
+                          math.floor(max(expanded)) + 1))
+    return expanded
 
 
 _LOOP_VALUES = ("once", "loop", "hold")
@@ -900,7 +960,11 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         for key in baked:
             frames = bone_frames.get(key)
             if frames:
-                frames.update(range(math.ceil(min(frames)), math.floor(max(frames)) + 1))
+                frames = _expanded_bake_frames(frames)
+                # 采样循环既用 frames_all 枚举候选帧，又用
+                # bone_frames[key] 判断该通道是否在该帧取值；必须回写扩展后
+                # 的集合，否则 Bezier/四元数所谓“烘焙”实际上仍只采样原始键。
+                bone_frames[key] = frames
                 for f in frames:
                     interp_at[(*key, f)] = 'LINEAR'
         frames_all = sorted({f for fs in bone_frames.values() for f in fs})
@@ -1019,8 +1083,11 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             identity.identity()
             pb.matrix_basis = identity
     def restore_pose():
-        if ad is not None and original_slot is not None:
-            ad.action_slot = original_slot
+        if ad is not None and hasattr(ad, "action_slot"):
+            try:
+                ad.action_slot = original_slot
+            except Exception:
+                pass
         for pb, matrix, channels in pose_state:
             pb.matrix_basis = matrix
             for name, value in channels.items():
@@ -1049,7 +1116,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         orig = getattr(ad, "action", None)
         try:
             if ad is not None:
-                ad.action = active
+                _set_action_for_sampling(ad, active)
             reset_pose()
             e = sample_one(active, allow_empty=(managed_active or not _is_bb_origin(active)))
             anims = [e] if e is not None else []
@@ -1069,7 +1136,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
     try:
         for (cand_e, cand) in pairs:
             if ad is not None:
-                ad.action = cand
+                _set_action_for_sampling(ad, cand)
             if cand_e is not None:
                 allow_empty = ((managed_active and cand is active)
                                or cand_e.get("origin", "blender") != "bb")
@@ -1141,6 +1208,176 @@ def _apply_rig_transform(payload, arm, centered_grid):
                             key[side] = [v*factor for v in key[side]]
 
 
+def _select_armature(scene: Any, objects: Any, armatures: List[Any],
+                     managed: List[Any], active: Any = None) -> Any:
+    """选择当前同步模型，保证所有同步入口使用同一套 armature。
+
+    优先级：Scene.blockblend_active_armature（显式、可保存）→ 当前活动
+    armature → 第一个受管理 armature → 第一个 armature。显式选择失效或
+    指向未管理对象时安全回退；离线 dict 场景不依赖 bpy。
+    """
+    selected = getattr(scene, "blockblend_active_armature", None)
+    if selected in managed:
+        return selected
+    if active is None:
+        try:
+            import bpy  # 延迟导入，保持离线序列化可测
+            active = getattr(bpy.context, "active_object", None)
+        except Exception:
+            active = None
+    if active in managed:
+        return active
+    if managed:
+        return managed[0]
+    if active in armatures:
+        return active
+    return armatures[0]
+
+
+def _mc_texture_size(obj: Any, stored: Any = None):
+    """返回 mcblend cube UV 反推使用的像素尺寸。
+
+    导入对象会在 ``blockblend_bb.texture_size`` 保存原始尺寸；若用户在
+    Blender 中换了材质图像，则优先使用当前 Image Texture 的尺寸。没有
+    可靠分母时返回 None，调用方必须保留 Blockbench 原有 UV。
+    """
+    candidates = []
+    if stored is not None:
+        candidates.append(stored)
+    mesh = getattr(obj, "data", None)
+    for mat in getattr(mesh, "materials", None) or []:
+        tree = getattr(mat, "node_tree", None)
+        for node in getattr(tree, "nodes", None) or []:
+            size = getattr(getattr(node, "image", None), "size", None)
+            if size is not None:
+                candidates.insert(0, size)
+    for size in candidates:
+        try:
+            w, h = int(size[0]), int(size[1])
+            if w > 0 and h > 0:
+                return [w, h]
+        except (TypeError, ValueError, IndexError):
+            continue
+    return None
+
+
+def _solve_mc_face_uv(values: List[tuple], width: float, height: float):
+    """逆 ``mcimport._set_uv``：四个 cp.order 角点 → BB UV 矩形。
+
+    ``_set_uv`` 的逻辑顺序是 left-down, right-down, right-up, left-up。
+    通过四个旋转候选反解矩形和 face.rotation；不满足矩形约束时返回
+    None，避免把任意扭曲 UV 近似成错误的 cube UV。
+    """
+    if len(values) != 4 or width <= 0 or height <= 0:
+        return None
+    # Blender UV 的 V 轴向上，转换为 Blockbench/Minecraft 左上原点。
+    points = [(float(u) * width, (1.0 - float(v)) * height)
+              for u, v in values]
+    base = ((0, 1), (1, 1), (1, 0), (0, 0))
+    matches = []
+    for quarter in range(4):
+        edges = [[], [], [], []]  # u0, u1, v0, v1
+        for (u, v), (bu, bv) in zip(points, base):
+            # 同 coord.rot_uv_corner：内容顺时针旋转 quarter 次。
+            a, b = bu, bv
+            for _ in range(quarter):
+                a, b = 1 - b, a
+            edges[0 if a == 0 else 1].append(u)
+            edges[2 if b == 0 else 3].append(v)
+        if any(not edge for edge in edges):
+            continue
+        if any(max(edge) - min(edge) > 1e-4 for edge in edges):
+            continue
+        rect = [sum(edges[0]) / len(edges[0]),
+                sum(edges[2]) / len(edges[2]),
+                sum(edges[1]) / len(edges[1]),
+                sum(edges[3]) / len(edges[3])]
+        if rect[2] - rect[0] <= 1e-6 or rect[3] - rect[1] <= 1e-6:
+            continue
+        matches.append((rect, quarter * 90))
+    if not matches:
+        return None
+    # 与 coord.solve_face_uv 一致：优先未翻转矩形，避免 180° 等价表示
+    # 在每轮往返时改变指纹。
+    for rect, rotation in matches:
+        if rect[0] <= rect[2] and rect[1] <= rect[3]:
+            return {"uv": [float(x) for x in rect], "rotation": rotation}
+    rect, rotation = matches[0]
+    return {"uv": [float(x) for x in rect], "rotation": rotation}
+
+
+def _mc_cube_uv(obj: Any, tex_size: Any, mirror: bool = False):
+    """从 mcblend 导入的严格 cube 当前 UV 层反推六面 BB UV。
+
+    该路径与 ``jsonimport._do_cube`` 配对：两者都通过
+    ``mcimport.CubePolygons`` 识别面的 cp.order，因此不依赖 Blender 固定
+    面序。非严格盒子、缺 UV 层、缺纹理尺寸或任一面无法反解时返回 None，
+    其含义是“不要碰 Blockbench 现有面数据”。
+    """
+    try:
+        size = _mc_texture_size(obj, tex_size)
+        if size is None:
+            return None
+        mesh = getattr(obj, "data", None)
+        materials = getattr(mesh, "materials", None)
+        material_key = tuple(getattr(m, "name", "") for m in (materials or ()))
+        cache_key = (id(mesh), int(size[0]), int(size[1]), bool(mirror), material_key)
+        if cache_key in _mc_uv_cache:
+            return _mc_uv_cache[cache_key]
+        layer = getattr(getattr(getattr(obj, "data", None), "uv_layers", None),
+                        "active", None)
+        data = getattr(layer, "data", None) if layer is not None else None
+        if not data:
+            _mc_uv_cache[cache_key] = None
+            return None
+        from .mcimport import CubePolygons
+        polygons = CubePolygons.build(obj, bool(mirror))
+        result = {}
+        for name, cube_polygon in zip(
+                ("east", "north", "west", "south", "up", "down"),
+                polygons):
+            poly = cube_polygon.side
+            loops = list(getattr(poly, "loop_indices", []) or [])
+            vertices = list(getattr(poly, "vertices", []) or [])
+            order = tuple(cube_polygon.order)
+            if len(loops) != 4 or len(vertices) != 4 or len(order) != 4:
+                _mc_uv_cache[cache_key] = None
+                return None
+            values = []
+            for logical_index in order:
+                loop_index = loops[logical_index]
+                if loop_index >= len(data):
+                    _mc_uv_cache[cache_key] = None
+                    return None
+                uv = getattr(data[loop_index], "uv", None)
+                if uv is None:
+                    _mc_uv_cache[cache_key] = None
+                    return None
+                values.append((float(uv[0]), float(uv[1])))
+            face = _solve_mc_face_uv(values, float(size[0]), float(size[1]))
+            if face is None:
+                _mc_uv_cache[cache_key] = None
+                return None
+            materials = getattr(mesh, "materials", None)
+            # 单材质 cube 无法表达面级纹理；省略 texture 字段可让 BB 保留
+            # 原有 per-face 贴图。多个材质槽时才把当前 polygon 的材质名带回。
+            if materials is not None and len(materials) > 1:
+                try:
+                    material = materials[poly.material_index]
+                    texture_name = getattr(material, "name", None)
+                    if texture_name:
+                        face["texture"] = str(texture_name)
+                except (IndexError, AttributeError, TypeError):
+                    pass
+            result[name] = face
+        result = result or None
+        _mc_uv_cache[cache_key] = result
+        return result
+    except Exception:
+        # UV 编辑不应阻塞几何同步；安全回退为 uv=null（applier 保留 BB 面）。
+        return None
+
+
 def serialize_mc_scene(scene: Any, scale: float = 16.0,
                        anim_dirty: bool = True,
                        return_ignored: bool = False,
@@ -1161,7 +1398,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         empty = _empty_payload(scene, scale)
         return (empty, 0) if return_ignored else empty
     managed = [o for o in armatures if o.get("blockblend_bb_bones") is not None]
-    arm = managed[0] if managed else armatures[0]
+    arm = _select_armature(scene, objects, armatures, managed)
     stored_bones = _as_dict(arm.get("blockblend_bb_bones")) or {}
     if managed:
         stored_bones = _sync_bone_identity(arm, stored_bones)
@@ -1319,7 +1556,19 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         uv: Optional[Dict[str, Any]] = None
         raw_uv = sv.get("uv")
         raw_faces = sv.get("uv_faces")
-        if isinstance(raw_faces, dict):
+        # Mcblend cube：优先从当前 Blender UV 层反推。无法严格识别时
+        # 回退导入存值，避免 UV 编辑异常把 Blockbench 面数据清空。
+        current_uv = _mc_cube_uv(
+            o, sv.get("texture_size"), bool(sv.get("mirror", False)))
+        if current_uv is not None:
+            # 导入时被禁用的面不在 uv_faces 中；保留其禁用状态，即使
+            # Blender 的 UV 层仍然为它们保留了默认四边形。
+            if isinstance(raw_faces, dict):
+                uv = {side: face for side, face in current_uv.items()
+                      if side in raw_faces}
+            else:
+                uv = current_uv
+        elif isinstance(raw_faces, dict):
             uv = raw_faces
         elif isinstance(raw_uv, dict) and raw_uv:
             uv = {}
@@ -1385,13 +1634,13 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
     armatures = [o for o in objects if getattr(o, "type", None) == 'ARMATURE']
     if not armatures:
         return None
-    # 优先用户正在操作的 armature（active_object 是 ARMATURE 时）；多 armature
-    # 场景下 armatures[0] 可能是未操作的那个 → pose 全 0（2026-08-23 实测）。
-    if active is not None and getattr(active, "type", None) == 'ARMATURE' \
-            and active in armatures:
-        arm = active
-    else:
-        arm = armatures[0]
+    # 与完整序列化共用活动模型选择：显式场景选择优先，其次当前活动
+    # armature，最后才回退首个模型。多模型场景不能因为列表顺序变化而
+    # 把另一套模型的 pose 发到 Blockbench。
+    arm = _select_armature(scene, objects, armatures,
+                           [o for o in armatures
+                            if o.get("blockblend_bb_bones") is not None],
+                           active=active)
     stored_bones = _as_dict(arm.get("blockblend_bb_bones")) or {}
     centered_grid = bool(arm.get("blockblend_centered_grid", True))
     _, bone_id_by_name, _rest_pivot_abs, rest_rot, rest_pivot_local = \

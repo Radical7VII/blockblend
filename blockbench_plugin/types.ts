@@ -11,6 +11,8 @@ export interface CubeFaceUV {
   uv: [number, number, number, number];
   /** 面 UV 旋转（0/90/180/270，BB face.rotation） */
   rotation: number;
+  /** 面级纹理名；缺失时沿用 cube.texture/Blockbench 原有面纹理。 */
+  texture?: string | null;
 }
 
 export interface CubePayload {

@@ -38,7 +38,7 @@
 | D1 | 数据模型与身份（01） | 稳定 id ↔ uuid、类型覆盖、层级树、reparent 对账、Property 驱动序列化 | [已实现]（reparent round-trip 2026-08-23 测试锁定） |
 | D2 | 坐标与变换（02） | 坐标映射、枢轴、inflate/stretch、镜像、reparent 补偿、格式能力感知（centered_grid） | [已实现]（F2.6 2026-08-23） |
 | D3 | 动画（03） | keyframe rest delta、插值映射、时间模式、loop、Molang、uniform、pose 操作同步 | 双体系 BL→BB [已实现]（F3.1-3.5 + F3.10 pose 预览 2026-08-23）；BB→BL 动画导入 [已实现]（2026-09-06：受控按钮 + 首导入携带；loop hold/pre-post/Molang 表达式与动画级字段，见 anim-s2s3 spec） |
-| D4 | UV（04） | per-face UV、box_uv 重建、v 翻转、rotation 规范化、纹理尺寸 | 旧体系 [已实现]；serialize_mc 编辑检测 [迁移中] |
+| D4 | UV（04） | per-face UV、box_uv 重建、v 翻转、rotation 规范化、纹理尺寸 | [已实现]（mcblend 严格 cube 反推 2026-09-20） |
 | D5 | 纹理（05） | 位图传输、flipbook、图层、材质组/PBR | 位图 [已实现]；flipbook/图层 [待做] |
 | D6 | 文件格式与 IO（06） | 快照投影、格式能力读取、离线 JSON 导入、版本迁移 | 快照/导入/格式能力读取 [已实现]（F6.3 2026-08-23）；版本迁移 F6.4 [待做] |
 | D7 | 预览与显示（07） | DisplaySlot、display 槽位预设 | [不做]（见 D7 理由） |
@@ -217,11 +217,15 @@
 
 **源码事实**：`face.uv=[u0,v0,u1,v1]` 纹素单位、左上原点、v 向下、镜像靠 `u0>u1`/`v0>v1`（04 §1）；GPU/Blender v 向上（`1-v/H`，04 §1、§8）；box_uv 十字布局由 `uv_offset+mirror_uv` 推导（04 §6.1）；面 rotation 0/90/180/270（04 §3）；MeshFace per-vertex UV（04 §4）；换算分母 `Project.getUVWidth/Height` 或 `texture.uv_width/height`（04 §8）。
 
-#### F4.1 正向（BL→BB）UV 提取 [已实现（旧体系）/ 迁移中（mcblend）]
+#### F4.1 正向（BL→BB）UV 提取 [已实现]
 
 - 旧体系：面靠**局部法线**定位（`face_from_local_normal`，与面序无关）、角点靠 BB 空间极值位定位、矩形与 rotation 由 `solve_face_uv` 反解；非严格盒子（面数≠6 或非法线）发 `uv:null`（「别碰」语义，防污染 BB 已展 UV，CLAUDE.md 硬边界）。
-- **迁移中**：serialize_mc 现读 jsonimport 存值（`blockblend_bb.uv`），Blender 里重新展 UV 不触发更新——需从当前状态反推（与几何反推同链路）：读 mesh.uv_layers 当前值 + `blockblend_texture_size` → 反解 face.uv/rotation。
+- **已实现（2026-09-20）**：serialize_mc 对 mcblend/armature 严格 cube 从当前 `mesh.uv_layers.active` + `blockblend_bb.texture_size` 反推六面 `face.uv/rotation`，复用 `mcimport.CubePolygons` 的面循环序。缺尺寸、非盒子或扭曲 UV 时返回 `uv:null`，接收端保留 BB 原面数据；旧导入存值仅作安全回退。
 - 依据：04 §8 换算公式 `umin=min(u0,u1)/W; vmax=1−min(v0,v1)/H`（v 翻转归一化）；04 §5 UV↔3D 映射表（面 UV 轴对应）。
+
+面级纹理：SyncPayload 的 `CubeFaceUV.texture` 可选地携带纹理名。Blockbench
+端从 `face.texture` 输出；Blender 端仅在对象存在多个材质槽时写入对应 polygon，
+单材质对象省略该字段，从而保留 Blockbench 原有的面级贴图。
 
 #### F4.2 反向（BB→BL）UV 还原 [已实现]
 
@@ -238,11 +242,10 @@
 - 源码：rotation 180° 与「u0↔u1、v0↔v1 对调」产生相同 UV（04 §9.3 mirrorX/Y swap + §10.8 二义性）。
 - 设计（已实现）：反向提取时规范化取**未翻转矩形**（BB 自身 UV 编辑器输出形态），否则每次 round-trip 改写 → 指纹抖动触发多余推送；真正镜像面（无未翻转解）回退首候选（CLAUDE.md 硬边界）。
 
-#### F4.5 per-face 贴图差异 [已实现（保留语义）/ 待做（传输）]
+#### F4.5 per-face 贴图差异 [已实现]
 
 - BB 六面可各贴不同纹理（04 §2 `face.texture` 每面独立）；Blender 一个对象只有一个材质名。
-- 现状：BL→BB `applyCubeFaces` **只在面原本无纹理时指派**（不抹掉 BB 手工维护的每面贴图）；BB→BL 导入按 cube 主纹理归一化。
-- 待做：协议扩展 per-face texture 字段（六面各发材质名/纹理 uuid），BL 端按面建材质槽（6 槽或 nodes）。
+- 现状：BL→BB `applyCubeFaces` 支持面级 `texture` 字段；缺字段时**只在面原本无纹理时指派**（不抹掉 BB 手工维护的每面贴图）。BB→BL 导入按面建立多个 Blender 材质槽；单材质 cube 仍按兼容策略保留 BB 面纹理。
 
 #### F4.6 纹理尺寸记录 [已实现]
 
@@ -394,7 +397,7 @@
 | v3 | textures（PNG base64） | F5.1 | [已实现] |
 | v4 | payload 头 `centered_grid` | F2.6/F6.3 | [已实现]（2026-08-23） |
 | v4 | mesh 对象类型（vertices/faces/uv/seams/shading） | F8.1 | [待做] |
-| v4 | cube per-face texture（六面各材质名） | F4.5 | [待做] |
+| v4 | cube per-face texture（六面各材质名） | F4.5 | [已实现] |
 | v3 可选字段（2026-09-06 已落） | keyframe `post`/`expr`、animation `loop:'hold'` + 4 Molang 字段 | F3.5/3.6/S2-S3 | [已实现] |
 | v4 | animation 扩展：`uniform`/`quaternion_interpolation`/`rotation_global`（uniform 已定不传输——BB 自愈等价近似） | F3.8 | [待做] |
 | v5 | 权重（mesh 级 vertex_weights 或 armature 级） | F8.3 | [待做] |

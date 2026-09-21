@@ -58,7 +58,8 @@ def validate_payload(payload):
     """
     if (not isinstance(payload, dict)
             or payload.get('protocol') != 'blockblend'
-            or payload.get('version') != 3):
+            or payload.get('version') != 3
+            or payload.get('source') != 'blockbench'):
         return 'protocol mismatch'
     seq = payload.get('seq')
     if seq is not None and (not isinstance(seq, int) or seq < 0):

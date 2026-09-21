@@ -158,7 +158,8 @@
       "required": ["uv"],
       "properties": {
         "uv": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
-        "rotation": { "type": "number" }
+        "rotation": { "type": "number" },
+        "texture": { "type": ["string", "null"], "description": "可选面级纹理名；缺失时沿用 cube.texture 或保留接收端原值" }
       }
     },
     "keyframe": {

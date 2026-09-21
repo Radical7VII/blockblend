@@ -100,6 +100,15 @@ function resolveTexture(tex: Texture | string | false | undefined,
   return { name: t.name, width: t.width, height: t.height };
 }
 
+function resolveTextureName(tex: Texture | string | false | undefined): string | null {
+  if (!tex) return null;
+  if (typeof tex === 'string') {
+    const t = (Project.textures ?? []).find((x) => x.uuid === tex);
+    return t?.name ?? tex;
+  }
+  return typeof tex.name === 'string' ? tex.name : null;
+}
+
 type SnapshotResult =
   | { ok: true; payload: SyncPayload }
   | { ok: false; error: string };
@@ -485,9 +494,12 @@ function serializeAll(filter?: {
           if (!face || face.enabled !== false) {
             const fuv = (face?.uv ?? [0, 0, 0, 0]) as [number, number, number, number];
             if (fuv[0] !== fuv[2] || fuv[1] !== fuv[3]) {
+              const faceTexture = resolveTextureName(
+                face?.texture as Texture | string | false | undefined);
               (uv ??= {})[dir] = {
                 uv: [...fuv] as [number, number, number, number],
                 rotation: face?.rotation ?? 0,
+                ...(faceTexture ? { texture: faceTexture } : {}),
               };
             }
           }

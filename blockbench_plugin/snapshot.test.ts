@@ -376,6 +376,23 @@ test('cube 带纹理 → 六面 uv 矩形 + 材质名 + 纹理尺寸', () => {
   assert.equal(Object.keys(c.uv).length, 6);
 });
 
+test('cube 面级纹理进入对应 UV 面载荷', () => {
+  reset();
+  const a = new MockTexture({ name: 'skin' });
+  const b = new MockTexture({ name: 'overlay' });
+  (Project as any).textures = [a, b];
+  Outliner.root = [new MockCube({
+    from: [0, 0, 0], to: [8, 8, 8], texture: a.uuid,
+    faces: {
+      north: { uv: [0, 0, 8, 8], enabled: true, texture: b.uuid },
+      south: { uv: [8, 0, 16, 8], enabled: true, texture: a.uuid },
+    },
+  })];
+  const c = (serializeProject() as { ok: true; payload: any }).payload.cubes[0];
+  assert.equal(c.uv.north.texture, 'overlay');
+  assert.equal(c.uv.south.texture, 'skin');
+});
+
 test('enabled=false 的面不进 uv', () => {
   reset();
   const tex = new MockTexture({ name: 't' });

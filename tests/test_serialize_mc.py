@@ -15,6 +15,10 @@ import numpy as np
 import pytest
 
 from blender_addon.serialize_mc import (serialize_mc_scene, _pivot_from_bl,
+                                        _select_armature,
+                                        _solve_mc_face_uv,
+                                        _expanded_bake_frames,
+                                        _action_sampling_slot,
                                         _rotation_from_euler_xzy,
                                         _size_origin_from_verts,
                                         _mat_to_euler_xzy,
@@ -168,6 +172,60 @@ def _payload(bones, cubes):
 
 def _scene(arm, cubes):
     return {"objects": [arm] + cubes, "name": "x"}
+
+
+def test_select_armature_prefers_explicit_scene_model():
+    """多模型场景必须按显式活动模型序列化，不能依赖对象列表顺序。"""
+    first = _FakeArm([], stored={"blockblend_bb_bones": {}})
+    second = _FakeArm([], stored={"blockblend_bb_bones": {}})
+    scene = types.SimpleNamespace(blockblend_active_armature=second)
+    assert _select_armature(scene, [first, second], [first, second],
+                            [first, second]) is second
+
+
+def test_select_armature_falls_back_to_active_then_managed():
+    """失效的显式选择安全回退活动模型，再回退首个受管理模型。"""
+    first = _FakeArm([], stored={"blockblend_bb_bones": {}})
+    second = _FakeArm([], stored={"blockblend_bb_bones": {}})
+    scene = types.SimpleNamespace(blockblend_active_armature=None)
+    assert _select_armature(scene, [first, second], [first, second],
+                            [first, second], active=second) is second
+    assert _select_armature(scene, [first, second], [first, second],
+                            [first, second], active=None) is first
+
+
+def test_mc_uv_inverse_of_importer_set_uv():
+    """mcblend cube UV 反推恢复像素矩形，不读导入时旧存值。"""
+    rect = [2.0, 3.0, 6.0, 7.0]
+    w = h = 16.0
+    values = [
+        (rect[0] / w, 1.0 - rect[3] / h),
+        (rect[2] / w, 1.0 - rect[3] / h),
+        (rect[2] / w, 1.0 - rect[1] / h),
+        (rect[0] / w, 1.0 - rect[1] / h),
+    ]
+    assert _solve_mc_face_uv(values, w, h) == {
+        "uv": rect, "rotation": 0,
+    }
+
+
+def test_mc_uv_inverse_rejects_distorted_face():
+    """任意扭曲的 UV 不应近似覆盖 Blockbench 的既有 UV。"""
+    values = [(0.0, 0.0), (0.5, 0.0), (0.7, 0.7), (0.0, 0.5)]
+    assert _solve_mc_face_uv(values, 16.0, 16.0) is None
+
+
+def test_baked_animation_frames_include_integer_samples_and_subframes():
+    """Bezier 等不可直接映射通道必须真的加入整数采样帧。"""
+    assert _expanded_bake_frames({1.25, 3.75}) == {1.25, 2, 3, 3.75}
+    assert _expanded_bake_frames({2.0}) == {2.0}
+
+
+def test_action_sampling_slot_prefers_explicit_slot_then_first_slot():
+    first, second = object(), object()
+    action = types.SimpleNamespace(slots=[first, second])
+    assert _action_sampling_slot(action) is first
+    assert _action_sampling_slot(action, second) is second
 
 
 # ── 纯函数反推数学 ────────────────────────────────────────────────
