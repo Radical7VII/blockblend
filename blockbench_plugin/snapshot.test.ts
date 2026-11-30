@@ -881,3 +881,73 @@ test('serializeIncremental 失败时保留错误信息（Outliner 未就绪）',
   if (!r.ok) assert.match(r.error, /Outliner/);
   (globalThis as any).Outliner = orig;
 });
+
+test('HD/flipbook 纹理：texture_size 走 UV 空间（getUVWidth/Project.texture_width）而非像素宽高', () => {
+  reset();
+  const hdTex = Object.assign(new MockTexture({ name: 'hd.png', width: 64, height: 256 }), {
+    getUVWidth: () => 16,
+    getUVHeight: () => 16,
+  });
+  (Project as any).textures = [hdTex];
+  Outliner.root = [new MockCube({
+    from: [0, 0, 0], to: [8, 8, 8], texture: hdTex.uuid,
+    faces: { north: { uv: [0, 0, 8, 8], rotation: 0, enabled: true, texture: hdTex.uuid } },
+  })];
+  const r = serializeProject();
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.deepEqual(r.payload.cubes[0].texture_size, [16, 16], 'UV 归一化分母必须取 UV 空间而非像素尺寸');
+});
+
+test('face.texture === null（Blockbench 剔除面）不进 uv 且触发指纹变化', () => {
+  reset();
+  const c = new MockCube({
+    from: [0, 0, 0], to: [8, 8, 8],
+    faces: {
+      north: { uv: [0, 0, 8, 8], rotation: 0, enabled: true, texture: false },
+      south: { uv: [0, 0, 8, 8], rotation: 0, enabled: true, texture: null },
+    },
+  });
+  Outliner.root = [c];
+  const r = serializeProject();
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.ok(r.payload.cubes[0].uv?.north);
+  assert.equal(r.payload.cubes[0].uv?.south, undefined, 'texture===null 的面视为禁用面不导出');
+  const fp1 = projectFingerprint();
+  c.faces.south.texture = false;
+  assert.notEqual(projectFingerprint(), fp1, 'texture null→false 必须改变指纹');
+});
+
+test('Mesh 导出使用 getSortedVertices() 凸序与纹理名，动画导出 snapping 为 fps，快照含工程绑定字段', () => {
+  reset();
+  const savedUuid = (Project as any).uuid;
+  (Project as any).uuid = 'bb-proj-uuid-1';
+  const tex = new MockTexture({ name: 'mesh_skin.png', width: 32, height: 32 });
+  (Project as any).textures = [tex];
+  const mesh = new MockPolyMesh();
+  (mesh.faces as any).quad = {
+    vertices: ['a', 'c', 'b', 'd'],
+    getSortedVertices: () => ['a', 'b', 'd', 'c'],
+    uv: { a: [0, 0], b: [8, 0], c: [0, 8], d: [8, 8] },
+    texture: tex.uuid,
+  };
+  (mesh.vertices as any).d = [2, 2, 0];
+  Outliner.root = [mesh];
+  const anim = Object.assign(new MockAnimation({ name: 'Run', length: 1, loop: 'loop' }), { snapping: 30 });
+  AnimationItem.all = [anim];
+  try {
+    const r = serializeProject();
+    assert.equal(r.ok, true);
+    if (!r.ok) return;
+    assert.deepEqual(r.payload.meshes?.[0].faces.quad.vertices, ['a', 'b', 'd', 'c']);
+    assert.equal(r.payload.meshes?.[0].faces.quad.texture, 'mesh_skin.png', 'Mesh 面纹理按名称导出');
+    assert.equal(r.payload.animations[0].fps, 30, '动画 fps 取自 anim.snapping');
+    assert.equal(r.payload.project_id, 'bb-proj-uuid-1');
+    assert.equal(r.payload.project_name, 'TestProject');
+    assert.equal(typeof r.payload.session_id, 'string');
+    assert.equal(typeof r.payload.revision, 'number');
+  } finally {
+    (Project as any).uuid = savedUuid;
+  }
+});

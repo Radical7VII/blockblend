@@ -150,3 +150,109 @@ test('POST /mode 路由到 onMode，校验 mode 取值（2026-08-22）', async (
     await server.stop();
   }
 });
+
+test('P0 路由：/health 返回完整绑定信息，/sync /mode /anim-active 支持 409 冲突与非 ASCII 请求体', async () => {
+  let seenModeTarget: string | undefined;
+  let seenAnimTarget: string | undefined;
+  const cb = {
+    onHealth: () => ({
+      ok: true, protocol: 'blockblend',
+      project_id: 'proj-1', project_name: '测试工程',
+      format: 'bedrock', centered_grid: true,
+      session_id: 'sess-1', revision: 7,
+    }),
+    onSnapshot: () => ({ ok: true }),
+    onSync: (p: { target_project_id?: string }) => {
+      if (p.target_project_id && p.target_project_id !== 'proj-1') {
+        return {
+          ok: false, status: 409, code: 'project_mismatch',
+          error: 'mismatch', project_id: 'proj-1', session_id: 'sess-1', revision: 7,
+        };
+      }
+      return {
+        ok: true, applied: { bones: 0, cubes: 0, meshes: 0, animations: 0 },
+        project_id: 'proj-1', session_id: 'sess-1', revision: 8,
+      };
+    },
+    onMode: (_mode: 'edit' | 'animate', targetProjectId?: string) => {
+      seenModeTarget = targetProjectId;
+      if (targetProjectId && targetProjectId !== 'proj-1') {
+        return { ok: false, status: 409, code: 'project_mismatch', error: 'mismatch' };
+      }
+      return { ok: true };
+    },
+    onAnimActive: (_id: string, targetProjectId?: string) => {
+      seenAnimTarget = targetProjectId;
+      if (targetProjectId && targetProjectId !== 'proj-1') {
+        return { ok: false, status: 409, code: 'project_mismatch', error: 'mismatch' };
+      }
+      return { ok: true };
+    },
+  } as unknown as Ctor[1];
+  const server = new BlockBlendServer(netModule, cb);
+  await server.start(0);
+  const addr = (server as unknown as { server: net.Server }).server.address() as net.AddressInfo;
+  const base = `http://127.0.0.1:${addr.port}`;
+  try {
+    const h = await fetch(`${base}/health`);
+    assert.equal(h.status, 200);
+    const hj = await h.json();
+    assert.equal(hj.project_id, 'proj-1');
+    assert.equal(hj.revision, 7);
+
+    // /sync 409 conflict
+    const syncBody = {
+      protocol: 'blockblend', version: 3, source: 'blender',
+      scene_id: '中文场景', scale: 16, bones: [], cubes: [], animations: [],
+      target_project_id: 'other-proj',
+    };
+    const rConflict = await fetch(`${base}/sync`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(syncBody),
+    });
+    assert.equal(rConflict.status, 409);
+    const cj = await rConflict.json();
+    assert.equal(cj.code, 'project_mismatch');
+    assert.equal('status' in cj, false, '内部 status 字段不泄漏到 JSON 体');
+
+    // /mode & /anim-active 409 conflict + target_project_id 透传
+    const rm = await fetch(`${base}/mode`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'animate', target_project_id: 'other-proj' }),
+    });
+    assert.equal(rm.status, 409);
+    assert.equal(seenModeTarget, 'other-proj');
+
+    const ra = await fetch(`${base}/anim-active`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'a1', target_project_id: 'other-proj' }),
+    });
+    assert.equal(ra.status, 409);
+    assert.equal(seenAnimTarget, 'other-proj');
+
+    // 原始 socket 测试：非 ASCII 请求头 + 分包 UTF-8 body 不发生字节偏移错位
+    const rawResp = await new Promise<string>((resolve, reject) => {
+      const payloadStr = JSON.stringify({ ...syncBody, target_project_id: 'proj-1' });
+      const payloadBuf = Buffer.from(payloadStr, 'utf-8');
+      const headerBuf = Buffer.from(
+        `POST /sync HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Label: 测试头\r\nContent-Length: ${payloadBuf.length}\r\n\r\n`,
+        'utf-8',
+      );
+      const sock = net.createConnection(addr.port, '127.0.0.1', () => {
+        sock.write(headerBuf.subarray(0, 25));
+        setTimeout(() => {
+          sock.write(Buffer.concat([headerBuf.subarray(25), payloadBuf.subarray(0, 10)]));
+          setTimeout(() => sock.write(payloadBuf.subarray(10)), 5);
+        }, 5);
+      });
+      const chunks: Buffer[] = [];
+      sock.on('data', (c) => chunks.push(c));
+      sock.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
+      sock.on('error', reject);
+    });
+    assert.match(rawResp, /^HTTP\/1\.1 200 OK/);
+    assert.match(rawResp, /"revision":8/);
+  } finally {
+    await server.stop();
+  }
+});

@@ -169,13 +169,17 @@ test('cubeSig 覆盖 uv/texture/visibility：只改这些也算 updated', () => 
   // 丢失。全量同步路径（手动对齐、重复推全量）会踩到。
   const base = cube('a');
   const cases: Array<[string, Partial<CubePayload>]> = [
-    ['uv', { uv: { north: { uv: [0, 0, 8, 8] } } }],
+    ['uv', { uv: { north: { uv: [0, 0, 8, 8], rotation: 0 } } }],
+    ['face_texture', { uv: { north: { uv: [0, 0, 8, 8], rotation: 0, texture: 'skin2' } } }],
     ['texture', { texture: 'skin' }],
     ['texture_size', { texture_size: [64, 32] }],
     ['visibility', { visibility: false }],
   ];
   for (const [label, over] of cases) {
-    const diff = computeDiff(payload([rootBone], [base]),
+    const prevCube = label === 'face_texture'
+      ? cube('a', { uv: { north: { uv: [0, 0, 8, 8], rotation: 0, texture: 'skin1' } } })
+      : base;
+    const diff = computeDiff(payload([rootBone], [prevCube]),
                              payload([rootBone], [cube('a', over)]));
     assert.deepEqual(diff.cubes.updated.map(c => c.id), ['a'],
                      `${label} 变化必须算 updated`);

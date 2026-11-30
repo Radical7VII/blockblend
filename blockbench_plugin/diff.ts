@@ -32,7 +32,7 @@ function cubeSig(c: CubePayload): string {
   const uv = c.uv ?? {};
   const uvSig = FACE_DIRS.map((d) => {
     const f = uv[d];
-    return f ? `${d}:${(f.uv ?? []).join(',')}:${f.rotation ?? 0}` : `${d}:`;
+    return f ? `${d}:${(f.uv ?? []).join(',')}:${f.rotation ?? 0}:${f.texture ?? ''}` : `${d}:`;
   }).join('|');
   return [c.name, c.bone, c.origin.join(','), c.size.join(','), c.pivot.join(','),
           c.rotation.join(','), c.inflate, c.mirror === true, uvSig, c.texture ?? '',

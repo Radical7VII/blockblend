@@ -48,21 +48,26 @@ function meshPayload(m: Mesh, bone: string): PolyMeshPayload {
   }
   const faces: PolyMeshPayload['faces'] = {};
   for (const [key, face] of Object.entries(m.faces ?? {})) {
+    const rawVerts = typeof (face as unknown as { getSortedVertices?: () => string[] }).getSortedVertices === 'function'
+      ? (face as unknown as { getSortedVertices: () => string[] }).getSortedVertices()
+      : face.vertices;
+    const orderedVerts = Array.isArray(rawVerts) && rawVerts.length ? [...rawVerts] : [...face.vertices];
     const uv: Record<string, [number, number]> = {};
-    for (const v of face.vertices) {
+    for (const v of orderedVerts) {
       if (face.uv?.[v]) uv[v] = [...face.uv[v]] as [number, number];
     }
-    faces[key] = { vertices: [...face.vertices], uv,
-      texture: typeof face.texture === 'string' ? face.texture
-        : (face.texture && typeof face.texture === 'object'
-          ? String((face.texture as Texture).uuid) : null) };
+    faces[key] = {
+      vertices: orderedVerts,
+      uv,
+      texture: resolveTextureName(face.texture as Texture | string | false | null | undefined),
+    };
   }
+  const uvSize = textureUVSize(null) ?? [16, 16];
   return { id: applier.getMeshId(m) ?? m.uuid, name: m.name, bone,
     pivot: [...m.origin] as [number, number, number],
     rotation: [...m.rotation] as [number, number, number],
     vertices, faces,
-    texture_size: [Number(typeof Project === 'undefined' ? 16 : Project.texture_width ?? 16),
-      Number(typeof Project === 'undefined' ? 16 : Project.texture_height ?? 16)],
+    texture_size: uvSize,
     seams: { ...(m.seams ?? {}) }, shading: m.shading,
     visibility: m.visibility !== false };
 }
@@ -77,16 +82,49 @@ function centeredGrid(): boolean {
 
 type FaceDir = typeof FACE_DIRS[number];
 
-// cube 主纹理 → 名字 + 尺寸（Blender 端 UV 归一化用）。
+/** 解析 Blockbench UV 空间尺寸（归一化分母，对齐 Cube.updateUV / Project.getUVWidth）：
+ *  HD 贴图（如 64×64 PNG 映射到 16×16 UV）或 flipbook 序列图时，face.uv 单位是
+ *  UV 空间而非图片像素；优先取 Texture.getUVWidth/Height → per_texture_uv_size →
+ *  Project.texture_width/height → 回退图片宽高（测试桩/缺省兼容）。 */
+function textureUVSize(t: Texture | null | undefined): [number, number] | null {
+  if (t) {
+    const anyT = t as unknown as {
+      getUVWidth?: () => number;
+      getUVHeight?: () => number;
+      uv_width?: number;
+      uv_height?: number;
+    };
+    if (typeof anyT.getUVWidth === 'function' && typeof anyT.getUVHeight === 'function') {
+      const w = Number(anyT.getUVWidth());
+      const h = Number(anyT.getUVHeight());
+      if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) return [w, h];
+    }
+    if (typeof Format !== 'undefined' && (Format as any)?.per_texture_uv_size
+        && Number(anyT.uv_width) > 0 && Number(anyT.uv_height) > 0) {
+      return [Number(anyT.uv_width), Number(anyT.uv_height)];
+    }
+  }
+  if (typeof Project !== 'undefined' && Project) {
+    const pw = Number((Project as any).texture_width);
+    const ph = Number((Project as any).texture_height);
+    if (Number.isFinite(pw) && pw > 0 && Number.isFinite(ph) && ph > 0) return [pw, ph];
+  }
+  if (t && Number(t.width) > 0 && Number(t.height) > 0) {
+    return [Number(t.width), Number(t.height)];
+  }
+  return null;
+}
+
+// cube 主纹理 → 名字 + UV 空间尺寸（Blender 端 UV 归一化用）+ 图片像素尺寸（指纹用）。
 // Cube.texture 可为 Texture 对象或 uuid 字符串；找不到返回 null。
 // 兜底：cube 级无纹理时找第一个启用面的 face.texture（bbmodel 常把纹理
 // 挂在 face 级）。
-function resolveTexture(tex: Texture | string | false | undefined,
+function resolveTexture(tex: Texture | string | false | null | undefined,
                         faces?: CubeFace[] | Record<string, CubeFace>) {
   if (!tex) {
     // face 级兜底：第一个带纹理的启用面
     for (const face of Object.values(faces ?? {})) {
-      if (face && face.enabled !== false && face.texture) {
+      if (face && face.enabled !== false && face.texture !== null && face.texture) {
         tex = face.texture;
         break;
       }
@@ -97,13 +135,20 @@ function resolveTexture(tex: Texture | string | false | undefined,
     ? (Project.textures ?? []).find((x) => x.uuid === tex)
     : tex;
   if (!t) return null;
-  return { name: t.name, width: t.width, height: t.height };
+  const uvSize = textureUVSize(t);
+  return {
+    name: t.name,
+    width: uvSize ? uvSize[0] : t.width,
+    height: uvSize ? uvSize[1] : t.height,
+    pixelWidth: t.width,
+    pixelHeight: t.height,
+  };
 }
 
-function resolveTextureName(tex: Texture | string | false | undefined): string | null {
+function resolveTextureName(tex: Texture | string | false | null | undefined): string | null {
   if (!tex) return null;
   if (typeof tex === 'string') {
-    const t = (Project.textures ?? []).find((x) => x.uuid === tex);
+    const t = (typeof Project !== 'undefined' ? (Project.textures ?? []) : []).find((x) => x.uuid === tex);
     return t?.name ?? tex;
   }
   return typeof tex.name === 'string' ? tex.name : null;
@@ -206,21 +251,16 @@ export function objectFingerprints(): Map<string, string> {
               ? String(((c as Cube & { texture?: string | Texture }).texture as Texture).uuid ?? '') : '');
           const texMeta = resolveTexture((c as Cube & { texture?: string | Texture }).texture, c.faces);
           const texSig = texMeta
-            ? `${texMeta.name}:${texMeta.width}x${texMeta.height}`
+            ? `${texMeta.name}:${texMeta.width}x${texMeta.height}:${texMeta.pixelWidth}x${texMeta.pixelHeight}`
             : (texRef ? `u:${texRef}` : '');
           const facesSig = FACE_DIRS.map((dir) => {
             const f = (c.faces as any)?.[dir];
             if (!f) return '';
-            // face.texture 可为 Texture 对象或 uuid 字符串——只用 uuid 参与
-            // 签名（不 JSON.stringify 整个对象：Texture 含 canvas/image 大
-            // 字段、键序不稳，极端循环引用会抛 TypeError 让指纹函数挂掉，
-            // detectAndPush 的 catch 吞异常 → 同步静默失效）。与 payload 的
-            // uv 输出（FACE_DIRS 顺序、{uv, rotation}）逐面对齐，避免
-            // 「指纹变但 payload 没变」的多余推送 / 漏推。
-            const texUuid = typeof f.texture === 'string' ? f.texture
-              : (f.texture && typeof f.texture === 'object'
-                ? String((f.texture as Texture).uuid ?? '') : '');
-            return `${dir}:${f.enabled !== false}:${(f.uv ?? []).join(',')}:${f.rotation ?? 0}:${texUuid}`;
+            const texUuid = f.texture === null ? 'null'
+              : (typeof f.texture === 'string' ? f.texture
+                : (f.texture && typeof f.texture === 'object'
+                  ? String((f.texture as Texture).uuid ?? '') : ''));
+            return `${dir}:${f.enabled !== false && f.texture !== null}:${(f.uv ?? []).join(',')}:${f.rotation ?? 0}:${texUuid}`;
           }).join('|');
           // visibility 进指纹：只在 BB 里点了眼睛时几何毫无变化，不进指纹
           // 就检测不到「有变化」，增量同步直接漏推（与 BL 端 _uv_sig 对称）。
@@ -490,12 +530,12 @@ function serializeAll(filter?: {
         // 字段（BL 端材质名 + UV 归一化）。
         for (const dir of FACE_DIRS) {
           const face = c.faces?.[dir];
-          // 只发启用面；无 faces 数据的面默认启用（保持旧行为）
-          if (!face || face.enabled !== false) {
+          // 只发启用面：Blockbench 用 enabled===false 或 texture===null 表示剔除面
+          if (!face || (face.enabled !== false && face.texture !== null)) {
             const fuv = (face?.uv ?? [0, 0, 0, 0]) as [number, number, number, number];
             if (fuv[0] !== fuv[2] || fuv[1] !== fuv[3]) {
               const faceTexture = resolveTextureName(
-                face?.texture as Texture | string | false | undefined);
+                face?.texture as Texture | string | false | null | undefined);
               (uv ??= {})[dir] = {
                 uv: [...fuv] as [number, number, number, number],
                 rotation: face?.rotation ?? 0,
@@ -585,7 +625,9 @@ function serializeAll(filter?: {
       name: anim.name,
       length: anim.length,
       loop: mapLoop(anim.loop),
-      fps: 24, // 仅供参考,Blender 端以本地 fps 换算帧号
+      fps: Number((anim as unknown as { snapping?: number }).snapping) > 0
+        ? Number((anim as unknown as { snapping: number }).snapping)
+        : 24,
       ...(anim.anim_time_update ? { anim_time_update: anim.anim_time_update } : {}),
       ...(anim.blend_weight ? { blend_weight: anim.blend_weight } : {}),
       ...(anim.start_delay ? { start_delay: anim.start_delay } : {}),
@@ -600,11 +642,16 @@ function serializeAll(filter?: {
 export function serializeProject(): SnapshotResult {
   const all = serializeAll();
   if ('error' in all) return { ok: false, error: all.error };
+  const binding = applier.getProjectInfo();
   const payload: SyncPayload = {
     protocol: 'blockblend',
     version: all.meshes.length ? 4 : 3,
     source: 'blockbench',
     scene_id: Project?.name ?? 'untitled',
+    ...(binding.project_id ? { project_id: binding.project_id } : {}),
+    ...(binding.project_name ? { project_name: binding.project_name } : {}),
+    session_id: binding.session_id,
+    revision: binding.revision,
     scale: 1.0, // 恒发 1.0,Blender 端用本地偏好 scale 换算
     bones: all.bones,
     cubes: all.cubes,

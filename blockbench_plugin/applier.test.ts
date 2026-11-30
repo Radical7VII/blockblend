@@ -36,6 +36,9 @@ class MockCube {
     // bug 的藏身处（2026-08-13）。
     this.inflate = opts.inflate ?? 0;
     this.visibility = opts.visibility !== false;
+    if (opts.mirror_uv !== undefined) this.mirror_uv = opts.mirror_uv;
+    if (opts.box_uv !== undefined) this.box_uv = opts.box_uv;
+    if (opts.autouv !== undefined) this.autouv = opts.autouv;
     this.parent = null;
     this.children = [];
     // 真实 Cube 构造时六面齐全（默认启用、UV 全 0）
@@ -163,6 +166,7 @@ class MockAnimation {
     this.name = opts.name;
     this.length = opts.length;
     this.loop = opts.loop;
+    this.snapping = opts.snapping ?? 24;
     this.animators = {};
     animations.set(this.uuid, this);
   }
@@ -1092,7 +1096,8 @@ test('texture 名在 Project.textures 里找得到 → 指派给启用面', () =
   const cube = [...cubes.values()][0];
   assert.equal(cube.faces.north.texture, 'tex_skin');
   assert.equal(cube.faces.up.texture, 'tex_skin');
-  assert.equal(cube.faces.down.texture, false, '禁用面不指派纹理');
+  assert.equal(cube.faces.down.enabled, false, '禁用面 enabled=false');
+  assert.equal(cube.faces.down.texture, null, '禁用面设 texture=null 供 Blockbench updateFaces 剔除');
   assert.deepEqual(r.warnings, [], '命中不应有 warning');
 });
 
@@ -1275,5 +1280,252 @@ test('explicit animation duration can grow, shrink below keys, and become zero',
     assert.equal(a.length, length);
     assert.equal(Object.values(a.animators)[0].rotation[0].time, 2);
     assert.equal(animations.size, 1);
+  }
+});
+
+// ── Phase 2 视觉保真 + P0 工程绑定/幂等/多标签回归 ──────────────────────
+
+test('Canvas 刷新序：骨骼变更先 updateAllBones→updateAll→updateVisibility→gizmo→preview；单盒增量走定向 updateView', () => {
+  cubes.clear(); groups.clear(); polyMeshes.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart(); resetAnimMocks();
+  const savedCanvas = globalThis.Canvas;
+  const savedAnimator = globalThis.Animator;
+  const savedTransformer = globalThis.Transformer;
+  const events: string[] = [];
+  globalThis.Canvas = {
+    updateAllBones() { events.push('updateAllBones'); },
+    updateAll() { events.push('updateAll'); },
+    updateView(opts) { events.push(`updateView:${opts.elements.length}:faces=${opts.element_aspects.faces}`); },
+    updateVisibility() { events.push('updateVisibility'); },
+  };
+  globalThis.Transformer = { updateSelection() { events.push('gizmo'); } };
+  globalThis.Animator = { open: true, preview() { events.push('preview'); } };
+  try {
+    const p = fullPayload();
+    p.scene_id = 'canvas-order';
+    applier.apply(p);
+    assert.deepEqual(events, ['updateAllBones', 'updateAll', 'updateVisibility', 'gizmo', 'preview']);
+
+    // 单盒纯几何增量（附带未变化父骨 b1）：不重算骨骼、不走全量 updateAll，改走定向 updateView
+    events.length = 0;
+    const inc = {
+      ...p,
+      bones: [p.bones[1]], // 未变化的 b1 锚点
+      cubes: [{ ...p.cubes[0], origin: [3, 0, 0] }],
+      deleted: [],
+    };
+    applier.apply(inc);
+    assert.deepEqual(events, ['updateView:1:faces=false', 'updateVisibility', 'gizmo', 'preview']);
+
+    // 删除动画时在动画模式下仍触发 Animator.preview()，不让骨骼冻在已删动作的末帧
+    p.animations = [{ id: 'a-del', name: 'Walk', length: 1, loop: 'once', fps: 30, bones: {} }];
+    applier.apply({ ...p, bones: [], cubes: [], deleted: [], animations: p.animations });
+    events.length = 0;
+    applier.apply({ ...p, bones: [], cubes: [], deleted: ['a-del'], animations: [] });
+    assert.deepEqual(events, ['preview']);
+  } finally {
+    globalThis.Canvas = savedCanvas;
+    globalThis.Animator = savedAnimator;
+    globalThis.Transformer = savedTransformer;
+  }
+});
+
+test('Cube mirror_uv / box_uv / autouv 与禁用面重启用（texture: null → false）', () => {
+  resetUvEnv(); lsStore.clear(); simulatePluginRestart();
+  const uv = fullUV();
+  delete uv.west;
+  const p = uvPayload('uv-box-mirror', uv);
+  p.cubes[0].mirror = true;
+  applier.apply(p);
+  const cube = [...cubes.values()][0];
+  assert.equal(cube.mirror_uv, true);
+  assert.equal(cube.box_uv, false, '显式 per-face UV 必须关闭 box_uv，防 Bedrock 十字布局覆盖');
+  assert.equal(cube.autouv, 0, '显式 per-face UV 关闭 autouv');
+  assert.equal(cube.faces.west.enabled, false);
+  assert.equal(cube.faces.west.texture, null);
+
+  // 模拟在 BB 里重新打开了 box_uv，随后 BL 修改 UV 并重新启用 west（无匹配纹理）
+  cube.box_uv = true;
+  const p2 = uvPayload('uv-box-mirror', fullUV());
+  p2.cubes[0].mirror = false;
+  applier.apply(p2);
+  assert.equal(cube.mirror_uv, false);
+  assert.equal(cube.box_uv, false);
+  assert.equal(cube.faces.west.enabled, true);
+  assert.equal(cube.faces.west.texture, false, '重启用原 texture=null 的面必须恢复为 false 才可见');
+});
+
+test('PolyMesh 解析纹理名、深拷贝 UV、原地更新容器并清理失效 mesh_selection', () => {
+  cubes.clear(); groups.clear(); polyMeshes.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart();
+  Format.meshes = true;
+  Project.textures = [{ name: 'skin.png', uuid: 'tex_skin_uuid', width: 64, height: 64 }];
+  Project.mesh_selection = {};
+  try {
+    const item = {
+      id: 'poly-tex', name: 'Poly', bone: 'bb_root',
+      pivot: [0, 0, 0], rotation: [0, 0, 0],
+      vertices: { a: [0, 0, 0], b: [2, 0, 0], c: [0, 2, 0], d: [2, 2, 0] },
+      faces: { f0: { vertices: ['a', 'b', 'c'], uv: { a: [0, 0], b: [8, 0], c: [0, 8] }, texture: 'skin.png' } },
+    };
+    const p = { ...cubeAt(0), scene_id: 'poly-safe', version: 4, cubes: [], meshes: [item] };
+    assert.equal(applier.apply(p).ok, true);
+    const mesh = [...polyMeshes.values()][0];
+    assert.equal(mesh.faces.f0.texture, 'tex_skin_uuid', '按纹理名解析到 Project.textures uuid');
+    // 深拷贝：修改 mesh.faces.f0.uv 不污染输入载荷
+    mesh.faces.f0.uv.a[0] = 99;
+    assert.deepEqual(item.faces.f0.uv.a, [0, 0]);
+    // 预设 mesh_selection 包含即将被删的顶点 d 与面 f_gone
+    Project.mesh_selection[mesh.uuid] = { vertices: ['a', 'd'], faces: ['f0', 'f_gone'], edges: [['a', 'd'], ['a', 'b']] };
+    const vertsRef = mesh.vertices;
+    const facesRef = mesh.faces;
+    const item2 = {
+      ...item,
+      vertices: { a: [0, 0, 0], b: [2, 0, 0], c: [0, 2, 0] },
+      faces: { f0: { vertices: ['a', 'b', 'c'], uv: { a: [1, 1], b: [8, 0], c: [0, 8] }, texture: 'skin.png' } },
+    };
+    assert.equal(applier.apply({ ...p, meshes: [item2] }).ok, true);
+    assert.strictEqual(mesh.vertices, vertsRef, '原地更新 vertices 对象，兼容只读 getter');
+    assert.strictEqual(mesh.faces, facesRef, '原地更新 faces 对象，兼容只读 getter');
+    assert.deepEqual(Project.mesh_selection[mesh.uuid], {
+      vertices: ['a'], faces: ['f0'], edges: [['a', 'b']],
+    }, '失效选区键被清理');
+  } finally {
+    Format.meshes = false;
+    delete Project.mesh_selection;
+  }
+});
+
+test('动画多条推送保留用户当前选中动画并同步 snapping=fps', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart(); resetAnimMocks();
+  const p = cubeAt(0);
+  p.scene_id = 'anim-preserve-sel';
+  p.animations = [
+    { id: 'a1', name: 'Idle', length: 1, loop: 'loop', fps: 30, bones: {} },
+    { id: 'a2', name: 'Walk', length: 2, loop: 'once', fps: 60, bones: {} },
+  ];
+  applier.apply(p);
+  const [idle, walk] = [...animations.values()];
+  assert.equal(MockAnimation.selected, idle, '初始无选中时选第一条，不跳到最后一条');
+  // 用户在 BB 切到 Walk 后再推一次更新
+  walk.select();
+  p.animations[0] = { ...p.animations[0], length: 1.5 };
+  applier.apply(p);
+  assert.equal(MockAnimation.selected, walk, '推送其它动画不得劫持用户选中的 Walk');
+  assert.equal(applier.selectAnimation('a1').ok, true, 'selectAnimation 支持从 animNodes 直接命中');
+  assert.equal(MockAnimation.selected, idle);
+});
+
+test('P0 工程绑定：409 project_mismatch / revision_stale / request_id 幂等 / force_rebind / 多标签隔离', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart(); resetAnimMocks();
+  const savedProject = globalThis.Project;
+  try {
+    globalThis.Project = { uuid: 'proj-A', name: 'ModelA', textures: [] };
+    const p1 = { ...cubeAt(0), scene_id: 'bind-s1', request_id: 'req-1' };
+    const r1 = applier.apply(p1);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.project_id, 'proj-A');
+    assert.equal(r1.revision, 1);
+    assert.ok(r1.session_id);
+
+    // 同一 request_id 超时重试（即使带旧 base_revision=0）→ 200 duplicate:true，revision 不涨
+    const dup = applier.apply({ ...p1, base_revision: 0, request_id: 'req-1' });
+    assert.equal(dup.ok, true);
+    assert.equal(dup.duplicate, true);
+    assert.equal(dup.revision, 1);
+
+    // 过期 base_revision（同 session_id）→ 409 revision_stale
+    const stale = applier.apply({
+      ...cubeAt(2), scene_id: 'bind-s1',
+      target_project_id: 'proj-A', target_session_id: r1.session_id,
+      base_revision: 0, request_id: 'req-2',
+    });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.status, 409);
+    assert.equal(stale.code, 'revision_stale');
+
+    // 不同 target_session_id（模拟 BB 重载）不误报 revision_stale
+    const afterRestart = applier.apply({
+      ...cubeAt(2), scene_id: 'bind-s1',
+      target_project_id: 'proj-A', target_session_id: 'old-session',
+      base_revision: 0, request_id: 'req-3',
+    });
+    assert.equal(afterRestart.ok, true);
+    assert.equal(afterRestart.revision, 2);
+
+    // 切到工程 Tab B：旧 target_project_id=proj-A → 409 project_mismatch，且不污染 Tab B
+    globalThis.Project = { uuid: 'proj-B', name: 'ModelB', textures: [] };
+    cubes.clear(); Outliner.root = [];
+    const mismatch = applier.apply({
+      ...cubeAt(9), scene_id: 'bind-s1',
+      target_project_id: 'proj-A', request_id: 'req-4',
+    });
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.status, 409);
+    assert.equal(mismatch.code, 'project_mismatch');
+    assert.equal(mismatch.project_id, 'proj-B');
+    assert.equal(cubes.size, 0, '工程不匹配时不得写入 Tab B');
+
+    // force_rebind 绕过冲突并绑定到 Tab B
+    const forced = applier.apply({
+      ...cubeAt(9), scene_id: 'bind-s1',
+      target_project_id: 'proj-A', base_revision: 99,
+      force_rebind: true, request_id: 'req-5',
+    });
+    assert.equal(forced.ok, true);
+    assert.equal(forced.project_id, 'proj-B');
+    assert.equal(forced.revision, 1);
+    assert.equal(cubes.size, 1);
+  } finally {
+    globalThis.Project = savedProject;
+  }
+});
+
+test('BB 手动删除 cube 后，后续同步自动重建而不静默修改游离对象', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart();
+  const p = cubeAt(0); p.scene_id = 'deleted-in-bb';
+  applier.apply(p);
+  assert.equal(cubes.size, 1);
+  const oldCube = [...cubes.values()][0];
+  // 用户在 Blockbench 手动删除该 cube
+  oldCube.remove();
+  assert.equal(cubes.size, 0);
+  // Blender 再次推送该 cube 更新
+  const r = applier.apply(cubeAt(5));
+  assert.equal(r.ok, true);
+  assert.equal(cubes.size, 1, '失效缓存节点已被淘汰并重建');
+  assert.notStrictEqual([...cubes.values()][0], oldCube);
+});
+
+test('Undo 快照包含 groups 与新建后的 elements，且完全无变化时不产生空 Undo 步', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; lsStore.clear();
+  simulatePluginRestart(); resetAnimMocks();
+  const savedInit = Undo.initEdit, savedFinish = Undo.finishEdit;
+  const savedGroupAll = Object.getOwnPropertyDescriptor(MockGroup, 'all');
+  Object.defineProperty(MockGroup, 'all', { configurable: true, get: () => [...groups.values()] });
+  const records: Array<{ phase: string; aspects: any }> = [];
+  Undo.initEdit = (aspects) => records.push({ phase: 'init', aspects });
+  Undo.finishEdit = (_name, aspects) => records.push({ phase: 'finish', aspects });
+  try {
+    const p = fullPayload(); p.scene_id = 'undo-complete';
+    applier.apply(p);
+    assert.equal(records.length, 2);
+    assert.equal(records[0].aspects.elements.length, 0);
+    assert.equal(records[0].aspects.groups.length, 0);
+    assert.equal(records[1].aspects.elements.length, 2, 'finishEdit 包含新建的 cubes');
+    assert.equal(records[1].aspects.groups.length, 2, 'finishEdit 包含新建的 groups');
+
+    // 完全相同全量包再次 apply：无变化 → 跳过 Undo
+    records.length = 0;
+    applier.apply(p);
+    assert.equal(records.length, 0, '无变化幂等重放不污染 Undo 栈');
+  } finally {
+    Undo.initEdit = savedInit;
+    Undo.finishEdit = savedFinish;
+    if (savedGroupAll) Object.defineProperty(MockGroup, 'all', savedGroupAll);
+    else delete (MockGroup as any).all;
   }
 });

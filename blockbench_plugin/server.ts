@@ -1,5 +1,5 @@
 /// <reference types="blockbench-types" />
-import type { PosePayload, SyncPayload } from './types.ts';
+import type { ControlResult, HealthResponse, PosePayload, SyncPayload, SyncResult } from './types.ts';
 
 interface NetServer {
   listen(port: number, host: string, cb?: () => void): void;
@@ -11,6 +11,7 @@ interface NetServer {
 }
 interface NetSocket {
   on(event: 'data', cb: (data: Buffer) => void): void;
+  on(event: 'end', cb: () => void): void;
   on(event: 'error', cb: (err: Error) => void): void;
   on(event: 'close', cb: () => void): void;
   end(data: string, cb?: () => void): void;
@@ -27,26 +28,42 @@ export interface SnapshotResult {
 }
 
 export interface ServerCallbacks {
-  onSync: (payload: SyncPayload) => { ok: boolean; error?: string; applied?: { bones: number; cubes: number }; warnings?: string[] };
-  onHealth: () => boolean;
+  onSync: (payload: SyncPayload) => SyncResult;
+  onHealth: () => boolean | HealthResponse;
   onSnapshot: () => SnapshotResult;
-  /** BL→BB 模式切换（2026-08-22）：'edit' | 'animate'。 */
-  onMode?: (mode: 'edit' | 'animate') => { ok: boolean; error?: string };
+  /** BL→BB 模式切换（2026-08-22）：'edit' | 'animate'；可选 target_project_id 校验。 */
+  onMode?: (mode: 'edit' | 'animate', targetProjectId?: string) => ControlResult;
   /** BL Pose 预览（2026-08-23）：动画模式操作同步，纯预览不落 keyframe。 */
-  onPose?: (pose: PosePayload) => { ok: boolean; error?: string };
-  /** BL 激活动画(id) → BB 设当前动画（2026-09-06，Animation.select()）。 */
-  onAnimActive?: (id: string) => { ok: boolean; error?: string };
+  onPose?: (pose: PosePayload) => ControlResult;
+  /** BL 激活动画(id) → BB 设当前动画（2026-09-06，Animation.select()）；可选 target_project_id 校验。 */
+  onAnimActive?: (id: string, targetProjectId?: string) => ControlResult;
 }
 
 
 const OK = 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n';
 const BAD = 'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n';
+const CONFLICT = 'HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\n';
 const ERR = 'HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n';
 const NF = 'HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n';
+const HEADER_SEP = Buffer.from('\r\n\r\n');
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
 
 function respond(status: string, json: unknown): string {
   const body = JSON.stringify(json);
   return `${status}Content-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`;
+}
+
+function statusFor(r: { ok: boolean; status?: number }): string {
+  if (r.ok) return OK;
+  if (r.status === 409) return CONFLICT;
+  if (r.status === 400) return BAD;
+  return ERR;
+}
+
+function stripInternalStatus<T extends { status?: number }>(r: T): Omit<T, 'status'> {
+  if (!('status' in r) || r.status === undefined) return r;
+  const { status: _ignored, ...rest } = r;
+  return rest;
 }
 
 export class BlockBlendServer {
@@ -87,37 +104,82 @@ export class BlockBlendServer {
 
   private handle(socket: NetSocket) {
     let headerDone = false;
+    let handled = false;
     let bufs: Buffer[] = [];
-    let total = 0, expected: number | null = null;
-    let method = '', path = '';
+    let bodyBufs: Buffer[] = [];
+    let total = 0;
+    let expected: number | null = null;
+    let method = '';
+    let path = '';
+    const failBad = (error: string) => {
+      if (handled) return;
+      handled = true;
+      bufs = [];
+      bodyBufs = [];
+      socket.end(respond(BAD, { ok: false, error }), () => socket.destroy());
+    };
     const finish = () => {
-      const all = Buffer.concat(bufs);
-      const headStr = all.toString('utf-8');
-      const si = headStr.indexOf('\r\n\r\n');
-      const body = si === -1 ? '' : headStr.slice(si + 4);
+      if (handled) return;
+      handled = true;
+      const bodyRaw = bodyBufs.length === 1 ? bodyBufs[0] : Buffer.concat(bodyBufs);
+      const exact = expected !== null && expected >= 0
+        ? bodyRaw.subarray(0, expected)
+        : bodyRaw;
+      const body = exact.toString('utf-8');
       this.route(socket, method, path, body);
-      headerDone = false; bufs = []; total = 0; expected = null;
+      headerDone = false;
+      bufs = [];
+      bodyBufs = [];
+      total = 0;
+      expected = null;
     };
     socket.on('data', (data) => {
-      bufs.push(data);
+      if (handled) return;
       if (!headerDone) {
-        const head = Buffer.concat(bufs).toString('utf-8');
-        const si = head.indexOf('\r\n\r\n');
-        if (si === -1) return;
-        const headerStr = head.slice(0, si);
+        bufs.push(data);
+        const all = bufs.length === 1 ? bufs[0] : Buffer.concat(bufs);
+        // 在二进制 Buffer 上查 \r\n\r\n：避免请求头含非 ASCII 字节时 UTF-16
+        // 索引与字节偏移错位（旧代码 slice/subarray 混用字符/字节索引）。
+        const sep = all.indexOf(HEADER_SEP);
+        if (sep === -1) {
+          if (all.length > 64 * 1024) failBad('header too large');
+          return;
+        }
+        const headerStr = all.subarray(0, sep).toString('utf-8');
         headerDone = true;
+        bufs = [];
         const lines = headerStr.split('\r\n');
-        const first = lines[0].split(' ');
-        method = first[0]; path = first[1];
-        const cl = lines.find(l => l.toLowerCase().startsWith('content-length:'));
-        expected = cl ? parseInt(cl.split(':')[1].trim(), 10) : 0;
-        const bodyStart = Buffer.concat(bufs).subarray(si + 4);
-        total = bodyStart.length;
+        const first = lines[0]?.split(' ') ?? [];
+        method = first[0] ?? '';
+        path = first[1] ?? '';
+        const cl = lines.find((l) => l.toLowerCase().startsWith('content-length:'));
+        if (cl) {
+          const parsed = Number.parseInt(cl.split(':').slice(1).join(':').trim(), 10);
+          if (!Number.isFinite(parsed) || parsed < 0 || parsed > MAX_BODY_BYTES) {
+            failBad('invalid content-length');
+            return;
+          }
+          expected = parsed;
+        } else {
+          expected = 0;
+        }
+        const tail = all.subarray(sep + HEADER_SEP.length);
+        if (tail.length > 0) {
+          bodyBufs.push(tail);
+          total = tail.length;
+        }
       } else {
+        bodyBufs.push(data);
         total += data.length;
+        if (total > MAX_BODY_BYTES) {
+          failBad('payload too large');
+          return;
+        }
       }
-      if (expected !== null && total >= expected && expected > 0) finish();
-      else if (expected === 0) finish();
+      if (expected !== null && total >= expected) finish();
+    });
+    socket.on('end', () => {
+      if (!handled && headerDone && expected === 0) finish();
     });
     socket.on('error', () => {});
   }
@@ -127,7 +189,8 @@ export class BlockBlendServer {
     const q = path.indexOf('?');
     const pathOnly = q === -1 ? path : path.slice(0, q);
     if (method === 'GET' && pathOnly === '/health') {
-      resp = respond(OK, { ok: this.cb.onHealth() });
+      const h = this.cb.onHealth();
+      resp = respond(OK, typeof h === 'boolean' ? { ok: h } : h);
     } else if (method === 'GET' && pathOnly === '/snapshot') {
       try {
         const r = this.cb.onSnapshot();
@@ -143,7 +206,7 @@ export class BlockBlendServer {
           resp = respond(BAD, { ok: false, error: 'protocol mismatch' });
         } else {
           const r = this.cb.onSync(p);
-          resp = respond(r.ok ? OK : ERR, r);
+          resp = respond(statusFor(r), stripInternalStatus(r));
         }
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -153,14 +216,16 @@ export class BlockBlendServer {
       // BL→BB 模式切换（2026-08-22）：BL Pose Mode → animate，Object/其它 → edit。
       // 控制消息，不走 SyncPayload（协议不变，旧端不调用、旧插件返回 404）。
       try {
-        const req = JSON.parse(body) as { mode?: unknown };
+        const req = JSON.parse(body) as { mode?: unknown; target_project_id?: unknown };
         const mode = req?.mode;
+        const targetProjectId = typeof req?.target_project_id === 'string' && req.target_project_id
+          ? req.target_project_id : undefined;
         if (mode === 'edit' || mode === 'animate') {
           if (!this.cb.onMode) {
             resp = respond(ERR, { ok: false, error: 'onMode not configured' });
           } else {
-            const r = this.cb.onMode(mode);
-            resp = respond(r.ok ? OK : ERR, r);
+            const r = this.cb.onMode(mode, targetProjectId);
+            resp = respond(statusFor(r), stripInternalStatus(r));
           }
         } else {
           resp = respond(BAD, { ok: false, error: 'invalid mode' });
@@ -173,15 +238,17 @@ export class BlockBlendServer {
       // BL→BB 设当前动画（2026-09-06）：控制消息（同 /mode 语义）。BL 激活某
       // 动画 → 找 id → Animation.select() 设成 BB 当前播放/编辑的动画。
       try {
-        const req = JSON.parse(body) as { id?: unknown };
+        const req = JSON.parse(body) as { id?: unknown; target_project_id?: unknown };
         const id = typeof req?.id === 'string' ? req.id : undefined;
+        const targetProjectId = typeof req?.target_project_id === 'string' && req.target_project_id
+          ? req.target_project_id : undefined;
         if (!id) {
           resp = respond(BAD, { ok: false, error: 'invalid id' });
         } else if (!this.cb.onAnimActive) {
           resp = respond(ERR, { ok: false, error: 'onAnimActive not configured' });
         } else {
-          const r = this.cb.onAnimActive(id);
-          resp = respond(r.ok ? OK : ERR, r);
+          const r = this.cb.onAnimActive(id, targetProjectId);
+          resp = respond(statusFor(r), stripInternalStatus(r));
         }
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -201,7 +268,7 @@ export class BlockBlendServer {
           resp = respond(ERR, { ok: false, error: 'onPose not configured' });
         } else {
           const r = this.cb.onPose(pose);
-          resp = respond(r.ok ? OK : ERR, r);
+          resp = respond(statusFor(r), stripInternalStatus(r));
         }
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);

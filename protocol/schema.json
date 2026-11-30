@@ -31,6 +31,44 @@
       "minimum": 0,
       "description": "推送序号（BB→BL）：单调递增，接收端拒绝乱序/重复推送；可选（旧端无）"
     },
+    "project_id": {
+      "type": "string",
+      "description": "Blockbench 工程唯一 ID（BB→BL /snapshot 与响应头，用于工程绑定）；可选"
+    },
+    "project_name": {
+      "type": "string",
+      "description": "Blockbench 工程名（BB→BL /snapshot 与响应头，用于面板诊断）；可选"
+    },
+    "session_id": {
+      "type": "string",
+      "description": "Blockbench 插件当前运行会话 ID（重启/重载后变化，避免重载误判 revision_stale）；可选"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Blockbench 当前工程已应用的同步版本号（每次成功 /sync 递增）；可选"
+    },
+    "request_id": {
+      "type": "string",
+      "description": "BL→BB /sync 幂等请求 ID（超时重试复发同 ID 时 BB 返回缓存 ACK + duplicate:true，不重复应用）；可选"
+    },
+    "target_project_id": {
+      "type": "string",
+      "description": "BL→BB 目标 Blockbench 工程 ID；与当前打开工程不匹配时 BB 返回 HTTP 409 project_mismatch；可选"
+    },
+    "target_session_id": {
+      "type": "string",
+      "description": "BL→BB 期望的 Blockbench 会话 ID；仅会话一致时校验 base_revision，重载后不误报冲突；可选"
+    },
+    "base_revision": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "BL→BB 上次确认的工程 revision；同会话下小于当前 revision 且未设 force_rebind 时返回 HTTP 409 revision_stale；可选"
+    },
+    "force_rebind": {
+      "type": "boolean",
+      "description": "BL→BB 强制重新绑定并应用（绕过 project_mismatch 与 revision_stale）；可选"
+    },
     "centered_grid": {
       "type": "boolean",
       "description": "BB 工程坐标系是否居中（F2.6，2026-08-23）：false = 角点原点（Java block/item，0..16），BL 端导入时 cube origin/pivot 与 bone pivot 的 X/Z 轴 −8 居中并在 armature 记录标记，推回时对称 +8；true/缺失 = 居中（Bedrock/generic，−8..8），不偏移。可选（旧端无）"

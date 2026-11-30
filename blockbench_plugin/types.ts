@@ -76,6 +76,17 @@ export interface SyncPayload {
   scale: number;
   /** 推送序号（BB→BL，2026-08-07）：单调递增，接收端拒绝乱序/重复推送。可选（旧端无）。 */
   seq?: number;
+  /** BB 工程绑定元数据（P0 生产加固）：BB→BL /snapshot 附带，用于 BL 侧绑定目标工程与版本。 */
+  project_id?: string;
+  project_name?: string;
+  session_id?: string;
+  revision?: number;
+  /** BL→BB 工程绑定与幂等重试字段（P0 生产加固）：旧端缺省时按兼容模式放行。 */
+  request_id?: string;
+  target_project_id?: string;
+  target_session_id?: string;
+  base_revision?: number;
+  force_rebind?: boolean;
   bones: BonePayload[];
   cubes: CubePayload[];
   /** v4：多边形网格；v3 不携带。 */
@@ -174,4 +185,53 @@ export interface AnimationPayload {
   blend_weight?: string;
   start_delay?: string;
   loop_delay?: string;
+}
+
+export type SyncConflictCode = 'project_mismatch' | 'revision_stale';
+
+export interface SyncAppliedCounts {
+  bones: number;
+  cubes: number;
+  meshes?: number;
+  animations?: number;
+}
+
+export interface ProjectBindingMeta {
+  project_id: string | null;
+  project_name: string | null;
+  session_id: string;
+  revision: number;
+}
+
+export interface HealthResponse extends ProjectBindingMeta {
+  ok: boolean;
+  protocol: 'blockblend';
+  format: string | null;
+  centered_grid: boolean;
+}
+
+export interface SyncResult {
+  ok: boolean;
+  /** 可选 HTTP 状态码提示（409 冲突 / 400 请求非法 / 500 内部错误）。 */
+  status?: number;
+  code?: SyncConflictCode;
+  error?: string;
+  applied?: SyncAppliedCounts;
+  warnings?: string[];
+  project_id?: string | null;
+  project_name?: string | null;
+  session_id?: string;
+  revision?: number;
+  duplicate?: boolean;
+}
+
+export interface ControlResult {
+  ok: boolean;
+  status?: number;
+  code?: SyncConflictCode;
+  error?: string;
+  project_id?: string | null;
+  project_name?: string | null;
+  session_id?: string;
+  revision?: number;
 }

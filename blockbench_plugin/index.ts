@@ -119,10 +119,12 @@ function mergeAckedObjects(p: SyncPayload) {
   const fps = objectFingerprints();
   for (const b of p.bones) { const k = `b:${b.id}`; const v = fps.get(k); if (v) sentFps.set(k, v); }
   for (const c of p.cubes) { const k = `c:${c.id}`; const v = fps.get(k); if (v) sentFps.set(k, v); }
+  for (const m of p.meshes ?? []) { const k = `m:${m.id}`; const v = fps.get(k); if (v) sentFps.set(k, v); }
   for (const a of p.animations ?? []) { const k = `a:${a.id}`; const v = fps.get(k); if (v) sentFps.set(k, v); }
   for (const id of p.deleted ?? []) {
     sentFps.delete(`b:${id}`);
     sentFps.delete(`c:${id}`);
+    sentFps.delete(`m:${id}`);
     sentFps.delete(`a:${id}`);
   }
 }
@@ -240,8 +242,9 @@ async function pushSnapshot() {
   }
 }
 
-// BB 端动画通道跳过警告的展示节流（防抖同步会高频触发，避免刷屏）
+// BB 端动画通道跳过警告/错误的展示节流（防抖同步会高频触发，避免刷屏）
 let lastWarningAt = 0;
+let lastErrorAt = 0;
 const WARNING_THROTTLE_MS = 3000;
 
 // BB 端模式切换（2026-08-22）：BL 进 Pose Mode → BB 动画模式（animate），
@@ -291,32 +294,32 @@ BBPlugin.register('blockblend', {
     server = new BlockBlendServer(net as any, {
       onSync: (p: SyncPayload) => {
         dbg(`[BL→BB] 收到同步 scene=${p.scene_id} bones=${p.bones.length} cubes=${p.cubes.length} animations=${(p.animations ?? []).length} ${p.deleted !== undefined ? '增量' : '全量'}`);
-        // apply 前捕获「是否有未推送的本地编辑」：apply 内部 Undo.finishEdit
-        // 会派发 finished_edit → markDirty，把 dirtySince 置非 0，所以 apply
-        // 之后读它恒真。若 apply 前用户已有编辑，onSync 的全量基线重置会把
-        // 它一并「bless」进 pushBaseline/sentFps → 静默窗口到期 detectAndPush
-        // 判 fp === 基线 → 不推 → 该编辑被永久吞掉（LWW 只该丢同对象冲突）。
         const hadPending = dirtySince !== 0 || quietTimer !== null;
         const r = applier.apply(p);
         if (r.ok) {
-          // apply 代际递增：作废在途 BB→BL 推送的成功基线前移（fetch 在途
-          // 期间 apply 后，旧 nextFps 会覆盖刚重置的基线 → 回声往返）。
           applyEpoch += 1;
-          if (hadPending) {
-            // 有未推送的本地编辑：不全量重置基线，只把本次 apply 涉及的对象
-            // 并入 sentFps（这些对象已确认，不再当变化重发）；pushBaseline 保持
-            // 旧值 → 静默窗口到期后 detectAndPush 推的是「用户编辑」的增量。
-            mergeAckedObjects(p);
-            dbg('[BL→BB] 应用完成（存在未推送编辑，仅并入 apply 对象基线）');
-          } else {
-            // 基线重置：本次应用的内容视为已同步，不反向推送（防回环）；
-            // 增量基线也重置为当前对象指纹——BL 应用后的内容不再当变化重发
-            pushBaseline = projectFingerprint();
-            sentFps = objectFingerprints();
-            dbg(`[BL→BB] 应用完成 bones=${r.applied.bones} cubes=${r.applied.cubes}`);
+          // 双向自动推送已禁用（editListener === null）：跳过每次同步全量遍历
+          // projectFingerprint + objectFingerprints 的双重开销（千盒模型省数十 ms）。
+          if (editListener !== null) {
+            if (hadPending) {
+              mergeAckedObjects(p);
+              dbg('[BL→BB] 应用完成（存在未推送编辑，仅并入 apply 对象基线）');
+            } else {
+              pushBaseline = projectFingerprint();
+              sentFps = objectFingerprints();
+            }
           }
+          dbg(`[BL→BB] 应用完成 bones=${r.applied?.bones ?? 0} cubes=${r.applied?.cubes ?? 0} rev=${r.revision ?? 0}${r.duplicate ? ' (duplicate)' : ''}`);
         } else {
-          dbg(`[BL→BB] 应用失败: ${r.error ?? 'unknown'}`);
+          dbg(`[BL→BB] 应用失败(${r.code ?? 'error'}): ${r.error ?? 'unknown'}`);
+          const now = Date.now();
+          if (now - lastErrorAt > WARNING_THROTTLE_MS) {
+            lastErrorAt = now;
+            const prefix = r.code === 'project_mismatch'
+              ? 'BlockBlend 工程不匹配'
+              : (r.code === 'revision_stale' ? 'BlockBlend 版本冲突' : 'BlockBlend 同步失败');
+            Blockbench.showQuickMessage(`${prefix}: ${r.error ?? '未知错误'}`, 3500);
+          }
         }
         if (r.ok && r.warnings?.length) {
           const now = Date.now();
@@ -331,19 +334,17 @@ BBPlugin.register('blockblend', {
         }
         return r;
       },
-      onHealth: () => true,
+      onHealth: () => applier.getHealthInfo(),
       onSnapshot: () => serializeProject(),
-      // BL→BB 模式切换（2026-08-22）：见 switchBlockbenchMode。mode 已由
-      // server 路由校验为 'edit' | 'animate'。旧插件无此回调/BB 无对应
-      // 模式时返回错误（BL 端只记日志，不重试）。
-      onMode: (mode) => {
-        // 切出动画模式（BL 离开 Pose Mode）→ 清外部 pose 预览，避免残留
-        // 旧姿势在下次进动画模式时误显示
+      // BL→BB 模式切换（2026-08-22）：见 switchBlockbenchMode。支持可选 target_project_id 校验。
+      onMode: (mode, targetProjectId) => {
+        const mismatch = applier.checkTargetProject(targetProjectId);
+        if (mismatch) return mismatch;
         if (mode === 'edit') applier.clearExternalPose();
         return switchBlockbenchMode(mode);
       },
-      // BL 激活动画 → BB 设当前动画（2026-09-06，Animation.select()）。
-      onAnimActive: (id) => applier.selectAnimation(id),
+      // BL 激活动画 → BB 设当前动画（2026-09-06，Animation.select()）。支持可选 target_project_id 校验。
+      onAnimActive: (id, targetProjectId) => applier.selectAnimation(id, targetProjectId),
       // 动画模式：BL Pose 摆骨 → overlay bone mesh（不写 keyframe，不 setTime）。
       // 落 kf 会固化错误 position，子 cube 错位。旧插件 404。
       onPose: (pose) => {
