@@ -476,7 +476,7 @@ def test_validate_payload_rejects_non_list_collections():
 
 def test_validate_payload_list_fields_stay_optional():
     # 向后兼容：deleted 缺失 = 全量；bones/cubes/animations 可缺失（无该数据域）
-    assert validate_payload({"protocol": "blockblend", "version": 3}) is None
+    assert validate_payload({"protocol": "blockblend", "version": 3, "source": "blockbench"}) is None
     assert validate_payload(_payload(deleted=[])) is None
     assert validate_payload(_payload(deleted=["b1"])) is None
     assert validate_payload(_payload(deleted=None)) is None
@@ -490,7 +490,7 @@ def _fake_bpy_module():
     `import bpy` 把**本桩**永久绑到 watcher.bpy 上，桩缺 app 时后续 watcher
     用例全部 AttributeError。绑定泄漏另由 _isolated_addon_import 兜底。"""
     mod = types.ModuleType('bpy')
-    mod.types = types.SimpleNamespace(Operator=object, Panel=object)
+    mod.types = types.SimpleNamespace(Operator=object, Panel=object, UIList=object)
     mod.context = mock.MagicMock()
     mod.utils = mock.MagicMock()
     mod.props = mock.MagicMock()

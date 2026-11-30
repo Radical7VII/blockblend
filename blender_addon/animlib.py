@@ -774,21 +774,37 @@ def activate_action(scene: Any, arm: Any, action: Any) -> None:
 
 
 def capture_current_scene_range(scene: Any) -> None:
-    """Persist an explicitly edited scene range on its current animation only."""
-    for arm in getattr(scene, 'objects', ()):
-        if getattr(arm, 'type', None) != 'ARMATURE':
-            continue
-        entry, action = current(arm)
-        if action is None:
-            action = current_action(arm)
-        if action is None:
-            continue
-        fs, fe = int(scene.frame_start), int(scene.frame_end)
-        _s(action, 'blockblend_frame_start', fs)
-        _s(action, 'blockblend_frame_end', fe)
-        if entry is not None:
-            entry.update(frame_start=fs, frame_end=fe)
-            store(arm, [entry if e['id']==entry['id'] else e for e in entries(arm)])
+    """Persist an explicitly edited scene range on the active model's current animation."""
+    armatures = [
+        o for o in getattr(scene, 'objects', ())
+        if getattr(o, 'type', None) == 'ARMATURE'
+    ]
+    if not armatures:
+        return
+    managed = [o for o in armatures if _g(o, 'blockblend_bb_bones')]
+    selected = getattr(scene, 'blockblend_active_armature', None)
+    if selected in managed:
+        target = selected
+    elif managed:
+        try:
+            import bpy as _b
+            active = getattr(getattr(_b, 'context', None), 'active_object', None)
+        except Exception:
+            active = None
+        target = active if active in managed else managed[0]
+    else:
+        target = armatures[0]
+    entry, action = current(target)
+    if action is None:
+        action = current_action(target)
+    if action is None:
+        return
+    fs, fe = int(scene.frame_start), int(scene.frame_end)
+    _s(action, 'blockblend_frame_start', fs)
+    _s(action, 'blockblend_frame_end', fe)
+    if entry is not None:
+        entry.update(frame_start=fs, frame_end=fe)
+        store(target, [entry if e['id'] == entry['id'] else e for e in entries(target)])
 
 
 def reconcile_native_actions(bpy_data: Any, arm: Any, scene: Any) -> None:

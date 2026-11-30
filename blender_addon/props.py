@@ -61,6 +61,20 @@ def _on_enabled_changed(self, context):
     bpy.app.timers.register(watcher.sync_now, first_interval=0)
 
 
+def _poll_active_armature(self, obj):
+    """只允许选择 BlockBlend 管理的 armature，避免误选灯光/相机/普通物体。"""
+    return getattr(obj, "type", None) == 'ARMATURE' and bool(obj.get("blockblend_bb_bones"))
+
+
+def _on_active_armature_changed(self, context):
+    """切换活动模型时失效缓存；若已开启自动同步则调度同步。"""
+    try:
+        from . import watcher
+        watcher.on_active_model_changed(self)
+    except Exception:
+        pass
+
+
 def register():
     bpy.types.Scene.blockblend_enabled = bpy.props.BoolProperty(
         name="已开启", default=False,
@@ -93,10 +107,37 @@ def register():
     bpy.types.Scene.blockblend_active_armature = bpy.props.PointerProperty(
         name="BlockBlend 活动模型", type=bpy.types.Object,
         description="当前同步的 BlockBlend armature；留空时使用当前活动对象或首个模型",
+        poll=_poll_active_armature,
+        update=_on_active_armature_changed,
     )
     bpy.types.Scene.blockblend_replace_on_pull = bpy.props.BoolProperty(
         name="拉取时替换活动模型", default=False,
         description="拉取 Blockbench 模型前删除当前活动的 BlockBlend 模型，避免重复导入",
+    )
+    # P0 工程绑定、会话与 revision ACK（跨端防误写/过期覆盖）
+    bpy.types.Scene.blockblend_target_project_id = bpy.props.StringProperty(
+        name="目标工程 ID", default="",
+        description="当前场景绑定的 Blockbench 工程稳定 ID",
+    )
+    bpy.types.Scene.blockblend_target_project_name = bpy.props.StringProperty(
+        name="目标工程名", default="",
+        description="当前场景绑定的 Blockbench 工程名称",
+    )
+    bpy.types.Scene.blockblend_session_id = bpy.props.StringProperty(
+        name="目标会话 ID", default="", options={'SKIP_SAVE'},
+        description="Blockbench 插件本次运行会话 ID",
+    )
+    bpy.types.Scene.blockblend_last_revision = bpy.props.IntProperty(
+        name="最后确认版本", default=-1,
+        description="Blockbench 最后确认的工程 revision（-1 表示尚未绑定）",
+    )
+    bpy.types.Scene.blockblend_conflict_code = bpy.props.StringProperty(
+        name="同步冲突代码", default="", options={'SKIP_SAVE'},
+        description="最近一次非重试错误/冲突类型（project_mismatch / revision_stale / bad_request）",
+    )
+    bpy.types.Scene.blockblend_conflict_detail = bpy.props.StringProperty(
+        name="同步冲突详情", default="", options={'SKIP_SAVE'},
+        description="冲突时 Blockbench 当前工程的辅助信息",
     )
 
 
@@ -105,17 +146,15 @@ def unregister():
         "blockblend_enabled",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
         "blockblend_anim_warning",
+        "blockblend_id", "blockblend_active_armature", "blockblend_replace_on_pull",
+        "blockblend_target_project_id", "blockblend_target_project_name",
+        "blockblend_session_id", "blockblend_last_revision",
+        "blockblend_conflict_code", "blockblend_conflict_detail",
     ):
         if hasattr(bpy.types.Scene, prop):
             delattr(bpy.types.Scene, prop)
     if hasattr(bpy.types.Object, "blockblend_id"):
         delattr(bpy.types.Object, "blockblend_id")
-    if hasattr(bpy.types.Scene, "blockblend_id"):
-        delattr(bpy.types.Scene, "blockblend_id")
-    if hasattr(bpy.types.Scene, "blockblend_active_armature"):
-        delattr(bpy.types.Scene, "blockblend_active_armature")
-    if hasattr(bpy.types.Scene, "blockblend_replace_on_pull"):
-        delattr(bpy.types.Scene, "blockblend_replace_on_pull")
     try:
         bpy.utils.unregister_class(BlockBlendPreferences)
     except RuntimeError:

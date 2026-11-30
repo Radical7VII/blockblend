@@ -303,3 +303,28 @@ def test_kf_sidecar_store_read_clear():
     animlib.kf_sidecar_store(a, None)
     assert animlib.kf_sidecar(a) == {}
     assert not hasattr(a, "blockblend_kf")
+
+
+def test_capture_current_scene_range_only_updates_active_model():
+    """多模型场景改场景帧长时，只更新活动模型的当前动画，不污染其它模型。"""
+    da = FakeDataActions()
+    data = _data(da)
+    arm1 = _reg_arm()
+    arm1.type = "ARMATURE"
+    arm1.blockblend_bb_bones = {"body": {"id": "b1"}}
+    arm2 = _reg_arm()
+    arm2.type = "ARMATURE"
+    arm2.blockblend_bb_bones = {"body": {"id": "b2"}}
+    e1 = animlib.add_entry(data, arm1, name="WalkA", anim_id="a1", frame_start=1, frame_end=20)
+    e2 = animlib.add_entry(data, arm2, name="WalkB", anim_id="a2", frame_start=1, frame_end=50)
+    arm1.animation_data.action = data.actions.get("WalkA")
+    arm2.animation_data.action = data.actions.get("WalkB")
+    scene = types.SimpleNamespace(
+        objects=[arm1, arm2],
+        blockblend_active_armature=arm1,
+        frame_start=1,
+        frame_end=35,
+    )
+    animlib.capture_current_scene_range(scene)
+    assert animlib.entry_for_id(arm1, e1["id"])["frame_end"] == 35
+    assert animlib.entry_for_id(arm2, e2["id"])["frame_end"] == 50

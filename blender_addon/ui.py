@@ -206,25 +206,66 @@ def _mcblend_arm(scene):
     return None
 
 
+def _managed_model_objects(scene, arm):
+    """返回指定受管理 armature 及其直属 BlockBlend mesh（cube 与 poly mesh）。"""
+    if arm is None:
+        return []
+    out = [arm]
+    for obj in list(getattr(scene, "objects", ()) or ()):
+        if obj is arm or getattr(obj, "type", None) != 'MESH':
+            continue
+        if getattr(obj, "parent", None) is arm and (
+            obj.get("blockblend_bb") is not None
+            or getattr(obj, "parent_type", None) == 'BONE'
+        ):
+            out.append(obj)
+    return out
+
+
+def _stage_old_model(scene, arm):
+    """拉取替换前先暂隐旧模型（ESC 取消或导入失败时可无损恢复）。"""
+    objs = _managed_model_objects(scene, arm)
+    if not objs:
+        return None
+    saved = []
+    for obj in objs:
+        prev_hide = bool(getattr(obj, "hide_viewport", False))
+        saved.append((obj, prev_hide))
+        try:
+            obj.hide_viewport = True
+        except Exception:
+            pass
+    return (arm, saved)
+
+
+def _restore_staged_model(staged):
+    if not staged:
+        return
+    _arm, saved = staged
+    for obj, prev_hide in saved:
+        try:
+            obj.hide_viewport = prev_hide
+        except Exception:
+            pass
+
+
+def _finalize_staged_model(scene, staged) -> int:
+    if not staged:
+        return 0
+    arm, _saved = staged
+    return _remove_managed_model(scene, arm)
+
+
 def _remove_managed_model(scene, arm):
     """删除一个 mcblend 导入模型及其直属 BlockBlend 对象。
 
-    只触碰带 BlockBlend 身份元数据、且属于指定 armature 的对象；用户的
+    只触碰属于指定 armature 的 BlockBlend 对象（含 cube 与 poly mesh）；用户的
     其它 Blender 对象和其它模型保持不变。子对象先删，避免 Blender 在
     删除父级时留下悬挂 parent/孤立 mesh。
     """
-    if arm is None:
+    doomed = _managed_model_objects(scene, arm)
+    if not doomed:
         return 0
-    objects = list(getattr(scene, "objects", ()) or ())
-    doomed = []
-    for obj in objects:
-        if obj is arm:
-            doomed.append(obj)
-            continue
-        if getattr(obj, "type", None) != 'MESH':
-            continue
-        if getattr(obj, "parent", None) is arm and obj.get("blockblend_bb") is not None:
-            doomed.append(obj)
     # 先清理 mesh，再清理 armature；data API 可在 operator/撤销上下文中安全运行。
     for obj in reversed(doomed):
         try:
@@ -237,6 +278,71 @@ def _remove_managed_model(scene, arm):
     if getattr(scene, "blockblend_active_armature", None) is arm:
         scene.blockblend_active_armature = None
     return len(doomed)
+
+
+def _cube_inflate_value(obj) -> float:
+    """读取 cube 当前 inflate（优先 serialize_mc.get_cube_inflate 契约）。"""
+    try:
+        from . import serialize_mc
+        fn = getattr(serialize_mc, "get_cube_inflate", None)
+        if callable(fn):
+            return float(fn(obj))
+    except Exception:
+        pass
+    try:
+        bb = obj.get("blockblend_bb")
+        if bb is not None and "inflate" in bb:
+            return float(bb["inflate"])
+    except Exception:
+        pass
+    try:
+        return float(obj.get("blockblend_inflate", 0.0))
+    except Exception:
+        return 0.0
+
+
+def _set_cube_inflate_value(obj, value: float) -> bool:
+    """设置 cube inflate（优先 serialize_mc.set_cube_inflate，回退写元数据并清缓存）。"""
+    val = float(value)
+    try:
+        from . import serialize_mc
+        fn = getattr(serialize_mc, "set_cube_inflate", None)
+        if callable(fn):
+            return bool(fn(obj, val))
+    except Exception:
+        pass
+    try:
+        bb = obj.get("blockblend_bb")
+        if bb is not None:
+            meta = bb.to_dict() if hasattr(bb, "to_dict") else dict(bb)
+            meta["inflate"] = val
+            obj["blockblend_bb"] = meta
+    except Exception:
+        pass
+    try:
+        obj["blockblend_inflate"] = val
+    except Exception:
+        return False
+    try:
+        from .serialize_mc import clear_size_cache
+        clear_size_cache()
+    except Exception:
+        pass
+    return True
+
+
+def _draw_wrapped_labels(layout, text: str, width: int = 34):
+    """将长错误信息按宽度分段显示，避免在窄 N 面板右侧被截断。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return
+    for para in raw.splitlines():
+        para = para.strip()
+        while len(para) > width:
+            layout.label(text=para[:width])
+            para = para[width:]
+        if para:
+            layout.label(text=para)
 
 
 class BlockBlendPanel(bpy.types.Panel):
@@ -256,31 +362,90 @@ class BlockBlendPanel(bpy.types.Panel):
             col = layout.column(align=True)
             col.scale_y = 1.4
             col.operator("blockblend.pull", text="导入模型与动画", icon='IMPORT')
-            layout.prop(scene, "blockblend_replace_on_pull", text="拉取时替换活动模型")
             layout.label(text="导入后，确认编辑即可自动同步", icon='INFO')
             if scene.blockblend_last_error:
-                layout.label(text=scene.blockblend_last_error, icon='ERROR')
+                box = layout.box()
+                box.alert = True
+                _draw_wrapped_labels(box, scene.blockblend_last_error)
             return
 
+        diag = {}
+        try:
+            from . import watcher
+            diag = watcher.get_sync_diagnostics(scene)
+        except Exception:
+            diag = {}
+        state = diag.get("state") or ("synced" if scene.blockblend_enabled else "paused")
+        state_ui = {
+            "importing": ("导入中…", 'IMPORT'),
+            "conflict": ("同步冲突，需处理", 'ERROR'),
+            "waiting_confirm": ("编辑中，等待确认…", 'TIME'),
+            "sending": ("同步中…", 'SORTTIME'),
+            "retrying": ("连接中断，等待重试", 'ERROR'),
+            "paused": ("自动同步已暂停", 'PAUSE'),
+            "error": ("同步出错", 'ERROR'),
+            "synced": ("确认后自动同步", 'LINKED'),
+            "idle": ("确认后自动同步", 'LINKED'),
+        }
+        status_text, status_icon = state_ui.get(
+            state, ("确认后自动同步" if scene.blockblend_enabled else "自动同步已暂停",
+                    'LINKED' if scene.blockblend_enabled else 'PAUSE'))
+
         row = layout.row(align=True)
-        row.label(text="确认后自动同步" if scene.blockblend_enabled else "自动同步已暂停",
-                  icon='LINKED' if scene.blockblend_enabled else 'PAUSE')
+        row.label(text=status_text, icon=status_icon)
         if scene.blockblend_enabled:
             row.operator("blockblend.stop", text="暂停", icon='PAUSE')
         else:
             row.operator("blockblend.start", text="开始同步", icon='PLAY')
+
         layout.label(text=f"模型：{arm.name}", icon='ARMATURE_DATA')
         managed = [o for o in (getattr(scene, "objects", ()) or ())
                    if getattr(o, "type", None) == 'ARMATURE'
                    and o.get("blockblend_bb_bones")]
         if len(managed) > 1 and hasattr(scene, "blockblend_active_armature"):
             layout.prop(scene, "blockblend_active_armature", text="活动模型")
+
+        # 紧凑生产诊断行：绑定工程名/ID、最后确认 revision 与待发送对象数
+        proj_name = diag.get("project_name") or ""
+        proj_id = diag.get("project_id") or ""
+        rev = diag.get("revision", -1)
+        pending = int(diag.get("pending_count") or 0)
+        if proj_name or proj_id:
+            proj_label = proj_name or proj_id[:12]
+            rev_suffix = f" · r{rev}" if isinstance(rev, int) and rev >= 0 else ""
+            layout.label(text=f"目标：{proj_label}{rev_suffix}", icon='FILE_3D')
+        if pending > 0 and state in ("waiting_confirm", "sending", "retrying"):
+            layout.label(text=f"待同步变更：{pending} 项", icon='MOD_TIME')
+
         layout.prop(scene, "blockblend_replace_on_pull", text="拉取时替换活动模型")
+
         if scene.blockblend_last_error:
+            conflict_code = diag.get("conflict_code") or ""
             box = layout.box()
             box.alert = True
-            box.label(text="同步失败，等待重试", icon='ERROR')
-            box.label(text=scene.blockblend_last_error)
+            if conflict_code == "project_mismatch":
+                header = "目标工程不匹配"
+            elif conflict_code == "revision_stale":
+                header = "Blockbench 工程已变更"
+            elif conflict_code == "bad_request":
+                header = "同步被拒绝"
+            elif state == "retrying":
+                header = f"同步失败，等待重试（第 {diag.get('retry_attempt', 1)} 次）"
+            elif not scene.blockblend_enabled:
+                header = "上次错误（自动同步已暂停）"
+            else:
+                header = "同步出错"
+            box.label(text=header, icon='ERROR')
+            _draw_wrapped_labels(box, scene.blockblend_last_error)
+            if conflict_code in ("project_mismatch", "revision_stale"):
+                act = box.column(align=True)
+                act.operator("blockblend.pull", text="重新拉取当前工程", icon='IMPORT')
+                op = act.operator("blockblend.push", text="强制同步并重新绑定", icon='EXPORT')
+                op.force_rebind = True
+            else:
+                act = box.row(align=True)
+                act.operator("blockblend.push", text="立即重试", icon='FILE_REFRESH')
+                act.operator("blockblend.clear_error", text="清除", icon='X')
         elif scene.blockblend_last_sync:
             layout.label(text=f"上次同步 {scene.blockblend_last_sync}", icon='CHECKMARK')
         if scene.blockblend_anim_warning:
@@ -293,7 +458,7 @@ class BlockBlendPanel(bpy.types.Panel):
                 and obj.get("blockblend_bb") is not None):
             box = layout.box()
             box.label(text=f"方块：{obj.name}", icon='MESH_CUBE')
-            value = float(obj.get('blockblend_inflate', 0.0))
+            value = _cube_inflate_value(obj)
             box.operator("blockblend.set_inflate", text=f"外扩：{value:g} 像素", icon='MOD_OFFSET')
 
 
@@ -308,7 +473,8 @@ class BlockBlendMorePanel(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        has_model = _mcblend_arm(context.scene) is not None
+        scene = context.scene
+        has_model = _mcblend_arm(scene) is not None
         if has_model:
             box = layout.box()
             box.label(text="手动对齐", icon='FILE_REFRESH')
@@ -316,15 +482,21 @@ class BlockBlendMorePanel(bpy.types.Panel):
             box.operator("blockblend.anim_import", text="仅从 Blockbench 导入动画", icon='IMPORT')
             box.label(text="同一动画会更新本地内容", icon='INFO')
             from . import animlib
-            arm = _mcblend_arm(context.scene)
+            arm = _mcblend_arm(scene)
             current = animlib.current_action(arm)
             row = box.row()
             row.enabled = current is not None
             op = row.operator("blockblend.anim_delete", text="删除当前同步动画", icon='TRASH')
             op.anim_id = str(animlib._g(current, "blockblend_id") or "") if current is not None else ""
             box = layout.box()
-            box.operator("blockblend.pull", text="另导入一套模型与动画", icon='IMPORT')
-            box.label(text="会新增对象，不替换当前模型", icon='INFO')
+            replace = bool(getattr(scene, "blockblend_replace_on_pull", False))
+            box.operator("blockblend.pull",
+                         text="拉取并替换当前模型" if replace else "另导入一套模型与动画",
+                         icon='IMPORT')
+            box.label(
+                text="导入成功后将替换当前活动模型" if replace else "会新增对象，不替换当前模型",
+                icon='INFO',
+            )
         layout.operator("blockblend.import_json", text="从文件导入模型", icon='FILE_FOLDER')
         if has_model:
             layout.operator("blockblend.export_geometry", text="导出基岩版 Poly Mesh", icon='EXPORT')
@@ -334,10 +506,9 @@ class BlockBlendMorePanel(bpy.types.Panel):
 class BlockBlendStartOperator(bpy.types.Operator):
     bl_idname = "blockblend.start"
     bl_label = "开启"
-    bl_description = ("开启核心同步：立即推送一次全量快照，之后编辑完成后"
+    bl_description = ("开启核心同步：立即推送一次全量快照，之后编辑确认后"
                       "增量推送（几何+动画关键帧，插帧自动推；按 H 隐藏/"
-                      "显示自动同步可见性）。已开启时点击 = 手动对齐。"
-                      "实时附加项（模式跟随）在偏好设置单独开启")
+                      "显示自动同步可见性）。已开启时点击 = 手动对齐")
 
     def execute(self, context):
         scene = context.scene
@@ -347,6 +518,20 @@ class BlockBlendStartOperator(bpy.types.Operator):
             # 已开启：手动重推（对齐 Blockbench 端状态）
             from . import watcher
             watcher.sync_now()
+        return {'FINISHED'}
+
+
+class BlockBlendClearErrorOperator(bpy.types.Operator):
+    bl_idname = "blockblend.clear_error"
+    bl_label = "清除错误提示"
+    bl_description = "清除面板显示的最近一次同步错误与冲突提示"
+
+    def execute(self, context):
+        scene = context.scene
+        for attr in ("blockblend_last_error", "blockblend_conflict_code",
+                     "blockblend_conflict_detail"):
+            if hasattr(scene, attr):
+                setattr(scene, attr, "")
         return {'FINISHED'}
 
 
@@ -374,6 +559,7 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
     _op_label = "拉取导入"
     _port = 32456
     _was_enabled = False
+    _staged_old_model = None
 
     def invoke(self, context, event):
         scene = context.scene
@@ -386,6 +572,7 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
         self._failed = False
         self._suspended = False
         self._payload = None
+        self._staged_old_model = None
         # 网络 + JSON 解析在后台线程（纯 IO，不碰 bpy）；导入分块在主线程
         self._start_fetch_thread(self._fetch)
         return self._start_modal(context, "BlockBlend: 拉取快照…（ESC 取消）")
@@ -407,17 +594,11 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
             from .loader import payload_to_geometry
             from .jsonimport import GeometryImport
             geometry = payload_to_geometry(payload)
-            # 位图（BB→BL，2026-08-18）：GeometryImport 首阶段按
-            # payload.textures 分块创建 images，建材质节点时
-            # _ensure_material_nodes 按纹理名赋图——texture 直接带过来。
-            # 导入期间挂起 watcher：分块 flush 会持续触发 depsgraph，不挂起
-            # 会把半成品场景推给 Blockbench。
+            # 替换模式先暂隐旧模型，待导入成功后再删除；ESC 取消/异常时无损恢复
             if getattr(context.scene, "blockblend_replace_on_pull", False):
                 old_arm = _mcblend_arm(context.scene)
                 if old_arm is not None:
-                    removed = _remove_managed_model(context.scene, old_arm)
-                    if removed:
-                        context.scene.blockblend_last_sync = "已替换旧模型"
+                    self._staged_old_model = _stage_old_model(context.scene, old_arm)
             from . import watcher
             watcher.suspend()
             self._suspended = True
@@ -426,26 +607,42 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
                                        with_armature=True,
                                        textures=payload.get("textures"),
                                        animations=payload.get("animations"))
-            # 动画随首导入一起进动作库（2026-09-06 用户反馈：BB payload 本
-            # 身带 animations，首导入就该建好动作库，不该再手动点「从BB导入
-            # 动画」）。复用 GeometryImport._P_ANIMATIONS（BB→BL 动画构建，
-            # find_or_create + pose fcurve，与「从BB导入动画」同一条构建）。
         except Exception as e:
+            _restore_staged_model(self._staged_old_model)
+            self._staged_old_model = None
             self._fail(context, f"拉取导入失败: {e}")
+
+    def _abort(self, context, msg):
+        _restore_staged_model(self._staged_old_model)
+        self._staged_old_model = None
+        super()._abort(context, msg)
 
     def _finish(self, context):
         # 拉取成功：确保同步开启（拉取后编辑立即可见；已开启则维持原状态）。
         # 首次从关闭开启时抑制 enabled 回调的 sync_now（拉取内容 = BB 内容，
         # 无需立即推回）；force ack 把基线推进到拉取结果，防抖不回声。
         scene = context.scene
+        if self._staged_old_model is not None:
+            _finalize_staged_model(scene, self._staged_old_model)
+            self._staged_old_model = None
+        for attr in ("blockblend_anim_warning", "blockblend_conflict_code",
+                     "blockblend_conflict_detail"):
+            if hasattr(scene, attr):
+                try:
+                    setattr(scene, attr, "")
+                except Exception:
+                    pass
         try:
             from . import watcher
+            if hasattr(watcher, "bind_project_from_payload"):
+                watcher.bind_project_from_payload(scene, self._payload)
             if not self._was_enabled:
                 watcher._suppress_next_sync = True
                 scene.blockblend_enabled = True
             watcher.ack_fingerprint(self._payload, force=True)
         except Exception:
-            pass
+            import traceback
+            traceback.print_exc()
         super()._finish(context)
 
 
@@ -457,12 +654,18 @@ class BlockBlendPushOperator(bpy.types.Operator):
                       "那是 BB→BL 拉取，这是 BL→BB 推送")
     bl_options = {'REGISTER'}
 
+    force_rebind: bpy.props.BoolProperty(
+        name="强制重新绑定", default=False, options={'HIDDEN'})
+
     def execute(self, context):
         from . import watcher
         if watcher._suspend_depth:
             self.report({'WARNING'}, "导入进行中，已取消推送（避免半成品覆盖 Blockbench）")
             return {'CANCELLED'}
-        watcher.sync_now(manual=True, full=True)
+        if getattr(self, "force_rebind", False):
+            watcher.sync_now(manual=True, full=True, force_rebind=True)
+        else:
+            watcher.sync_now(manual=True, full=True)
         self.report({'INFO'}, "已开始推送，结果见状态框")
         return {'FINISHED'}
 
@@ -552,7 +755,7 @@ class BlockBlendExportGeometryOperator(bpy.types.Operator):
             import re
             from .serialize_mc import serialize_mc_scene
             from .loader import payload_to_bedrock_geometry
-            payload = serialize_mc_scene(context.scene)
+            payload = serialize_mc_scene(context.scene, scale=_scale())
             if not payload.get("meshes"):
                 self.report({'ERROR'}, "当前同步骨架没有 Poly Mesh")
                 return {'CANCELLED'}
@@ -587,9 +790,36 @@ class BlockBlendSnapOperator(bpy.types.Operator):
         targets = selected or list(_mesh_objects(scene))
 
         changed = 0
+        bone_tail_fn = None
+        try:
+            from . import serialize_mc
+            bone_tail_fn = getattr(serialize_mc, "bone_tail_offset", None)
+        except Exception:
+            bone_tail_fn = None
         for obj in targets:
             before = (tuple(obj.location), tuple(obj.dimensions))
-            obj.location = [coord.snap_value(v, scale) for v in obj.location]
+            loc = list(obj.location)
+            # mcblend BONE-parented cube 的 location.y 含 -tail_offset（默认 -0.3 = -4.8px），
+            # 直接吸附会令 BB 端偏离 0.2px；需先补回 tail 再吸附并还原。
+            tail = 0.0
+            if (getattr(obj, "parent_type", None) == 'BONE'
+                    and getattr(obj, "parent", None) is not None
+                    and hasattr(obj, "get")
+                    and obj.get("blockblend_bb") is not None):
+                if callable(bone_tail_fn):
+                    try:
+                        tail = float(bone_tail_fn(
+                            obj.parent, getattr(obj, "parent_bone", "") or ""))
+                    except Exception:
+                        tail = 0.3
+                else:
+                    tail = 0.3
+            snapped_loc = [
+                coord.snap_value(loc[0], scale),
+                coord.snap_value(loc[1] + tail, scale) - tail,
+                coord.snap_value(loc[2], scale),
+            ]
+            obj.location = snapped_loc
             dims = list(obj.dimensions)
             snapped = [coord.snap_value(d, scale) for d in dims]
             for i in range(3):
@@ -623,10 +853,7 @@ class BlockBlendInflateOperator(bpy.types.Operator):
     def invoke(self, context, event):
         obj = getattr(context, "object", None)
         if obj is not None:
-            try:
-                self.value = float(obj.get("blockblend_inflate", 0.0))
-            except (TypeError, ValueError):
-                self.value = 0.0
+            self.value = _cube_inflate_value(obj)
         return context.window_manager.invoke_props_dialog(self)
 
     def execute(self, context):
@@ -639,7 +866,15 @@ class BlockBlendInflateOperator(bpy.types.Operator):
             self.report({'ERROR'}, "请先选中至少一个 mesh 对象")
             return {'CANCELLED'}
         for obj in selected:
-            obj["blockblend_inflate"] = float(self.value)
+            _set_cube_inflate_value(obj, float(self.value))
+        # 自定义属性写入不触发 Blender depsgraph：显式走确认同步入口
+        scene = getattr(context, "scene", None)
+        if scene is not None and getattr(scene, "blockblend_enabled", False):
+            try:
+                from . import watcher
+                watcher._request_sync()
+            except Exception:
+                pass
         self.report({'INFO'}, f"{len(selected)} 个 cube 的 inflate = {self.value:g} px")
         return {'FINISHED'}
 
@@ -652,37 +887,14 @@ class BlockBlendInflateOperator(bpy.types.Operator):
 # 只是薄算子 + 面板。
 
 def _sync_action_now(action, context):
-    """把某条动画（含非当前）作为 active 手动推一次，推完恢复原当前。
-
-    手动推 = 增量（带 deleted）+ 动画整包（serialize 里 active action 的那
-    条）——临时挂载让 serialize_mc 采样到它的 pose/loop/名字，整包推给 BB
-    upsert；不动其它动画。删除/改名/loop 的"非当前回推"都走这里
-    （2026-09-06）。挂载期间不切帧范围（activate_action 的副作用不需要）。
-    """
+    """手动推送动画元数据更新（整库由 serialize_mc 序列化，无需临时切 active action）。"""
     from . import watcher
     if watcher._suspend_depth:
         return
-    scene = context.scene
-    arm = _mcblend_arm(scene)
-    if arm is None:
-        return
     try:
-        ad = arm.animation_data
-    except Exception:
-        return
-    if ad is None:
-        return
-    prev = ad.action
-    try:
-        ad.action = action
         watcher.sync_now(manual=True)
     except Exception:
         pass
-    finally:
-        try:
-            ad.action = prev
-        except Exception:
-            pass
 
 
 def _notify_anim_active(context):
@@ -758,6 +970,8 @@ def _anim_list_index_set(scene, index):
     for entry in _anim_registry(arm):
         if animlib.entry_action(bpy.data, entry) == action:
             if animlib.activate(scene, arm, entry["id"]):
+                if hasattr(watcher, "note_action_activated"):
+                    watcher.note_action_activated(scene, arm)
                 watcher._send_anim_active(str(entry["id"]))
             return
 
@@ -767,7 +981,8 @@ class BLOCKBLEND_UL_animations(bpy.types.UIList):
 
     def filter_items(self, context, data, propname):
         from . import animlib
-        entries = _anim_registry(_mcblend_arm(context.scene))
+        arm = _mcblend_arm(context.scene)
+        entries = animlib.entries(arm) if arm is not None else []
         order = {}
         for index, entry in enumerate(entries):
             action = animlib.entry_action(bpy.data, entry)
@@ -787,7 +1002,8 @@ class BLOCKBLEND_UL_animations(bpy.types.UIList):
                   active_data, active_propname, index):
         from . import animlib
         arm = _mcblend_arm(context.scene)
-        entry = next((e for e in _anim_registry(arm)
+        # draw() 上下文禁止写 ID 属性，且每行重绘不能重复触发迁移；只读 entries()
+        entry = next((e for e in (animlib.entries(arm) if arm is not None else ())
                       if animlib.entry_action(bpy.data, e) == item), None)
         if entry is None:
             return
@@ -799,13 +1015,14 @@ class BLOCKBLEND_UL_animations(bpy.types.UIList):
 
 
 def _draw_anim_box(layout, scene):
+    from . import animlib
     arm = _mcblend_arm(scene)
     box = layout.box()
     box.label(text="动画", icon='ACTION')
     if arm is None:
         box.label(text="无 blockblend armature（先导入模型）", icon='INFO')
         return
-    entries = _anim_registry(arm)
+    entries = animlib.entries(arm)
     if entries:
         box.template_list("BLOCKBLEND_UL_animations", "", bpy.data, "actions",
                           scene, "blockblend_anim_list_index",
@@ -825,7 +1042,7 @@ class BlockBlendAnimUseOperator(bpy.types.Operator):
     anim_id: bpy.props.StringProperty()
 
     def execute(self, context):
-        from . import animlib
+        from . import animlib, watcher
         arm = _mcblend_arm(context.scene)
         if arm is None:
             self.report({'ERROR'}, "无 blockblend armature")
@@ -837,6 +1054,8 @@ class BlockBlendAnimUseOperator(bpy.types.Operator):
         if not animlib.activate(context.scene, arm, e["id"]):
             self.report({'ERROR'}, f"激活动画失败（无内容 action）: {e['name']}")
             return {'CANCELLED'}
+        if hasattr(watcher, "note_action_activated"):
+            watcher.note_action_activated(context.scene, arm)
         _notify_anim_active(context)
         self.report({'INFO'}, f"当前编辑动画: {e['name']}")
         return {'FINISHED'}
@@ -886,9 +1105,12 @@ class BlockBlendAnimNewOperator(bpy.types.Operator):
         if not animlib.activate(context.scene, arm, e["id"]):
             self.report({'ERROR'}, "新建动画激活失败")
             return {'CANCELLED'}
-        # 立即手动推一次：整库序列化会让这条新动画(空)出现在 BB，不等插帧
-        _sync_now_guarded(context)
-        _notify_anim_active(context)
+        # 立即手动推一次，等 /sync 确认 ACK 后再发 /anim-active，避免 BB 侧尚未建好动画
+        from . import watcher
+        if hasattr(watcher, "note_action_activated"):
+            watcher.note_action_activated(context.scene, arm)
+        if not watcher._suspend_depth:
+            watcher.sync_now(manual=True, post_anim_active=str(e["id"]))
         self.report({'INFO'}, f"新建动画: {e['name']}（已设为当前并推 BB）")
         return {'FINISHED'}
 
@@ -902,7 +1124,7 @@ class BlockBlendAnimDupOperator(bpy.types.Operator):
 
     def execute(self, context):
         import bpy as _b
-        from . import animlib
+        from . import animlib, watcher
         arm = _mcblend_arm(context.scene)
         if arm is None:
             self.report({'ERROR'}, "无 blockblend armature")
@@ -929,8 +1151,10 @@ class BlockBlendAnimDupOperator(bpy.types.Operator):
         if not animlib.activate(context.scene, arm, n["id"]):
             self.report({'ERROR'}, "复制动画激活失败")
             return {'CANCELLED'}
-        _sync_now_guarded(context)
-        _notify_anim_active(context)
+        if hasattr(watcher, "note_action_activated"):
+            watcher.note_action_activated(context.scene, arm)
+        if not watcher._suspend_depth:
+            watcher.sync_now(manual=True, post_anim_active=str(n["id"]))
         self.report({'INFO'}, f"已复制为: {n['name']}（已推 BB）")
         return {'FINISHED'}
 
@@ -1038,13 +1262,20 @@ class BlockBlendAnimImportOperator(bpy.types.Operator):
             self.report({'WARNING'}, "Blockbench 里没有动画可导入")
             return {'FINISHED'}
         warnings: list = []
+        from . import watcher
+        watcher.suspend()
         try:
             from .jsonimport import import_animations_into
             n = import_animations_into(scene, _b.data, arm, anims,
                                        warnings=warnings)
+            if hasattr(watcher, "bind_project_from_payload"):
+                watcher.bind_project_from_payload(scene, payload)
+            watcher.ack_fingerprint(payload, force=True)
         except Exception as e:  # noqa: BLE001
             self.report({'ERROR'}, f"导入动画失败: {e}")
             return {'CANCELLED'}
+        finally:
+            watcher.resume()
         msg = f"已导入 {n} 条动画到动作库"
         if warnings:
             msg += f"；{len(warnings)} 条提示（首条: {warnings[0]}）"
@@ -1053,6 +1284,7 @@ class BlockBlendAnimImportOperator(bpy.types.Operator):
 
 
 _classes = (BLOCKBLEND_UL_animations, BlockBlendStartOperator, BlockBlendStopOperator,
+            BlockBlendClearErrorOperator,
             BlockBlendPullOperator, BlockBlendPushOperator,
             BlockBlendImportJsonOperator, BlockBlendExportGeometryOperator,
             BlockBlendSnapOperator,

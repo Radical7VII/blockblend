@@ -125,13 +125,16 @@ def refresh(scene, arm):
         by_id = {b["id"]: b["name"] for b in payload.get("bones", [])}
         tracks = {}
         for bid, channels in animation.get("bones", {}).items():
+            bone_name = by_id.get(bid)
+            if not bone_name:
+                continue
             for channel in ("rotation", "position", "scale"):
                 keys = channels.get(channel) or []
                 if not any("expr" in k for k in keys):
                     continue
                 if any(k.get("interpolation") not in ("linear", "step") for k in keys):
                     raise ValueError("表达式通道的 Catmull-Rom/Bezier 预览尚未支持")
-                tracks.setdefault(by_id[bid], {})[channel] = keys
+                tracks.setdefault(bone_name, {})[channel] = keys
         _tracks = (tracks, animation)
         _arm_name, _action_id = arm.name, aid
         _generation += 1
@@ -289,5 +292,7 @@ def unregister():
         bpy.app.handlers.frame_change_post.remove(on_frame)
     if _on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load)
-    del bpy.types.Scene.blockblend_molang_preview
-    del bpy.types.Scene.blockblend_molang_variables
+    if hasattr(bpy.types.Scene, "blockblend_molang_preview"):
+        del bpy.types.Scene.blockblend_molang_preview
+    if hasattr(bpy.types.Scene, "blockblend_molang_variables"):
+        del bpy.types.Scene.blockblend_molang_variables

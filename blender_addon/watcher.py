@@ -8,6 +8,7 @@ import bpy
 import threading
 import time
 import traceback
+import uuid
 from datetime import datetime
 from typing import Dict
 from .serializer import to_incremental, _cube_visible
@@ -17,6 +18,10 @@ from . import debuglog
 
 _timer = None
 _dirty = False
+# 尾沿防抖时间戳（time.monotonic()）：非模态连续变更（如 N 面板数值拖动）
+# 每次 _mark_dirty() 刷新，_timer_callback 到期若距上次变更不足 debounce_ms
+# 则顺延，避免中间态按固定周期泄漏。0.0 表示立即发送（模态确认收尾或单测直调）。
+_last_dirty_at = 0.0
 # 拉取后抑制首次 sync_now（2026-08-18）：PullOperator 置 enabled 前设 True，
 # props 回调跳过全量推——拉取刚应用 BB 内容，立即推回会覆盖 BB 导致错位。
 _suppress_next_sync = False
@@ -24,8 +29,19 @@ _retry_attempt = 0
 _retry_timer = None
 _retry_manual = False
 _retry_full = False
+_retry_force_rebind = False
 _explicit_timer = None
 _explicit_request = None
+# 超时幂等重试：同一内容指纹在网络/超时失败重试时复用同一 request_id，
+# BB 端已应用则直接返回 duplicate=true，不重复写 Undo 也不误判 revision 过期。
+_inflight_request_id: str | None = None
+_inflight_request_fp: str | None = None
+_last_pending_count = 0
+# 场景对象集合签名：删除最后一个 cube 时 Blender 5.3 只发 Scene/Collection，
+# 靠对象集合变化即时捕获删除，不等 250ms 可见性轮询。
+_last_obj_set_sig: tuple = ()
+# 上次通知过 /anim-active 的 (arm_id, anim_id)：原生 Action Editor 切动作时跟随通知 BB
+_last_active_action_binding: tuple | None = None
 # 是否有发送线程在途（主线程读写；子线程不碰）。全量快照幂等，
 # 在途时跳过新发送不会丢数据：期间变更置 _dirty 后由 depsgraph 重新注册 timer 补发
 _sending = False
@@ -181,6 +197,168 @@ def ack_fingerprint(payload: Dict | None = None, force: bool = False) -> None:
         _sent_fps_scene_id = p.get("scene_id")
 
 
+def _scene_str(scene, attr: str) -> str:
+    """安全读取场景字符串属性（忽略离线测试 MagicMock 返回的非 str 值）。"""
+    if scene is None:
+        return ""
+    v = getattr(scene, attr, "")
+    return v if isinstance(v, str) else ""
+
+
+def _scene_int(scene, attr: str, default: int = -1) -> int:
+    """安全读取场景整数属性（排除 bool 与 MagicMock）。"""
+    if scene is None:
+        return default
+    v = getattr(scene, attr, default)
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v
+    return default
+
+
+def bind_project_from_payload(scene, data: Dict | None) -> None:
+    """从 /snapshot 或 /sync ACK 更新场景的 Blockbench 工程绑定与 revision。"""
+    if scene is None or not isinstance(data, dict):
+        return
+    pid = data.get("project_id")
+    if isinstance(pid, str) and pid:
+        try:
+            scene.blockblend_target_project_id = pid
+        except Exception:
+            pass
+    pname = data.get("project_name")
+    if isinstance(pname, str):
+        try:
+            scene.blockblend_target_project_name = pname
+        except Exception:
+            pass
+    sid = data.get("session_id")
+    if isinstance(sid, str) and sid:
+        try:
+            scene.blockblend_session_id = sid
+        except Exception:
+            pass
+    rev = data.get("revision")
+    if isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0:
+        try:
+            scene.blockblend_last_revision = rev
+        except Exception:
+            pass
+    for attr in ("blockblend_conflict_code", "blockblend_conflict_detail"):
+        try:
+            if hasattr(scene, attr):
+                setattr(scene, attr, "")
+        except Exception:
+            pass
+
+
+def _binding_fields(scene, *, full: bool, force_rebind: bool,
+                    outgoing_fp: str) -> Dict:
+    """主线程采集出站 /sync 的幂等 request_id、目标工程绑定与 base_revision。"""
+    global _inflight_request_id, _inflight_request_fp
+    meta: Dict = {}
+    if _inflight_request_id and _inflight_request_fp == outgoing_fp:
+        req_id = _inflight_request_id
+    else:
+        req_id = uuid.uuid4().hex
+        _inflight_request_id = req_id
+        _inflight_request_fp = outgoing_fp
+    meta["request_id"] = req_id
+    pid = _scene_str(scene, "blockblend_target_project_id")
+    sid = _scene_str(scene, "blockblend_session_id")
+    rev = _scene_int(scene, "blockblend_last_revision", -1)
+    if pid:
+        meta["target_project_id"] = pid
+    if sid:
+        meta["target_session_id"] = sid
+    if force_rebind:
+        meta["force_rebind"] = True
+    elif not full and rev >= 0:
+        meta["base_revision"] = rev
+    return meta
+
+
+def _attach_binding_fields(payload: Dict, scene, *, full: bool,
+                           force_rebind: bool, outgoing_fp: str) -> Dict:
+    """为出站 /sync 附加幂等 request_id、目标工程绑定与 base_revision。"""
+    out = dict(payload)
+    out.update(_binding_fields(
+        scene, full=full, force_rebind=force_rebind, outgoing_fp=outgoing_fp))
+    return out
+
+
+def _count_payload_changes(payload: Dict) -> int:
+    return (
+        len(payload.get("bones") or ())
+        + len(payload.get("cubes") or ())
+        + len(payload.get("meshes") or ())
+        + len(payload.get("animations") or ())
+        + len(payload.get("deleted") or ())
+    )
+
+
+def get_sync_diagnostics(scene) -> Dict:
+    """供面板展示的生产诊断快照（无副作用，可在 UI draw 中安全调用）。"""
+    conflict_code = _scene_str(scene, "blockblend_conflict_code")
+    conflict_detail = _scene_str(scene, "blockblend_conflict_detail")
+    last_err = _scene_str(scene, "blockblend_last_error")
+    last_sync = _scene_str(scene, "blockblend_last_sync")
+    enabled = bool(getattr(scene, "blockblend_enabled", False)) if scene is not None else False
+    if _suspend_depth:
+        state = "importing"
+    elif conflict_code in ("project_mismatch", "revision_stale"):
+        state = "conflict"
+    elif _pending_edit or _active_modal_edit():
+        state = "waiting_confirm"
+    elif _sending:
+        state = "sending"
+    elif _retry_timer is not None:
+        state = "retrying"
+    elif not enabled:
+        state = "paused"
+    elif last_err:
+        state = "error"
+    elif last_sync:
+        state = "synced"
+    else:
+        state = "idle"
+    pending = _last_pending_count
+    if pending == 0 and (_dirty or _pending_edit):
+        pending = 1
+    return {
+        "state": state,
+        "pending_count": pending,
+        "retry_attempt": _retry_attempt,
+        "project_id": _scene_str(scene, "blockblend_target_project_id"),
+        "project_name": _scene_str(scene, "blockblend_target_project_name"),
+        "session_id": _scene_str(scene, "blockblend_session_id"),
+        "revision": _scene_int(scene, "blockblend_last_revision", -1),
+        "conflict_code": conflict_code,
+        "conflict_detail": conflict_detail,
+    }
+
+
+def on_active_model_changed(scene) -> None:
+    """活动模型切换后清理序列化缓存并按需触发确认同步。"""
+    global _anim_dirty, _last_kf_sig, _last_vis_sig, _last_obj_set_sig
+    global _last_length_sig, _last_active_action_binding
+    _anim_dirty = True
+    _last_kf_sig = None
+    _last_vis_sig = ()
+    _last_obj_set_sig = ()
+    _last_length_sig = None
+    _last_active_action_binding = None
+    try:
+        from .serialize_mc import clear_rest_cache, clear_size_cache
+        from .serializer import clear_uv_cache
+        clear_rest_cache()
+        clear_size_cache()
+        clear_uv_cache()
+    except Exception:
+        pass
+    if scene is not None and not _suspend_depth and getattr(scene, "blockblend_enabled", False):
+        _request_sync()
+
+
 def _prefs():
     """当前 addon 的偏好设置；未注册/不可用时返回 None。"""
     addon = bpy.context.preferences.addons.get(__package__)
@@ -189,7 +367,11 @@ def _prefs():
 
 def _debounce_ms():
     prefs = _prefs()
-    return prefs.blockblend_debounce_ms if prefs is not None else 500
+    if prefs is not None:
+        val = getattr(prefs, "blockblend_debounce_ms", 80)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return val
+    return 80
 
 
 def _scale():
@@ -202,22 +384,39 @@ def _port():
     return prefs.blockblend_port if prefs is not None else 32456
 
 
+def _is_bpy_type(obj, *type_names: str) -> bool:
+    """安全判断 obj 是否为指定 bpy.types 类型（兼容离线 MagicMock）。"""
+    types_ns = getattr(bpy, "types", None)
+    if types_ns is None:
+        return False
+    for name in type_names:
+        t = getattr(types_ns, name, None)
+        if isinstance(t, type) and isinstance(obj, t):
+            return True
+    return False
+
+
+def _scene_obj_set_sig(scene) -> tuple:
+    """场景内同步相关对象名集合签名（捕获删除最后一个 cube 等仅发 Scene 的事件）。"""
+    if scene is None:
+        return ()
+    try:
+        names = tuple(sorted(
+            getattr(o, "name", "")
+            for o in (getattr(scene, "objects", ()) or ())
+            if getattr(o, "type", None) in ('MESH', 'EMPTY', 'ARMATURE')
+        ))
+        return (id(scene), names)
+    except Exception:
+        return ()
+
+
 def _has_relevant_change(depsgraph):
-    """MESH/EMPTY 变更，或 Action 数据块变更（增删 keyframe 只发 Action 事件）。
-
-    增删 keyframe（keyframe_insert 第二个起、keyframe_delete）的 depsgraph 事件
-    里只有 Action 数据块（type=None），会被 MESH/EMPTY 类型过滤吞掉 → BB 不更新。
-    拖动已有 keyframe 的 co / 改插值会连带发 EMPTY 事件，原本就能捕获。
-    serializer 采样只读不写、frame_set 不触发 depsgraph，故 Action 更新一定是
-    外部编辑，无反馈循环风险。Blender 5.1 headless 实测确认（2026-08-01）。
-
-    双向同步 v2（2026-08-04）：去掉分域方向锁，几何/动画变更一律放行；
-    触发粒度由防抖静默窗口（默认 500ms）控制。
-    """
+    """MESH/EMPTY/ARMATURE 对象，或 Action/Mesh/Armature/Material/Image 数据块变更。"""
     try:
         for upd in depsgraph.updates:
             obj = upd.id
-            if isinstance(obj, bpy.types.Action):
+            if _is_bpy_type(obj, "Action", "Mesh", "Armature", "Material", "Image"):
                 return True
             if getattr(obj, "type", None) in ('MESH', 'EMPTY', 'ARMATURE'):
                 return True
@@ -263,12 +462,18 @@ def _register_timer(callback, *, first_interval):
     return callback
 
 
-def _mark_dirty():
-    """置脏并调度防抖 timer。depsgraph 更新与可见性轮询共用的触发入口。"""
-    global _dirty, _timer
+def _mark_dirty(immediate: bool = False):
+    """置脏并调度尾沿防抖 timer。
+
+    immediate=False（默认）：记录最新变更时刻 _last_dirty_at，连续非模态编辑
+    （如 N 面板数值拖动）期间 _timer_callback 会顺延到停手满 debounce_ms 再推。
+    immediate=True（模态算子确认收尾）：跳过二次防抖等待，立即落袋。
+    """
+    global _dirty, _timer, _last_dirty_at
     _dirty = True
+    _last_dirty_at = 0.0 if immediate else time.monotonic()
     if _timer is None:
-        delay = max(0.001, _debounce_ms() / 1000.0)
+        delay = 0.001 if immediate else max(0.001, _debounce_ms() / 1000.0)
         _timer = _register_timer(_timer_callback, first_interval=delay)
 
 
@@ -284,14 +489,17 @@ def _mark_dirty():
 _GATE_POLL_INTERVAL = 0.02   # 20ms：只在一个编辑手势运行期间轮询，比防抖小得多
 _gate_timer = None
 _pending_edit = False
-# 纯视角导航类 modal（不改同步数据）不该把一次变更拖到导航结束才同步。
-# 它们不产生相关 depsgraph 变更，正常本不会触发门控；列出以防脚本/视图事件
-# 撞上长时间行走/飞行导航时挂起。变换的 Alt 导航仍包在 TRANSFORM_OT_* 里，
-# 不受此影响（那个该门控）。
+# 纯视角导航 / 选区 / 界面布局类 modal（不改同步数据）不该把一次变更拖到导航结束才同步。
+# 变换的 Alt 导航仍包在 TRANSFORM_OT_* 里，不受此影响（那个该门控）。
 _IGNORED_MODAL_PREFIXES = (
     "VIEW3D_OT_move", "VIEW3D_OT_rotate", "VIEW3D_OT_zoom",
     "VIEW3D_OT_dolly", "VIEW3D_OT_walk", "VIEW3D_OT_fly",
     "VIEW3D_OT_navigate", "VIEW3D_OT_orbit",
+    "VIEW3D_OT_ndof_", "VIEW3D_OT_select_box",
+    "VIEW3D_OT_select_circle", "VIEW3D_OT_select_lasso",
+    "VIEW2D_OT_", "IMAGE_OT_view_",
+    "SCREEN_OT_area_", "SCREEN_OT_region_",
+    "WM_OT_search_menu", "WM_OT_context_menu_enum",
 )
 
 
@@ -343,10 +551,10 @@ def _on_gate_poll():
     """模态编辑收尾检测（_pending_edit 置位后短轮询；测试可同步驱动）。
 
     返回 None 停止；数字 = 下次间隔。任意相关模态算子结束（confirm/cancel
-    都会移除 modal handler）→ 补发一次终态并停止。cancel 内容已恢复，回声
+    都会移除 modal handler）→ 立即补发一次终态并停止。cancel 内容已恢复，回声
     判定吞掉。
     """
-    global _gate_timer, _pending_edit
+    global _gate_timer, _pending_edit, _last_dirty_at
     scene = bpy.context.scene
     if _suspend_depth or scene is None or not scene.blockblend_enabled:
         _gate_timer = None
@@ -357,7 +565,9 @@ def _on_gate_poll():
     _gate_timer = None
     if _pending_edit:
         _pending_edit = False
+        # 兼容单测中对 _mark_dirty() 无参 mock：先调 _mark_dirty() 再清 _last_dirty_at
         _mark_dirty()
+        _last_dirty_at = 0.0
     return None
 
 
@@ -621,7 +831,7 @@ def _send_pose_preview(scene) -> None:
     return None
 
 
-def _on_frame_change(scene):
+def _on_frame_change(scene=None, *_args):
     """frame_change_post：不再发送 pose。
 
     播放/拖时间轴若仍 POST /pose，动画模式会在每一帧写入 keyframe，打乱
@@ -666,25 +876,87 @@ def _start_frame_poll():
 _last_length_sig = None
 
 
+def _frame_poll_sig(scene):
+    """计算动作库元数据、帧率与活动绑定快照（供 _on_frame_poll 与 note_action_activated 共用）。"""
+    render = getattr(scene, 'render', None)
+    actions = tuple(
+        (a.name, bool(getattr(a, 'use_frame_range', False)),
+         float(getattr(a, 'frame_start', 0)), float(getattr(a, 'frame_end', 0)),
+         bool(getattr(a, 'use_cyclic', False)),
+         str(a.get('blockblend_kf', '') or '') if hasattr(a, 'get') else '')
+        for a in getattr(bpy.data, 'actions', ())
+    )
+    bindings = tuple(
+        (o.name, getattr(getattr(getattr(o, 'animation_data', None), 'action', None), 'name', None))
+        for o in getattr(scene, 'objects', ()) if getattr(o, 'type', None) == 'ARMATURE'
+    )
+    return (id(scene), getattr(render, 'fps', 24), getattr(render, 'fps_base', 1), actions, bindings)
+
+
+def _active_managed_arm(scene):
+    """与 serialize_mc / ui 一致的活动受管理 armature 解析。"""
+    managed = [
+        o for o in (getattr(scene, "objects", ()) or ())
+        if getattr(o, "type", None) == 'ARMATURE' and o.get("blockblend_bb_bones")
+    ]
+    selected = getattr(scene, "blockblend_active_armature", None)
+    if selected in managed:
+        return selected
+    active = getattr(getattr(bpy, "context", None), "active_object", None)
+    if active in managed:
+        return active
+    return managed[0] if managed else None
+
+
+def note_action_activated(scene, arm=None) -> None:
+    """UIList / 算子调用 animlib.activate 后刷新帧范围与绑定基线，避免误触发整库重烘焙。"""
+    global _last_frame_range, _last_length_sig, _last_active_action_binding
+    if scene is None:
+        return
+    _last_frame_range = (
+        id(scene), getattr(scene, "frame_start", None), getattr(scene, "frame_end", None)
+    )
+    _last_length_sig = _frame_poll_sig(scene)
+    target = arm if arm is not None else _active_managed_arm(scene)
+    if target is not None:
+        from . import animlib
+        aid = animlib.active_id(target)
+        _last_active_action_binding = (id(target), str(aid) if aid else None)
+
+
 def _on_frame_poll():
     """Watch animation duration metadata, never the playback cursor or pose."""
-    global _last_length_sig, _anim_dirty
+    global _last_length_sig, _anim_dirty, _last_active_action_binding
     scene = bpy.context.scene
     if scene is None or _suspend_depth or not scene.blockblend_enabled:
         return _FRAME_POLL_INTERVAL
-    render = getattr(scene, 'render', None)
-    actions = tuple((a.name, bool(getattr(a, 'use_frame_range', False)),
-                     float(getattr(a, 'frame_start', 0)), float(getattr(a, 'frame_end', 0)))
-                    for a in getattr(bpy.data, 'actions', ()))
-    bindings = tuple((o.name, getattr(getattr(getattr(o, 'animation_data', None), 'action', None), 'name', None))
-                     for o in getattr(scene, 'objects', ()) if getattr(o, 'type', None)=='ARMATURE')
-    sig = (id(scene), getattr(render, 'fps', 24), getattr(render, 'fps_base', 1), actions, bindings)
+    sig = _frame_poll_sig(scene)
     had_range = _last_frame_range is not None and _last_frame_range[0] == id(scene)
-    changed = _frame_range_changed(scene) and had_range
-    if (_last_length_sig is not None and _last_length_sig[0] == id(scene)
-            and sig != _last_length_sig):
+    range_changed = _frame_range_changed(scene) and had_range
+    changed = range_changed
+    bindings_only_changed = False
+    if _last_length_sig is not None and _last_length_sig[0] == id(scene) and sig != _last_length_sig:
         changed = True
+        if sig[4] != _last_length_sig[4]:
+            bindings_only_changed = True
     _last_length_sig = sig
+
+    # 原生 Action Editor 切换当前动画时，同步通知 BB /anim-active（同时保留 _request_sync
+    # 让 reconcile_native_actions 捕获同 blockblend_id 的副本；UIList 切换经
+    # note_action_activated 推进基线，不触发无意义重烘焙）。
+    if bindings_only_changed:
+        arm = _active_managed_arm(scene)
+        if arm is not None:
+            from . import animlib
+            ad = getattr(arm, "animation_data", None)
+            active_act = getattr(ad, "action", None) if ad is not None else None
+            aid = animlib._g(active_act, "blockblend_id") if active_act is not None else None
+            if aid and animlib.entry_for_id(arm, str(aid)) is not None:
+                cur_binding = (id(arm), str(aid))
+                if cur_binding != _last_active_action_binding:
+                    _last_active_action_binding = cur_binding
+                    _send_anim_active(str(aid))
+
     if changed:
         _anim_dirty = True
         _request_sync()
@@ -715,7 +987,7 @@ def _pose_preview_sample(pose: dict) -> str:
 
 
 def _on_depsgraph_update(scene, depsgraph):
-    global _anim_dirty, _last_kf_sig
+    global _anim_dirty, _last_kf_sig, _last_obj_set_sig
     if _suspend_depth:
         return
     if not scene.blockblend_enabled:
@@ -725,7 +997,7 @@ def _on_depsgraph_update(scene, depsgraph):
     # 省掉 937 cube 的 UV 重提取（2026-08-18 性能优化）。
     try:
         has_mesh_update = any(
-            isinstance(upd.id, bpy.types.Mesh) for upd in depsgraph.updates)
+            _is_bpy_type(upd.id, "Mesh") for upd in depsgraph.updates)
     except Exception:
         has_mesh_update = False
     if has_mesh_update:
@@ -733,6 +1005,15 @@ def _on_depsgraph_update(scene, depsgraph):
         from .serialize_mc import clear_size_cache
         clear_uv_cache()
         clear_size_cache()
+    # 场景对象增删检测（Blender 5.3 删除最后一个 cube 只发 Scene/Collection 事件）
+    obj_sig = _scene_obj_set_sig(scene)
+    obj_set_changed = (
+        bool(obj_sig) and bool(_last_obj_set_sig)
+        and obj_sig[0] == _last_obj_set_sig[0]
+        and obj_sig != _last_obj_set_sig
+    )
+    if obj_sig:
+        _last_obj_set_sig = obj_sig
     # 播放范围变化(动画 length 跟随)或几何/动画变更 → 触发
     if _frame_range_changed(scene):
         # 播放范围决定动画 length 与 keyframe time 偏移：必须重算动画
@@ -742,11 +1023,14 @@ def _on_depsgraph_update(scene, depsgraph):
     if _is_pose_event(depsgraph):
         sig = _keyframe_sig(scene)
         if sig != _last_kf_sig:
-            _last_kf_sig = sig
             _anim_dirty = True
+            # 模态拖拽中（如 Graph/Dope Sheet 拖关键帧）不能用中间态覆盖 _last_kf_sig，
+            # 确认后由 _serialize() 推进；非模态（按 I 插帧）则正常推进。
+            if not _active_modal_edit():
+                _last_kf_sig = sig
             _request_sync()
         return
-    if not _has_relevant_change(depsgraph):
+    if not obj_set_changed and not _has_relevant_change(depsgraph):
         return
     # 只有 Action 事件才可能改动画输出(keyframe/结构)；纯几何编辑(MESH/EMPTY)
     # 不动动画 → 动画指纹可懒算复用。绑定结构变化(增删挂动画对象)由
@@ -801,7 +1085,7 @@ def _on_vis_poll():
     sig = _visibility_sig(scene)
     if sig != _last_vis_sig:
         _last_vis_sig = sig
-        _mark_dirty()
+        _request_sync()
     return _VIS_POLL_INTERVAL
 
 
@@ -842,10 +1126,16 @@ def _current_bb_mode() -> str:
 def _send_mode(mode: str) -> None:
     """BL→BB 模式切换（后台线程 fire-and-forget）。失败只记日志不重试。"""
     port = _port()
+    target_pid = _scene_str(getattr(bpy, "context", None) and bpy.context.scene,
+                            "blockblend_target_project_id")
     def _do():
         try:
             from .client import SyncClient
-            ok, err = SyncClient.shared(port).post_mode(mode)
+            client = SyncClient.shared(port)
+            if target_pid:
+                ok, err = client.post_mode(mode, target_project_id=target_pid)
+            else:
+                ok, err = client.post_mode(mode)
             if not ok:
                 debuglog.log(f"[BL→BB] 模式切换失败({mode}): {err}")
         except Exception as e:
@@ -860,10 +1150,16 @@ def _send_anim_active(anim_id: str) -> None:
     把它设成当前播放/编辑的动画。同 /mode 控制消息语义。
     """
     port = _port()
+    target_pid = _scene_str(getattr(bpy, "context", None) and bpy.context.scene,
+                            "blockblend_target_project_id")
     def _do():
         try:
             from .client import SyncClient
-            ok, err = SyncClient.shared(port).post_anim_active(anim_id)
+            client = SyncClient.shared(port)
+            if target_pid:
+                ok, err = client.post_anim_active(anim_id, target_project_id=target_pid)
+            else:
+                ok, err = client.post_anim_active(anim_id)
             if not ok:
                 debuglog.log(f"[BL→BB] 设当前动画失败({anim_id}): {err}")
         except Exception as e:
@@ -952,8 +1248,15 @@ def _serialize(scene):
         print(f"[blockblend] 序列化失败: {e}\n{traceback.format_exc()}")
         return None
     _anim_dirty = False
-    global _last_kf_sig
+    global _last_kf_sig, _last_vis_sig, _last_obj_set_sig
     _last_kf_sig = _keyframe_sig(scene)
+    try:
+        _last_vis_sig = _visibility_sig(scene)
+    except Exception:
+        pass
+    obj_sig = _scene_obj_set_sig(scene)
+    if obj_sig:
+        _last_obj_set_sig = obj_sig
     scene.blockblend_anim_warning = (
         f"{ignored} 个 mesh 动画未同步(Bedrock cube 不能动画)"
         if ignored else "")
@@ -962,13 +1265,14 @@ def _serialize(scene):
 
 def _timer_callback():
     """在主线程被 timers 调用。返回 None 取消 timer；返回数字表示下次间隔。"""
-    global _timer, _dirty
+    global _timer, _dirty, _last_dirty_at
     scene = bpy.context.scene
     if scene is None:
         _timer = None
         return None
     if not scene.blockblend_enabled:
         _dirty = False
+        _last_dirty_at = 0.0
         _timer = None
         return None
     if _suspend_depth:
@@ -989,7 +1293,13 @@ def _timer_callback():
         # 续跑，等算子结束(confirm/cancel 移除 handler)后由门控补发终态。
         # 防拖拽开始前刚有的单次变更在拖拽中被推出去。
         return _GATE_POLL_INTERVAL
+    delay = max(0.001, _debounce_ms() / 1000.0)
+    if _last_dirty_at > 0.0:
+        remaining = delay - (time.monotonic() - _last_dirty_at)
+        if remaining > 0.001:
+            return remaining
     _dirty = False
+    _last_dirty_at = 0.0
     payload = _serialize(scene)
     if payload is None:
         # 序列化失败（异常）：本次编辑的 depsgraph 事件已消费，不会再次
@@ -1051,127 +1361,180 @@ def _timer_callback():
                          f"pivot={debuglog.fmt(c.get('pivot') or ())}")
 
     # 短周期再跑一次，把期间产生的新变更吃掉
-    return max(0.001, _debounce_ms() / 1000.0)
+    return delay
 
 
 def _start_send(payload, port, next_fps=None, outgoing_fp=None,
-                manual: bool = False) -> bool:
-    """起一个发送线程；已有在途发送时返回 False。
-
-    全量快照幂等，跳过不会丢数据：被跳过的变更已在 _dirty 里，
-    depsgraph 事件会重新注册 timer 补发。避免快速编辑时多个全量
-    快照并发 POST（独立连接不保序，旧快照后到会在 BB 端闪回）。
-
-    _outgoing_fp 在这里统一设置（所有发送入口：防抖/重试/立即同步），
-    在途时不覆盖——_update_ui 成功时用它前移 ack 基线，若入口漏设会
-    把基线前移到旧值/None（回声推回或漏推，见 sync_now/_retry_callback）。
-
-    next_fps：本次发送内容的 per-object 指纹表（增量基线）。成功时
-    _update_ui 前移 _sent_fps；失败不更新 → 重发全部未确认变化。
-    outgoing_fp：ack 基线指纹。增量发送时传全量指纹（回声检测语义），
-    缺省回退 payload 指纹（全量发送场景一致）。
-
-    manual=True（「推送到 Blockbench」手动按钮，2026-08-22）：同步开关
-    （blockblend_enabled）未开启也执行；成功回调不因 enabled=False 丢弃
-    结果（状态/ack/增量基线照常前移，失败照常退避重试并写错误——手动
-    推送不能静默吞失败）。
-    """
-    global _sending, _outgoing_fp, _pending_next_fps, _pending_next_fps_scene_id, _send_id, _active_send_id
+                manual: bool = False, force_rebind: bool = False,
+                post_anim_active: str | None = None) -> bool:
+    """起一个发送线程；已有在途发送时返回 False。"""
+    global _sending, _outgoing_fp, _pending_next_fps, _pending_next_fps_scene_id
+    global _send_id, _active_send_id, _last_pending_count
     if _sending:
         return False
     _sending = True
     _outgoing_fp = outgoing_fp if outgoing_fp is not None else payload_fingerprint(payload)
     _pending_next_fps = next_fps
     _pending_next_fps_scene_id = payload.get("scene_id")
+    _last_pending_count = _count_payload_changes(payload)
+    scene = getattr(getattr(bpy, "context", None), "scene", None)
+    binding_meta = _binding_fields(
+        scene, full=("deleted" not in payload),
+        force_rebind=force_rebind, outgoing_fp=_outgoing_fp,
+    )
     # 代际递增：stop/unregister 后旧线程的 _update_ui 与本代际不符 → 作废
     _send_id += 1
     _active_send_id = _send_id
-    # 捕获 apply 代际：发送在途期间若发生 BB→BL apply（ack_fingerprint 递增
-    # _apply_epoch），本线程的成功回调不得覆盖已推进的基线
-    # （_update_ui 里 apply_epoch != _send_apply_epoch 分支，见 _send）。
-    # 发送上下文必须显式传参：_send 读捕获值而非模块级（stop→start 快速切换
-    # 时模块级已被新发送覆盖）。args 漏传会让线程直接 TypeError，_sending
-    # 永久卡 True → 同步彻底静默（2026-08-13 回归修复）。
     threading.Thread(
         target=_send, daemon=True,
         args=(payload, port, _active_send_id, _outgoing_fp,
               _pending_next_fps, _pending_next_fps_scene_id, _apply_epoch,
-              manual),
+              manual, force_rebind, post_anim_active, binding_meta),
     ).start()
     return True
 
 
 def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch,
-          manual: bool = False):
+          manual: bool = False, force_rebind: bool = False,
+          post_anim_active: str | None = None,
+          binding_meta: Dict | None = None):
     # shared 实例：跨发送复用 keep-alive 连接（实例内锁串行化）
     client = SyncClient.shared(port)
+    wire_payload = {**payload, **binding_meta} if binding_meta else payload
     try:
-        ok, error, warnings = client.post_sync(payload)
+        if isinstance(client, SyncClient):
+            ack = client.post_sync_detailed(wire_payload)
+        else:
+            ok, error, warnings = client.post_sync(wire_payload)
+            ack = {
+                "ok": ok, "status": 200 if ok else 0,
+                "code": "" if ok else "network",
+                "error": error, "warnings": warnings,
+            }
     except Exception as exc:
-        ok, error, warnings = False, str(exc), []
+        ack = {
+            "ok": False, "status": 0, "code": "network",
+            "error": str(exc), "warnings": [],
+        }
+
+    ok = bool(ack.get("ok"))
+    error = str(ack.get("error") or "")
+    warnings = list(ack.get("warnings") or [])
+    status = int(ack.get("status") or 0)
+    code = str(ack.get("code") or "")
 
     def _update_ui():
         global _retry_attempt, _retry_timer, _sending, _timer, _sent_fps, _sent_fps_scene_id
-        global _retry_manual, _retry_full
-        # 代际作废：stop→start 快速切换后，旧发送线程的 _update_ui 仍在
-        # timer 队列。若继续执行会把**新**发送的 _outgoing_fp/_pending_next_fps
-        # 当作自己发送的结果前移基线（内容不匹配 → 回声检测错乱），且误清
-        # 新发送的 _sending 标志（并发发送）。send_id 不匹配 = 已作废，丢弃。
+        global _retry_manual, _retry_full, _retry_force_rebind
+        global _inflight_request_id, _inflight_request_fp, _last_pending_count
         if send_id != _active_send_id:
             return None
-        # apply 作废：发送在途期间发生了一次 BB→BL apply，ack_fingerprint
-        # 已把基线推进到 apply 后状态。若继续用发送前快照覆盖，基线被回滚
-        # → 下次序列化把对端刚推来并应用的内容当变化重发（回声）。与
-        # stop→start 不同，这里没有新发送在途，必须仍清 _sending。
         if apply_epoch != _apply_epoch:
             _sending = False
             return None
         s = bpy.context.scene
-        # 已停止：丢弃飞行中线程的结果，不覆盖「已停止」状态；
-        # 仍清 in-flight 标志，避免停止后同步被永久跳过。
-        # manual（「推送到 Blockbench」按钮）不受开关约束：手动推送在
-        # enabled=False 时也执行，成功/失败结果必须照常回写，不能静默吞掉。
         if s is None or (not s.blockblend_enabled and not manual):
             _sending = False
             return None
         _sending = False
-        # 在途期间产生了新变更（_dirty 被 _timer_callback 保留）：补发一次
-        if _dirty and _timer is None:
+        # 在途期间产生了新变更（_dirty 被 _timer_callback 保留）：立即补发，
+        # 不等可能残留的 80ms 尾周期 timer。
+        if _dirty:
+            if _timer is not None:
+                try:
+                    bpy.app.timers.unregister(_timer)
+                except (ValueError, RuntimeError):
+                    pass
+                _timer = None
             _timer = _register_timer(_timer_callback, first_interval=0)
         if ok:
-            _retry_manual = _retry_full = False
+            _retry_manual = _retry_full = _retry_force_rebind = False
+            _inflight_request_id = None
+            _inflight_request_fp = None
+            _last_pending_count = 0
             s.blockblend_status = "已连接"
             s.blockblend_last_sync = datetime.now().strftime("%H:%M:%S")
             s.blockblend_last_error = ""
-            debuglog.log(f"[BL→BB] 推送成功 fp={outgoing_fp[:8] if outgoing_fp else '?'}")
-            # 推送成功 → ack 基线前移（本内容已确认；失败重试基线不动，重发不丢）
+            bind_project_from_payload(s, ack)
+            debuglog.log(f"[BL→BB] 推送成功 fp={outgoing_fp[:8] if outgoing_fp else '?'}"
+                         + (" (去重ACK)" if ack.get("duplicate") else ""))
             global _last_acked_fp
             _last_acked_fp = outgoing_fp
-            # 增量基线前移：下次只发新变化；失败不更新 → 重发全部未确认变化
             if next_fps is not None:
                 _sent_fps = next_fps
                 _sent_fps_scene_id = scene_id
-            # BB 端应用时的非致命警告（动画引用不存在的 bone 等）追加到提示框
             if warnings:
                 base = s.blockblend_anim_warning
                 extra = "；".join(str(w) for w in warnings)[:200]
                 s.blockblend_anim_warning = f"{base}；{extra}" if base else extra
             _retry_attempt = 0
-            # 成功路径必须 unregister 陈旧重试定时器：只置 None 的话，定时器
-            # 还在 bpy 队列里，到期照常触发 _retry_callback → 恢复后多发一个
-            # 空增量，且期间若再失败 _schedule_retry 见 _retry_timer is None
-            # 会再注册一个 → 两个重试定时器并存（2026-08-13 审计发现）。
             if _retry_timer is not None:
                 try:
                     bpy.app.timers.unregister(_retry_timer)
                 except ValueError:
                     pass
             _retry_timer = None
+            if post_anim_active:
+                _send_anim_active(post_anim_active)
+        elif status == 409 or code in ("project_mismatch", "revision_stale"):
+            # 工程不匹配或版本过期：停止盲目重试风暴，由面板提供重拉/强制重绑入口
+            _retry_manual = _retry_full = _retry_force_rebind = False
+            _retry_attempt = 0
+            if _retry_timer is not None:
+                try:
+                    bpy.app.timers.unregister(_retry_timer)
+                except ValueError:
+                    pass
+                _retry_timer = None
+            _inflight_request_id = None
+            _inflight_request_fp = None
+            conflict = code if code in ("project_mismatch", "revision_stale") else "project_mismatch"
+            s.blockblend_status = "工程不匹配" if conflict == "project_mismatch" else "版本冲突"
+            s.blockblend_last_error = error
+            try:
+                s.blockblend_conflict_code = conflict
+                detail_parts = []
+                if ack.get("project_name"):
+                    detail_parts.append(str(ack["project_name"]))
+                elif ack.get("project_id"):
+                    detail_parts.append(str(ack["project_id"])[:12])
+                if isinstance(ack.get("revision"), int):
+                    detail_parts.append(f"r{ack['revision']}")
+                s.blockblend_conflict_detail = " ".join(detail_parts)
+            except Exception:
+                pass
+            print(f"[blockblend] 同步冲突 ({conflict}): {error}")
+        elif status == 400 or code == "bad_request":
+            # 协议/数据错误：停止无意义循环重试，直接暴露错误
+            _retry_manual = _retry_full = _retry_force_rebind = False
+            _retry_attempt = 0
+            if _retry_timer is not None:
+                try:
+                    bpy.app.timers.unregister(_retry_timer)
+                except ValueError:
+                    pass
+                _retry_timer = None
+            _inflight_request_id = None
+            _inflight_request_fp = None
+            s.blockblend_status = "同步错误"
+            s.blockblend_last_error = error
+            try:
+                s.blockblend_conflict_code = "bad_request"
+                s.blockblend_conflict_detail = ""
+            except Exception:
+                pass
+            print(f"[blockblend] 推送被拒 (400): {error}")
         else:
             _retry_manual = manual
             _retry_full = "deleted" not in payload
+            _retry_force_rebind = force_rebind
             s.blockblend_status = "未连接"
             s.blockblend_last_error = error
+            try:
+                if hasattr(s, "blockblend_conflict_code"):
+                    s.blockblend_conflict_code = ""
+            except Exception:
+                pass
             print(f"[blockblend] 推送失败: {error}")
             _schedule_retry()
         return None
@@ -1229,7 +1592,10 @@ def _retry_callback():
     if fp == _last_acked_fp and not (_retry_manual or _retry_full):
         return None
     port = _port()
-    if not _start_send(inc_payload, port, next_fps=next_fps, outgoing_fp=fp, manual=_retry_manual):
+    send_kw = dict(next_fps=next_fps, outgoing_fp=fp, manual=_retry_manual)
+    if _retry_force_rebind:
+        send_kw["force_rebind"] = True
+    if not _start_send(inc_payload, port, **send_kw):
         # 有在途发送：放弃本次重试。在途发送失败时 _update_ui 会重新
         # 排重试，成功则无需重试
         return None
@@ -1242,8 +1608,9 @@ def stop():
     由「停止」按钮调用。飞行中的发送线程不会回写状态（_update_ui 有
     enabled 守卫）；depsgraph 监听保持挂载，但 enabled=False 时直接短路。
     """
-    global _timer, _dirty, _retry_timer, _retry_attempt, _sending, _active_send_id
-    global _explicit_timer, _explicit_request, _retry_manual, _retry_full
+    global _timer, _dirty, _last_dirty_at, _retry_timer, _retry_attempt, _sending, _active_send_id
+    global _explicit_timer, _explicit_request, _retry_manual, _retry_full, _retry_force_rebind
+    global _inflight_request_id, _inflight_request_fp, _last_pending_count
     if _explicit_timer is not None:
         try:
             bpy.app.timers.unregister(_explicit_timer)
@@ -1251,7 +1618,11 @@ def stop():
             pass
     _explicit_timer = None
     _explicit_request = None
-    _retry_manual = _retry_full = False
+    _retry_manual = _retry_full = _retry_force_rebind = False
+    _inflight_request_id = None
+    _inflight_request_fp = None
+    _last_pending_count = 0
+    _last_dirty_at = 0.0
     # stop 后动画可能变：重开时强制全算（懒算缓存不可信）
     global _anim_dirty, _last_kf_sig
     global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
@@ -1300,24 +1671,35 @@ def _flush_explicit_sync():
     _explicit_timer = None
     _explicit_request = None
     if request is not None:
-        sync_now(manual=request[0], full=request[1])
+        manual, full, force_rebind, post_anim_active = request
+        sync_now(manual=manual, full=full, force_rebind=force_rebind,
+                 post_anim_active=post_anim_active)
     return None
 
 
-def sync_now(manual: bool = False, full: bool = False):
+def sync_now(manual: bool = False, full: bool = False,
+             force_rebind: bool = False,
+             post_anim_active: str | None = None):
     """立即推送一次快照。
 
     manual=False（「开启」）：全量几何+动画，增量基线重置。
     manual=True, full=True（「推送到 Blockbench」）：完整数据对齐，关闭自动同步也能用。
     manual=True, full=False（动画操作）：相对当前基线增量，动画整包带上；无基线则全量。
+    force_rebind=True：显式忽略工程/revision 冲突并绑定到 Blockbench 当前工程。
+    post_anim_active：推送成功 ACK 后再发 /anim-active，避免新建动画竞态。
     所有显式请求在已有发送/模态编辑结束后执行，避免漏操作或发送中间态。
     """
     global _anim_dirty, _explicit_request, _explicit_timer
     if _suspend_depth:
         return
     if _sending or _active_modal_edit():
-        old = _explicit_request or (False, False)
-        _explicit_request = (manual or old[0], full or old[1] or not manual)
+        old = _explicit_request or (False, False, False, None)
+        _explicit_request = (
+            manual or old[0],
+            full or old[1] or not manual,
+            force_rebind or old[2],
+            post_anim_active or old[3],
+        )
         if _explicit_timer is None:
             _explicit_timer = _register_timer(_flush_explicit_sync,
                                              first_interval=_GATE_POLL_INTERVAL)
@@ -1331,22 +1713,28 @@ def sync_now(manual: bool = False, full: bool = False):
     if payload is None:
         return
     port = _port()
+    extra_kw = {}
+    if force_rebind:
+        extra_kw["force_rebind"] = True
+    if post_anim_active:
+        extra_kw["post_anim_active"] = post_anim_active
     if manual and not full:
         scene_id = payload.get("scene_id")
         prev = _sent_fps if scene_id == _sent_fps_scene_id else None
         inc, next_fps = to_incremental(payload, prev)
         inc["animations"] = list(payload.get("animations") or [])
         _start_send(inc, port, next_fps=next_fps,
-                    outgoing_fp=payload_fingerprint(payload), manual=True)
+                    outgoing_fp=payload_fingerprint(payload), manual=True,
+                    **extra_kw)
         return
     _, next_fps = to_incremental(payload, None)
-    _start_send(payload, port, next_fps=next_fps, manual=manual)
+    _start_send(payload, port, next_fps=next_fps, manual=manual, **extra_kw)
 
 
 _HANDLER_ATTR = "_blockblend_depsgraph_handler"
 
 
-def _on_undo_post(scene):
+def _on_undo_post(scene=None, *_args):
     """Undo/redo restore data; they are not notifications for new undo steps."""
     global _anim_dirty
     current = scene if scene is not None else bpy.context.scene
@@ -1361,19 +1749,38 @@ def _on_undo_post(scene):
     _request_sync()
 
 
-def _on_load_post(_unused):
+def _on_load_post(*_args):
     """A .blend load clears ordinary handlers/timers; rebuild them with fresh state."""
     global _sent_fps, _sent_fps_scene_id, _last_acked_fp, _suspend_depth
+    global _last_kf_sig, _last_vis_sig, _last_obj_set_sig
+    global _last_length_sig, _last_frame_range, _last_active_action_binding
+    global _inflight_request_id, _inflight_request_fp, _last_pending_count
     unregister()
     stop()
     _sent_fps = None
     _sent_fps_scene_id = None
     _last_acked_fp = None
     _suspend_depth = 0
+    _last_kf_sig = None
+    _last_vis_sig = ()
+    _last_obj_set_sig = ()
+    _last_length_sig = None
+    _last_frame_range = None
+    _last_active_action_binding = None
+    _inflight_request_id = None
+    _inflight_request_fp = None
+    _last_pending_count = 0
     scene = bpy.context.scene
     if scene is not None:
         scene.blockblend_enabled = False
         scene.blockblend_status = "文件已切换，请开启同步"
+        for attr in ("blockblend_last_error", "blockblend_anim_warning",
+                     "blockblend_conflict_code", "blockblend_conflict_detail"):
+            try:
+                if hasattr(scene, attr):
+                    setattr(scene, attr, "")
+            except Exception:
+                pass
     register()
 
 
@@ -1474,7 +1881,9 @@ def unregister():
                 bpy.app.timers.unregister(t)
             except ValueError:
                 pass
-    global _explicit_timer, _explicit_request
+    global _explicit_timer, _explicit_request, _last_dirty_at
+    global _last_obj_set_sig, _last_active_action_binding
+    global _inflight_request_id, _inflight_request_fp, _last_pending_count, _retry_force_rebind
     for t in (_vis_timer, _mode_timer, _pose_timer, _frame_poll_timer, _gate_timer, _explicit_timer):
         if t is not None:
             try:
@@ -1483,6 +1892,13 @@ def unregister():
                 pass
     _explicit_timer = None
     _explicit_request = None
+    _last_dirty_at = 0.0
+    _last_obj_set_sig = ()
+    _last_active_action_binding = None
+    _inflight_request_id = None
+    _inflight_request_fp = None
+    _last_pending_count = 0
+    _retry_force_rebind = False
     _vis_timer = None
     _last_vis_sig = ()
     _mode_timer = None

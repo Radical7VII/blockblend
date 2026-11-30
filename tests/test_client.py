@@ -275,3 +275,110 @@ def test_post_mode_connection_failure():
     ok, error = client.post_mode('edit')
     assert ok is False
     assert "连接失败" in error
+
+
+def test_post_sync_detailed_parses_ack_and_duplicate():
+    srv = _start_server({}, resp_body=json.dumps({
+        "ok": True,
+        "project_id": "proj-1",
+        "project_name": "Hero",
+        "session_id": "sess-9",
+        "revision": 7,
+        "duplicate": True,
+        "applied": {"bones": 1, "cubes": 2},
+        "warnings": ["w1"],
+    }))
+    port = srv.server_address[1]
+    client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
+    ack = client.post_sync_detailed({"protocol": "blockblend", "request_id": "req-1"})
+    assert ack["ok"] is True
+    assert ack["status"] == 200
+    assert ack["project_id"] == "proj-1"
+    assert ack["project_name"] == "Hero"
+    assert ack["session_id"] == "sess-9"
+    assert ack["revision"] == 7
+    assert ack["duplicate"] is True
+    assert ack["warnings"] == ["w1"]
+    srv.shutdown()
+
+
+def test_post_sync_detailed_parses_409_conflict():
+    srv = _start_server({}, status=409, resp_body=json.dumps({
+        "ok": False,
+        "code": "project_mismatch",
+        "error": "wrong project",
+        "project_id": "proj-other",
+        "project_name": "Other",
+        "revision": 3,
+    }))
+    port = srv.server_address[1]
+    client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
+    ack = client.post_sync_detailed({"protocol": "blockblend"})
+    assert ack["ok"] is False
+    assert ack["status"] == 409
+    assert ack["code"] == "project_mismatch"
+    assert ack["project_id"] == "proj-other"
+    assert ack["project_name"] == "Other"
+    assert ack["revision"] == 3
+    assert "409" in ack["error"]
+    srv.shutdown()
+
+
+def test_post_sync_does_not_double_post_on_timeout():
+    """POST /sync 超时绝不能在 _request 内部立刻重发第二次（防双倍超时与重复应用）。"""
+    import time as _time
+    hits = {"n": 0}
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            hits["n"] += 1
+            n = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(n)
+            _time.sleep(0.35)
+            try:
+                self.send_response(200)
+                self.end_headers()
+            except OSError:
+                pass
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), SlowHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    port = srv.server_address[1]
+    client = SyncClient(host='127.0.0.1', port=port, timeout=0.1)
+    ack = client.post_sync_detailed({"protocol": "blockblend", "request_id": "req-timeout"})
+    assert ack["ok"] is False
+    assert ack["code"] == "timeout"
+    assert hits["n"] == 1, "POST 超时只能发送 1 次，不能静默二次 POST"
+    srv.shutdown()
+
+
+def test_post_mode_and_anim_active_include_target_project_id():
+    captured = {}
+    srv = _start_server(captured)
+    port = srv.server_address[1]
+    client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
+    ok, _ = client.post_mode("animate", target_project_id="proj-42")
+    assert ok is True
+    assert json.loads(captured["body"]) == {"mode": "animate", "target_project_id": "proj-42"}
+    ok2, _ = client.post_anim_active("anim-1", target_project_id="proj-42")
+    assert ok2 is True
+    assert json.loads(captured["body"]) == {"id": "anim-1", "target_project_id": "proj-42"}
+    srv.shutdown()
+
+
+def test_health_info_parses_metadata():
+    body = json.dumps({
+        "ok": True, "protocol": "blockblend", "project_id": "p1",
+        "project_name": "Model", "session_id": "s1", "revision": 4,
+    }).encode()
+    srv = _start_server({}, get_resp_body=body)
+    port = srv.server_address[1]
+    client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
+    ok, info = client.health_info()
+    assert ok is True
+    assert info["project_id"] == "p1"
+    assert info["revision"] == 4
+    srv.shutdown()

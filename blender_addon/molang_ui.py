@@ -85,10 +85,14 @@ class BlockBlendMolangEdit(bpy.types.Operator):
             # Avoid two keys at exactly the same time in the outgoing payload.
             frame = context.scene.frame_current_final
             path = f'pose.bones["{pb.name}"].'
-            suffix = {"rotation": "rotation_euler", "position": "location",
-                      "scale": "scale"}[self.channel]
+            suffixes = {
+                "rotation": ("rotation_euler", "rotation_quaternion", "rotation_axis_angle"),
+                "position": ("location",),
+                "scale": ("scale",),
+            }[self.channel]
+            target_paths = {path + s for s in suffixes}
             for fc in serialize_mc._anim_fcurves(action, arm):
-                if fc.data_path == path + suffix and any(
+                if fc.data_path in target_paths and any(
                         abs(float(k.co[0]) - frame) < 1e-4
                         for k in fc.keyframe_points):
                     self.report({'ERROR'}, "这个时间已有普通关键帧，请先移走该通道关键帧")

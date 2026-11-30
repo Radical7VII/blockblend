@@ -24,12 +24,18 @@ def ui():
     from conftest import isolated_addon_import
     fake = types.ModuleType("bpy")
     fake.types = types.SimpleNamespace(
-        Panel=type("Panel", (), {}), Operator=type("Operator", (), {}))
-    # BlockBlendInflateOperator 的类注解（value: bpy.props.FloatProperty）
-    # 在类体求值：桩缺了 import ui 直接炸，全部 operator 用例 collection 失败
+        Panel=type("Panel", (), {}),
+        Operator=type("Operator", (), {}),
+        UIList=type("UIList", (), {}),
+        Scene=type("Scene", (), {}),
+    )
+    # BlockBlendInflateOperator / BlockBlendPushOperator / register() 的属性桩
     fake.props = types.SimpleNamespace(
         FloatProperty=lambda **kw: mock.MagicMock(),
-        StringProperty=lambda **kw: mock.MagicMock())
+        StringProperty=lambda **kw: mock.MagicMock(),
+        BoolProperty=lambda **kw: mock.MagicMock(),
+        IntProperty=lambda **kw: mock.MagicMock(),
+    )
     fake.context = types.SimpleNamespace(
         preferences=types.SimpleNamespace(addons={}))
     fake.utils = types.SimpleNamespace(
@@ -226,3 +232,99 @@ def test_register_attaches_file_import_menu(ui):
         ui.unregister()
     assert ui.menu_func_import in appended, "register 必须挂菜单回调"
     assert ui.menu_func_import in removed, "unregister 必须摘除（防重复）"
+
+
+def test_inflate_operator_updates_mcblend_meta_and_requests_sync(ui, monkeypatch):
+    """mcblend cube 设置 inflate 时更新 blockblend_bb['inflate'] 并触发确认同步。"""
+    import sys
+    import blender_addon
+    stub = types.ModuleType("blender_addon.watcher")
+    synced = []
+    stub._request_sync = lambda: synced.append(True)
+    monkeypatch.setitem(sys.modules, "blender_addon.watcher", stub)
+    monkeypatch.setattr(blender_addon, "watcher", stub, raising=False)
+
+    op = ui.BlockBlendInflateOperator()
+    op.value = 1.5
+    cube = _CubeObj("C")
+    cube["blockblend_bb"] = {"id": "c1", "inflate": 0.0}
+    scene = types.SimpleNamespace(objects=[cube], blockblend_enabled=True)
+    result, _ = _run(op, scene, selected=[cube])
+    assert result == {'FINISHED'}
+    assert cube["blockblend_bb"]["inflate"] == 1.5
+    assert cube["blockblend_inflate"] == 1.5
+    assert synced == [True]
+
+
+def test_snap_operator_accounts_for_bone_tail_on_mcblend_cube(ui):
+    """BONE 父子关系的 mcblend cube 吸附 Y 轴时扣除 BONE_TAIL_LENGTH（0.3），落回整数像素。"""
+    arm = types.SimpleNamespace(name="Rig", type='ARMATURE')
+    cube = _CubeObj("Cube")
+    cube.dimensions = [1.0, 1.0, 1.0]
+    # BB Y = 2.1px -> bl_y = 2.1/16 - 0.3; 吸附到 2px -> bl_y = 2/16 - 0.3
+    cube.location = [0.0, 2.1 / 16.0 - 0.3, 0.0]
+    cube.parent = arm
+    cube.parent_type = 'BONE'
+    cube.parent_bone = 'body'
+    cube["blockblend_bb"] = {"id": "c1"}
+    result, _ = _run(ui.BlockBlendSnapOperator(), _scene([arm, cube]), selected=[cube])
+    assert result == {'FINISHED'}
+    assert cube.location[1] == pytest.approx(2.0 / 16.0 - 0.3)
+
+
+def test_push_operator_forwards_force_rebind(ui, monkeypatch):
+    import sys
+    import blender_addon
+    stub = types.ModuleType("blender_addon.watcher")
+    stub._suspend_depth = 0
+    calls = []
+    stub.sync_now = lambda **kw: calls.append(kw)
+    monkeypatch.setitem(sys.modules, "blender_addon.watcher", stub)
+    monkeypatch.setattr(blender_addon, "watcher", stub, raising=False)
+
+    op = ui.BlockBlendPushOperator()
+    op.force_rebind = True
+    result, _ = _run(op, _scene([]))
+    assert result == {'FINISHED'}
+    assert calls == [{"manual": True, "full": True, "force_rebind": True}]
+
+
+def test_clear_error_operator_clears_conflict_state(ui):
+    scene = types.SimpleNamespace(
+        objects=[],
+        blockblend_last_error="HTTP 409: mismatch",
+        blockblend_conflict_code="project_mismatch",
+        blockblend_conflict_detail="OtherModel",
+    )
+    result, _ = _run(ui.BlockBlendClearErrorOperator(), scene)
+    assert result == {'FINISHED'}
+    assert scene.blockblend_last_error == ""
+    assert scene.blockblend_conflict_code == ""
+    assert scene.blockblend_conflict_detail == ""
+
+
+def test_stage_old_model_restores_on_cancel_and_deletes_on_finish(ui):
+    arm = _CubeObj("Rig")
+    arm.type = 'ARMATURE'
+    arm.hide_viewport = False
+    arm["blockblend_bb_bones"] = {"body": {"id": "b1"}}
+    cube = _CubeObj("C")
+    cube.parent = arm
+    cube.parent_type = 'BONE'
+    cube.hide_viewport = False
+    cube["blockblend_bb"] = {"id": "c1"}
+    hidden_cube = _CubeObj("H")
+    hidden_cube.parent = arm
+    hidden_cube.parent_type = 'BONE'
+    hidden_cube.hide_viewport = True
+    hidden_cube["blockblend_bb"] = {"id": "c2"}
+    scene = _scene([arm, cube, hidden_cube])
+
+    staged = ui._stage_old_model(scene, arm)
+    assert arm.hide_viewport is True
+    assert cube.hide_viewport is True
+    assert hidden_cube.hide_viewport is True
+    ui._restore_staged_model(staged)
+    assert arm.hide_viewport is False
+    assert cube.hide_viewport is False
+    assert hidden_cube.hide_viewport is True
