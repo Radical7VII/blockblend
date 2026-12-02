@@ -458,8 +458,52 @@ def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
     ui.BlockBlendPanel.draw(types.SimpleNamespace(layout=layout), context)
     layout.template_list.assert_not_called()
     layout.prop.assert_any_call(cube, "blockblend_cube_inflate")
+    layout.prop.assert_any_call(scene, "blockblend_sync_camera")
+    drawn_props = {call.args[1] for call in layout.prop.call_args_list if len(call.args) >= 2}
+    for low_freq in (
+        "blockblend_bb_auto_sync",
+        "blockblend_live_pose",
+        "blockblend_sync_selection",
+        "blockblend_auto_pose_position",
+        "blockblend_replace_on_pull",
+    ):
+        assert low_freq not in drawn_props
     assert any("Walk · 保持" in call.kwargs["text"] for call in layout.label.call_args_list)
+    layout.row.return_value.operator.assert_any_call("preferences.addon_show", text="", icon='PREFERENCES')
     layout.row.return_value.operator.assert_has_calls([
         mock.call("blockblend.add_cube", icon='MESH_CUBE'),
         mock.call("blockblend.mirror_selected", icon='MOD_MIRROR'),
     ])
+
+
+def test_preferences_panel_exposes_low_frequency_toggles():
+    from conftest import isolated_addon_import
+    fake = types.ModuleType("bpy")
+    fake.types = types.SimpleNamespace(
+        AddonPreferences=type("AddonPreferences", (), {}),
+        Scene=type("Scene", (), {}),
+        Object=type("Object", (), {}),
+        Bone=type("Bone", (), {}),
+    )
+    fake.props = types.SimpleNamespace(
+        FloatProperty=lambda **kw: mock.MagicMock(),
+        StringProperty=lambda **kw: mock.MagicMock(),
+        BoolProperty=lambda **kw: mock.MagicMock(),
+        IntProperty=lambda **kw: mock.MagicMock(),
+        EnumProperty=lambda **kw: mock.MagicMock(),
+        PointerProperty=lambda **kw: mock.MagicMock(),
+    )
+    with isolated_addon_import(fake, "blender_addon.props") as mods:
+        prefs = mods["props"].BlockBlendPreferences()
+        layout = mock.MagicMock()
+        prefs.layout = layout
+        prefs.draw(types.SimpleNamespace())
+        drawn = {call.args[1] for call in layout.box.return_value.prop.call_args_list}
+        for key in (
+            "blockblend_port", "blockblend_scale", "blockblend_debounce_ms",
+            "blockblend_bb_auto_sync", "blockblend_replace_on_pull",
+            "blockblend_auto_pose_position", "blockblend_live_pose",
+            "blockblend_sync_selection", "blockblend_sync_camera",
+            "blockblend_debug", "blockblend_max_cubes",
+        ):
+            assert key in drawn

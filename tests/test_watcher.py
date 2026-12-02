@@ -1833,3 +1833,160 @@ def test_live_timeline_and_selection_send_only_after_echo_guard(fake_bpy):
             mock.call("post_timeline", 0.125, False, "project"),
             mock.call("post_selection", (), ("cube",), (), "project"),
         ]
+
+
+def test_keyframe_insert_preserves_live_pose_until_sync_handoff(fake_bpy):
+    """插帧瞬间不得提前 POST /pose clear=True，应保持预览直到 /sync 接管。"""
+    from blender_addon import watcher
+
+    scene = watcher.bpy.context.scene
+    scene.blockblend_enabled = True
+    scene.blockblend_target_project_id = "p"
+    scene.frame_current_final = 8.0
+    moved_key = ("scope", 1, "a1", 8.0)
+    moved_pose = {"bones": {"arm": {"position": [1, 0, 0]}}, "frame": 8, "time": 0.25}
+    queued = mock.Mock()
+    req_sync = mock.Mock()
+
+    with mock.patch.multiple(
+            watcher,
+            _pose_pending={"bones": {"arm": {"position": [1, 0, 0]}}},
+            _pose_dirty=True,
+            _pose_baseline=(moved_key, {"bones": {"arm": {"position": [0, 0, 0]}}}),
+            _last_pose_fp={"arm": {"position": [1, 0, 0]}},
+            _last_pose_modal={"arm": {}},
+            _pose_handoff_pending=False,
+            _suspend_depth=0,
+            _last_kf_sig=(("old",),),
+            _sending=False), \
+            mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
+            mock.patch.object(watcher, "_active_modal_edit", return_value=False), \
+            mock.patch.object(watcher, "_scene_obj_set_sig", return_value=()), \
+            mock.patch.object(watcher, "_is_pose_event", return_value=True), \
+            mock.patch.object(watcher, "_keyframe_sig", return_value=(("new",),)), \
+            mock.patch.object(watcher, "_live_preference", return_value=True), \
+            mock.patch.object(watcher, "_pose_sample", return_value=(moved_key, moved_pose)), \
+            mock.patch.object(watcher, "_ensure_pose_worker"), \
+            mock.patch.object(watcher, "_queue_pose", queued), \
+            mock.patch.object(watcher, "_request_sync", req_sync):
+        watcher._on_depsgraph_update(scene, mock.Mock(updates=[]))
+        queued.assert_not_called()
+        req_sync.assert_called_once()
+        assert watcher._pose_pending is None
+        assert watcher._pose_dirty is False
+        assert watcher._last_pose_fp is None
+        assert watcher._pose_baseline == (moved_key, moved_pose)
+        assert watcher._pose_handoff_pending is True
+
+        with mock.patch.object(watcher, "threading") as thr, \
+                mock.patch.object(watcher, "payload_fingerprint", return_value="fp-sync"):
+            assert watcher._start_send(PAYLOAD, 32456) is True
+        assert watcher._pose_handoff_pending is False
+
+
+def test_handoff_echo_noop_clears_external_pose(fake_bpy):
+    """插帧被判定回声跳过 /sync 时，必须补发 clear=True 避免卡在预览态。"""
+    from blender_addon import watcher
+
+    scene = watcher.bpy.context.scene
+    scene.blockblend_enabled = True
+    scene.blockblend_target_project_id = "p"
+    scene.frame_current_final = 8.0
+    queued = mock.Mock()
+    key = ("scope", 1, "a1", 8.0)
+    pose = {"bones": {"arm": {"position": [1, 0, 0]}}, "frame": 8, "time": 0.25}
+
+    with mock.patch.multiple(
+            watcher,
+            _timer=object(),
+            _dirty=True,
+            _sending=False,
+            _suspend_depth=0,
+            _last_acked_fp="fp-same",
+            _outgoing_fp=None,
+            _pose_handoff_pending=True,
+            _pose_baseline=None,
+            _last_pose_fp=None), \
+            mock.patch.object(watcher, "_serialize", return_value=PAYLOAD), \
+            mock.patch.object(watcher, "payload_fingerprint", return_value="fp-same"), \
+            mock.patch.object(watcher, "_live_preference", return_value=True), \
+            mock.patch.object(watcher, "_pose_sample", return_value=(key, pose)), \
+            mock.patch.object(watcher, "_ensure_pose_worker"), \
+            mock.patch.object(watcher, "_queue_pose", queued):
+        watcher._timer_callback()
+        assert watcher._pose_handoff_pending is False
+
+    queued.assert_called_once()
+    assert queued.call_args.args[0]["clear"] is True
+
+
+def test_handoff_frame_change_before_sync_clears_external_pose(fake_bpy):
+    """插帧后在 /sync 前切帧，必须发送 clear=True 并撤销 pending handoff。"""
+    from blender_addon import watcher
+
+    scene = watcher.bpy.context.scene
+    scene.blockblend_enabled = True
+    scene.blockblend_target_project_id = "p"
+    scene.frame_current_final = 12.0
+    queued = mock.Mock()
+
+    with mock.patch.multiple(
+            watcher,
+            _suspend_depth=0,
+            _pose_handoff_pending=True,
+            _pose_baseline=None,
+            _last_pose_fp=None,
+            _pose_timer=object()), \
+            mock.patch.object(watcher, "_current_bb_mode", return_value="animate"), \
+            mock.patch.object(watcher, "_live_preference", return_value=False), \
+            mock.patch.object(watcher, "_follow_timeline"), \
+            mock.patch.object(watcher, "_ensure_pose_worker"), \
+            mock.patch.object(watcher, "_queue_pose", queued):
+        watcher._on_frame_change(scene)
+        assert watcher._pose_handoff_pending is False
+
+    queued.assert_called_once()
+    assert queued.call_args.args[0]["clear"] is True
+
+
+def test_mode_poll_first_action_creation_preserves_handoff(fake_bpy):
+    """按 I 自动创建首个 Action 时，_on_mode_poll 不得提前发 clear=True。"""
+    from blender_addon import watcher
+
+    scene = watcher.bpy.context.scene
+    scene.blockblend_enabled = True
+    scene.blockblend_target_project_id = "p"
+    scene.frame_current_final = 8.0
+    arm = mock.MagicMock()
+    arm.type = "ARMATURE"
+    arm.get.return_value = {}
+    arm.data.pose_position = "POSE"
+    action = object()
+    queued = mock.Mock()
+    key = ("scope", 1, "a1", 8.0)
+    pose = {"bones": {"arm": {"position": [1, 0, 0]}}, "frame": 8, "time": 0.25}
+
+    with mock.patch.multiple(
+            watcher,
+            _suspend_depth=0,
+            _mode_timer=object(),
+            _last_mode="animate",
+            _last_preview_binding=(arm, None, "animate"),
+            _pose_handoff_pending=True,
+            _pose_baseline=None,
+            _last_pose_fp=None), \
+            mock.patch.object(watcher.bpy.context, "active_object", arm), \
+            mock.patch.object(watcher, "_current_bb_mode", return_value="animate"), \
+            mock.patch.object(watcher, "update_live_subscription"), \
+            mock.patch.object(watcher, "_live_preference", return_value=True), \
+            mock.patch.object(watcher, "_pose_sample", return_value=(key, pose)), \
+            mock.patch.object(watcher, "_ensure_pose_worker"), \
+            mock.patch.object(watcher, "_queue_pose", queued), \
+            mock.patch("blender_addon.animlib.current_action", return_value=action), \
+            mock.patch("blender_addon.props.auto_pose_position", return_value=False), \
+            mock.patch("blender_addon.molang_preview.sync_for_arm"):
+        watcher._on_mode_poll()
+        assert watcher._pose_handoff_pending is True
+        assert watcher._pose_baseline == (key, pose)
+
+    queued.assert_not_called()

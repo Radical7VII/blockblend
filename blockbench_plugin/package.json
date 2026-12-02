@@ -1,9 +1,9 @@
 {
   "name": "blockblend-blockbench",
-  "version": "0.1.0",
-  "description": "BlockBlend: receive live geometry sync from Blender",
+  "version": "0.2.0",
+  "description": "BlockBlend: bidirectional live modeling and animation sync between Blender and Blockbench",
   "type": "module",
-  "main": "dist/blockbench.js",
+  "main": "dist/blockblend.js",
   "scripts": {
     "test": "node --test",
     "build": "node build.mjs",

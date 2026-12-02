@@ -397,14 +397,11 @@ class BlockBlendPanel(bpy.types.Panel):
             row.operator("blockblend.stop", text="暂停", icon='PAUSE')
         else:
             row.operator("blockblend.start", text="开始同步", icon='PLAY')
+        pref_op = row.operator("preferences.addon_show", text="", icon='PREFERENCES')
+        if pref_op is not None and __package__:
+            pref_op.module = __package__
 
-        controls = layout.column(align=True)
-        controls.prop(scene, "blockblend_bb_auto_sync")
-        controls.prop(scene, "blockblend_sync_camera")
-        addon = getattr(getattr(context, "preferences", None), "addons", {}).get(__package__)
-        if addon:
-            controls.prop(addon.preferences, "blockblend_live_pose")
-            controls.prop(addon.preferences, "blockblend_sync_selection")
+        layout.prop(scene, "blockblend_sync_camera")
 
         layout.label(text=f"模型：{arm.name}", icon='ARMATURE_DATA')
         managed = [o for o in (getattr(scene, "objects", ()) or ())
@@ -424,8 +421,6 @@ class BlockBlendPanel(bpy.types.Panel):
             layout.label(text=f"目标：{proj_label}{rev_suffix}", icon='FILE_3D')
         if pending > 0 and state in ("waiting_confirm", "sending", "retrying"):
             layout.label(text=f"待同步变更：{pending} 项", icon='MOD_TIME')
-
-        layout.prop(scene, "blockblend_replace_on_pull", text="拉取时替换活动模型")
 
         if scene.blockblend_last_error:
             conflict_code = diag.get("conflict_code") or ""
@@ -473,11 +468,6 @@ class BlockBlendPanel(bpy.types.Panel):
         row = layout.row(align=True)
         row.operator("blockblend.add_cube", icon='MESH_CUBE')
         row.operator("blockblend.mirror_selected", icon='MOD_MIRROR')
-        prefs = _prefs()
-        if prefs is not None:
-            layout.prop(prefs, "blockblend_auto_pose_position")
-            layout.prop(prefs, "blockblend_live_pose")
-            layout.prop(prefs, "blockblend_sync_selection")
 
 
 class BlockBlendMorePanel(bpy.types.Panel):

@@ -48,6 +48,10 @@ class BlockBlendPreferences(bpy.types.AddonPreferences):
         name="BB→BL 原地热同步", default=True,
         description="新场景默认接收 Blockbench 模型和贴图编辑",
     )
+    blockblend_replace_on_pull: bpy.props.BoolProperty(
+        name="拉取时替换活动模型", default=False,
+        description="拉取 Blockbench 模型前删除当前活动的 BlockBlend 模型，避免重复导入",
+    )
     blockblend_sync_camera: bpy.props.BoolProperty(
         name="视角同步（实验）", default=False,
         description="新场景默认双向同步主 3D 视口",
@@ -55,16 +59,26 @@ class BlockBlendPreferences(bpy.types.AddonPreferences):
 
     def draw(self, context):
         layout = self.layout
-        layout.prop(self, "blockblend_port")
-        layout.prop(self, "blockblend_scale")
-        layout.prop(self, "blockblend_debounce_ms")
-        layout.prop(self, "blockblend_debug")
-        layout.prop(self, "blockblend_max_cubes")
-        layout.prop(self, "blockblend_auto_pose_position")
-        layout.prop(self, "blockblend_live_pose")
-        layout.prop(self, "blockblend_sync_selection")
-        layout.prop(self, "blockblend_bb_auto_sync")
-        layout.prop(self, "blockblend_sync_camera")
+
+        box = layout.box()
+        box.label(text="连接与同步", icon='LINKED')
+        box.prop(self, "blockblend_port")
+        box.prop(self, "blockblend_scale")
+        box.prop(self, "blockblend_debounce_ms")
+        box.prop(self, "blockblend_bb_auto_sync")
+        box.prop(self, "blockblend_replace_on_pull")
+
+        box = layout.box()
+        box.label(text="交互联动", icon='VIEW3D')
+        box.prop(self, "blockblend_auto_pose_position")
+        box.prop(self, "blockblend_live_pose")
+        box.prop(self, "blockblend_sync_selection")
+        box.prop(self, "blockblend_sync_camera")
+
+        box = layout.box()
+        box.label(text="调试", icon='CONSOLE')
+        box.prop(self, "blockblend_debug")
+        box.prop(self, "blockblend_max_cubes")
 
 
 def auto_pose_position():
@@ -255,6 +269,7 @@ def register():
     bpy.utils.register_class(BlockBlendPreferences)
     for name, label, default in (
         ("blockblend_bb_auto_sync", "BB→BL 原地热同步", True),
+        ("blockblend_replace_on_pull", "拉取时替换活动模型", False),
         ("blockblend_sync_camera", "视角同步（实验）", False),
     ):
         setattr(bpy.types.Scene, name, _scene_toggle(name, label, default))
@@ -284,10 +299,6 @@ def register():
         description="当前同步的 BlockBlend armature；留空时使用当前活动对象或首个模型",
         poll=_poll_active_armature,
         update=_on_active_armature_changed,
-    )
-    bpy.types.Scene.blockblend_replace_on_pull = bpy.props.BoolProperty(
-        name="拉取时替换活动模型", default=False,
-        description="拉取 Blockbench 模型前删除当前活动的 BlockBlend 模型，避免重复导入",
     )
     # P0 工程绑定、会话与 revision ACK（跨端防误写/过期覆盖）
     bpy.types.Scene.blockblend_target_project_id = bpy.props.StringProperty(

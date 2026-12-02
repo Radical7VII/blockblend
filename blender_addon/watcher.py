@@ -229,7 +229,7 @@ def note_model_applied(scene, before):
     _last_obj_set_sig = _scene_obj_set_sig(scene)
     _last_kf_sig = _keyframe_sig(scene)
     note_action_activated(scene, _active_managed_arm(scene))
-    _reset_live_pose(scene, send_clear=False)
+    _reset_live_pose(scene, send_clear=False, handoff=False)
 
 
 def _scene_str(scene, attr: str) -> str:
@@ -736,6 +736,7 @@ _pose_dirty = False
 _pose_baseline = None
 _last_pose_modal = None
 _last_pose_fp = None
+_pose_handoff_pending = False
 _last_timeline_sent = None
 _last_timeline_at = float("-inf")
 _timeline_echo_until = 0.0
@@ -887,17 +888,24 @@ def _pose_sample(scene):
     return key, serialize_pose_preview(scene, scale=_scale(), scoped=True)
 
 
-def _reset_live_pose(scene, *, send_clear=True, capture=True):
+def _reset_live_pose(scene, *, send_clear=True, capture=True, handoff=None):
     global _pose_baseline, _last_pose_fp, _pose_pending, _last_pose_modal
-    if send_clear and _last_pose_fp:
+    global _pose_dirty, _pose_handoff_pending
+    if send_clear and (_last_pose_fp or _pose_handoff_pending):
         frame = float(scene.frame_current_final)
         _ensure_pose_worker()
         _queue_pose({"frame": frame, "time": frame_to_time(frame, effective_fps(scene)),
                      "bones": {}, "clear": True, "target_project_id": live_scene_key(scene)[1]})
-    elif not send_clear:
+        _pose_handoff_pending = False
+    elif send_clear:
+        _pose_handoff_pending = False
+    else:
         with _pose_cond:
             _pose_pending = None
+        if handoff is not None:
+            _pose_handoff_pending = bool(handoff)
     _last_pose_fp = _last_pose_modal = None
+    _pose_dirty = False
     if capture and _live_preference("blockblend_live_pose"):
         key, pose = _pose_sample(scene)
         _pose_baseline = (key, pose) if pose is not None else None
@@ -925,7 +933,7 @@ def _on_pose_timer():
 
 
 def _send_pose_preview(scene) -> None:
-    global _pose_baseline, _last_pose_fp, _last_pose_modal
+    global _pose_baseline, _last_pose_fp, _last_pose_modal, _pose_handoff_pending
     if not _live_preference("blockblend_live_pose"):
         _reset_live_pose(scene, capture=False)
         return
@@ -934,7 +942,11 @@ def _send_pose_preview(scene) -> None:
         _reset_live_pose(scene, capture=False)
         return
     if _pose_baseline is None or key != _pose_baseline[0]:
-        _reset_live_pose(scene, capture=False)
+        _reset_live_pose(
+            scene,
+            send_clear=(_pose_baseline is not None or bool(_last_pose_fp)),
+            capture=False,
+        )
         _pose_baseline = (key, pose)
         return
     baseline = _pose_baseline[1]
@@ -962,6 +974,7 @@ def _send_pose_preview(scene) -> None:
     if dirty == (_last_pose_fp or {}):
         return
     _last_pose_fp = dirty or None
+    _pose_handoff_pending = False
     _ensure_pose_worker()
     _queue_pose({"frame": pose["frame"], "time": pose["time"], "bones": dirty,
                  "clear": not dirty, "target_project_id": live_scene_key(scene)[1]})
@@ -1242,7 +1255,12 @@ def _on_depsgraph_update(scene, depsgraph):
         sig = _keyframe_sig(scene)
         if sig != _last_kf_sig and (sig or _last_kf_sig is not None):
             if _last_pose_fp:
-                _reset_live_pose(scene, capture=False)
+                # Preserve Blockbench's active externalPose until debounced /sync
+                # delivers the keyed frame, avoiding a snap-back flicker to the
+                # previous keyframe.
+                _reset_live_pose(scene, send_clear=False, capture=True, handoff=True)
+            elif _pose_dirty or _pose_baseline is not None:
+                _reset_live_pose(scene, send_clear=False, capture=True)
             _anim_dirty = True
             # 模态拖拽中（如 Graph/Dope Sheet 拖关键帧）不能用中间态覆盖 _last_kf_sig，
             # 确认后由 _serialize() 推进；非模态（按 I 插帧）则正常推进。
@@ -1348,7 +1366,7 @@ def note_live_event_applied(scene, arm, events):
             _last_preview_binding = (arm, animlib.current_action(arm), _last_mode)
             _last_kf_sig = _keyframe_sig(scene)
         _last_timeline_sent = _timeline_value(scene)
-        _reset_live_pose(scene, send_clear=False)
+        _reset_live_pose(scene, send_clear=False, handoff=False)
         with _pose_cond:
             _live_controls.pop("post_timeline", None)
     if "selection_changed" in events or "mode_changed" in events:
@@ -1509,8 +1527,24 @@ def _on_mode_poll():
             molang_preview.sync_for_arm(scene, arm)
     if scene.blockblend_enabled:
         update_live_subscription(scene)
-        if binding != _last_preview_binding or (not _live_preference("blockblend_live_pose") and _last_pose_fp):
-            _reset_live_pose(scene)
+        if binding != _last_preview_binding or (
+                not _live_preference("blockblend_live_pose") and (_last_pose_fp or _pose_handoff_pending)):
+            preserve_handoff = (
+                _pose_handoff_pending
+                and _live_preference("blockblend_live_pose")
+                and binding is not None
+                and _last_preview_binding is not None
+                and binding[0] is _last_preview_binding[0]
+                and _last_preview_binding[1] is None
+                and binding[1] is not None
+                and _last_preview_binding[2] == "animate"
+                and binding[2] == "animate"
+            )
+            _reset_live_pose(
+                scene,
+                send_clear=not preserve_handoff,
+                capture=preserve_handoff,
+            )
     _last_preview_binding = binding
     if scene.blockblend_enabled and mode != _last_mode:
         _last_mode = mode
@@ -1579,7 +1613,7 @@ def _serialize(scene):
         return None
     _anim_dirty = False
     if _last_pose_fp:
-        _reset_live_pose(scene, send_clear=False)
+        _reset_live_pose(scene, send_clear=False, handoff=True)
     global _last_kf_sig, _last_vis_sig, _last_obj_set_sig
     _last_kf_sig = _keyframe_sig(scene)
     try:
@@ -1643,6 +1677,8 @@ def _timer_callback():
     # 方向感知：内容与最后确认（BB 推来并 apply 后）一致 = 回声 → 不推
     fp = payload_fingerprint(payload)
     if fp == _last_acked_fp:
+        if _pose_handoff_pending:
+            _reset_live_pose(scene, send_clear=True, capture=True)
         # 同 fp 反复触发（空场景 depsgraph 事件循环）只记一次日志，不刷屏
         global _last_echo_fp
         if fp != _last_echo_fp:
@@ -1709,10 +1745,11 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None,
                 post_anim_active: str | None = None) -> bool:
     """起一个发送线程；已有在途发送时返回 False。"""
     global _sending, _outgoing_fp, _pending_next_fps, _pending_next_fps_scene_id
-    global _send_id, _active_send_id, _last_pending_count, _send_result_timer
+    global _send_id, _active_send_id, _last_pending_count, _send_result_timer, _pose_handoff_pending
     if _sending:
         return False
     _sending = True
+    _pose_handoff_pending = False
     _outgoing_fp = outgoing_fp if outgoing_fp is not None else payload_fingerprint(payload)
     _pending_next_fps = next_fps
     _pending_next_fps_scene_id = payload.get("scene_id")
@@ -1963,7 +2000,7 @@ def _stop_live():
     from . import events
     global _pose_baseline, _last_timeline_sent, _last_timeline_at
     global _last_selection_sent, _last_pose_fp, _last_pose_modal, _timeline_echo_until
-    global _pose_timer, _pose_dirty, _last_camera_sent, _camera_echo_until
+    global _pose_timer, _pose_dirty, _pose_handoff_pending, _last_camera_sent, _camera_echo_until
     _last_camera_sent = None
     _camera_echo_until = 0.0
     events.stop()
@@ -1975,6 +2012,7 @@ def _stop_live():
             pass
         _pose_timer = None
     _pose_dirty = False
+    _pose_handoff_pending = False
     _pose_baseline = _last_pose_fp = _last_pose_modal = None
     _last_timeline_sent = _last_selection_sent = None
     _last_timeline_at = float("-inf")
@@ -2014,13 +2052,14 @@ def stop():
     _last_dirty_at = 0.0
     # stop 后动画可能变：重开时强制全算（懒算缓存不可信）
     global _anim_dirty, _last_kf_sig
-    global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
+    global _pose_timer, _pose_dirty, _last_pose_fp, _pose_handoff_pending, _last_echo_fp
     global _gate_timer, _pending_edit
     _anim_dirty = True
     _last_kf_sig = None
     _pose_dirty = False
     _pending_edit = False
     _last_pose_fp = None
+    _pose_handoff_pending = False
     _last_echo_fp = None
     _stop_live()
     _cancel_send_result()
@@ -2244,13 +2283,14 @@ def unregister():
                 pass
     global _timer, _retry_timer, _sending, _active_send_id, _vis_timer, _last_vis_sig
     global _mode_timer, _last_mode, _last_preview_binding
-    global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
+    global _pose_timer, _pose_dirty, _last_pose_fp, _pose_handoff_pending, _last_echo_fp
     global _gate_timer, _pending_edit
     global _frame_poll_timer
     global _anim_dirty, _serialized_scene_id
     _anim_dirty = True
     _serialized_scene_id = None
     _last_pose_fp = None
+    _pose_handoff_pending = False
     _last_echo_fp = None
     _pending_edit = False
     try:

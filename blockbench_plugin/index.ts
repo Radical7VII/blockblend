@@ -168,11 +168,11 @@ export function switchBlockbenchMode(
 
 BBPlugin.register('blockblend', {
   title: 'BlockBlend',
-  author: 'blockblend',
-  description: '接收 Blender 的实时几何同步',
+  author: 'Radical7VII',
+  description: 'Blender 与 Blockbench 双向实时建模与动画同步插件',
   icon: 'fa-link',
   variant: 'desktop',
-  version: '0.1.0',
+  version: '0.2.0',
   onload() {
     const net = (typeof requireNativeModule === 'function')
       ? requireNativeModule('net')
