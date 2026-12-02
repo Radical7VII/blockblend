@@ -294,8 +294,7 @@ def set_cube_inflate(obj: Any, value: float) -> bool:
         updated = dict(sv)
         updated["inflate"] = new_val
         obj["blockblend_bb"] = updated
-    else:
-        obj["blockblend_inflate"] = new_val
+    obj["blockblend_inflate"] = new_val
     if abs(delta) > 1e-9:
         data = getattr(obj, "data", None)
         verts = getattr(data, "vertices", None)
@@ -1600,14 +1599,12 @@ def _solve_mc_face_uv(values: List[tuple], width: float, height: float):
     points = [(float(u) * width, (1.0 - float(v)) * height)
               for u, v in values]
     base = ((0, 1), (1, 1), (1, 0), (0, 0))
+    from .coord import rot_uv_corner as _rot_uv_corner
     matches = []
     for quarter in range(4):
         edges = [[], [], [], []]  # u0, u1, v0, v1
         for (u, v), (bu, bv) in zip(points, base):
-            # 同 coord.rot_uv_corner：内容顺时针旋转 quarter 次。
-            a, b = bu, bv
-            for _ in range(quarter):
-                a, b = 1 - b, a
+            a, b = _rot_uv_corner((bu, bv), quarter)
             edges[0 if a == 0 else 1].append(u)
             edges[2 if b == 0 else 3].append(v)
         if any(not edge for edge in edges):

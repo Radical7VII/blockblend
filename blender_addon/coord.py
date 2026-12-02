@@ -208,10 +208,15 @@ BL_AXIS_TO_FACE = {
 
 
 def rot_uv_corner(corner, quarter_turns: int):
-    """UV 角随 face.rotation 旋转（内容顺时针，等价 BB UVToLocal 的 lerp 交换）。"""
+    """3D corner -> UV corner for Blockbench ``face.rotation`` (clockwise on 3D face).
+
+    Blockbench ``CubeFace.UVToLocal`` maps UV -> 3D via ``[lx, ly] = [1 - ly, lx]``
+    per 90° step (so ``uv_c_sw`` (0,1) lands at 3D TL (0,0) at 90°). The inverse
+    3D -> UV mapping is ``(a, b) -> (b, 1 - a)``.
+    """
     a, b = corner
     for _ in range(int(quarter_turns) % 4):
-        a, b = 1 - b, a
+        a, b = b, 1 - a
     return a, b
 
 

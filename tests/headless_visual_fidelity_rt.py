@@ -274,7 +274,10 @@ for mirror_flag in (False, True):
             v_bl = cA.matrix_world @ cA.data.vertices[vi].co
             v_bb = (-v_bl.x * 16.0, v_bl.z * 16.0, v_bl.y * 16.0)
             bits = (1 if v_bb[0] > 2 else 0, 1 if v_bb[1] > 2 else 0, 1 if v_bb[2] > 2 else 0)
-            wu, wv = coord.rot_uv_corner(face_uv_map[side][bits], rot)
+            # Independent Blockbench 5.2.2 CubeFace.UVToLocal inverse (clockwise 90°: (a,b)->(b,1-a))
+            wu, wv = face_uv_map[side][bits]
+            for _ in range(rot % 4):
+                wu, wv = wv, 1 - wu
             want_u = u0 if wu == 0 else u1
             want_v = v0 if wv == 0 else v1
             got_u = uv_layer[li].uv[0] * 32.0

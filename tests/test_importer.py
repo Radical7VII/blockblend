@@ -675,9 +675,13 @@ def test_uv_face_rotation_swaps_corners():
     cube["uv"]["north"] = {"uv": [0, 0, 8, 8], "rotation": 90}
     apply_snapshot(scene, _payload(cubes=[cube]), 16.0, data=data)
     uv = _uvs(next(o for o in scene.objects if o.blockblend_id == "c1").data)
-    # rotation=90：角 (a,b) → (1−b, a)；north 原 (1,1),(0,1),(0,0),(1,0)
-    # loop0 → (0,1) = (u0,v1) = (0,8) → (0.0, 0.75)
-    assert uv[0] == (0.0, 1 - 8 / 32)
+    # Blockbench CubeFace.UVToLocal clockwise 90°: 3D->UV is (a, b) -> (b, 1 - a).
+    # north base corners: loop0 BR=(1,1), loop1 BL=(0,1), loop2 TL=(0,0), loop3 TR=(1,0)
+    # After 90° CW: loop0->(1,0)=(8,0), loop1->(1,1)=(8,8), loop2->(0,1)=(0,8), loop3->(0,0)=(0,0)
+    assert uv[0] == (8 / 64, 1.0)
+    assert uv[1] == (8 / 64, 1 - 8 / 32)
+    assert uv[2] == (0.0, 1 - 8 / 32)
+    assert uv[3] == (0.0, 1.0)
 
 
 def test_cube_without_texture_has_no_uv_layer_or_material():

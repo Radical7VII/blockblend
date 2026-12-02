@@ -330,3 +330,27 @@ def test_effective_fps_divides_fps_base():
     assert abs(effective_fps(scene) - 24 / 1.001) < 1e-12
     scene24 = type("S", (), {"render": type("R", (), {"fps": 24})()})()
     assert effective_fps(scene24) == 24.0
+
+
+def test_rot_uv_corner_matches_blockbench_uv_to_local_clockwise():
+    """Verify rot_uv_corner is the exact inverse of Blockbench CubeFace.UVToLocal.
+
+    In Blockbench, UVToLocal rotates UV->3D via [lx, ly] = [1 - ly, lx] per 90°
+    (clockwise texture rotation on the 3D face). Therefore 3D->UV must satisfy
+    UVToLocal(rot_uv_corner(face_corner, q), q) == face_corner for every corner and q.
+    """
+    from blender_addon.coord import rot_uv_corner
+
+    def bb_uv_to_local(uv_corner, q):
+        lx, ly = uv_corner
+        for _ in range(q % 4):
+            lx, ly = 1 - ly, lx
+        return (lx, ly)
+
+    for q in range(4):
+        for face_corner in ((0, 0), (1, 0), (1, 1), (0, 1)):
+            uv_c = rot_uv_corner(face_corner, q)
+            assert bb_uv_to_local(uv_c, q) == face_corner
+    # Explicit spot check: at 90° CW, 3D TL (0,0) samples UV SW (0,1); at 270°, UV NE (1,0).
+    assert rot_uv_corner((0, 0), 1) == (0, 1)
+    assert rot_uv_corner((0, 0), 3) == (1, 0)

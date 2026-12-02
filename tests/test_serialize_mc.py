@@ -1355,9 +1355,11 @@ def test_get_set_cube_inflate_updates_metadata_and_vertices():
     assert get_cube_inflate(obj) == 0.0
     assert set_cube_inflate(obj, 1.0) is True
     assert get_cube_inflate(obj) == 1.0
+    assert obj["blockblend_inflate"] == 1.0
     xs = sorted({round(v.co[0], 6) for v in obj.data.vertices})
     assert xs == [-0.3125, 0.3125], xs
     assert set_cube_inflate(obj, 0.0) is True
+    assert obj["blockblend_inflate"] == 0.0
     xs2 = sorted({round(v.co[0], 6) for v in obj.data.vertices})
     assert xs2 == [-0.25, 0.25], xs2
 
