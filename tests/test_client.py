@@ -249,10 +249,10 @@ def test_post_mode_reaches_server():
     srv = _start_server(captured)
     port = srv.server_address[1]
     client = SyncClient(host='127.0.0.1', port=port, timeout=2.0)
-    ok, error = client.post_mode('animate')
+    ok, error = client.post_mode('animate', active_anim_id='walk', time=0.0)
     assert ok is True
     assert error == ""
-    assert json.loads(captured['body']) == {"mode": "animate"}
+    assert json.loads(captured['body']) == {"mode": "animate", "active_anim_id": "walk", "time": 0.0}
     assert captured['path'] == '/mode'
     srv.shutdown()
 
@@ -382,3 +382,28 @@ def test_health_info_parses_metadata():
     assert info["project_id"] == "p1"
     assert info["revision"] == 4
     srv.shutdown()
+
+
+def test_live_state_timeline_and_selection_use_control_connection():
+    state = {"project_id": "model", "event_seq": 12}
+    received = {}
+    server = _start_server(received, get_resp_body=json.dumps(state).encode())
+    client = SyncClient(port=server.server_port, timeout=2)
+    try:
+        assert client.get_state() == (state, "")
+        assert received["path"] == "/state"
+        assert client.post_timeline(0.125, True, "model") == (True, "")
+        assert received["path"] == "/timeline"
+        assert json.loads(received["body"]) == {
+            "time": 0.125, "playing": True, "target_project_id": "model",
+        }
+        assert client.post_selection(("b",), ["c"], ["m"], "model") == (True, "")
+        assert received["path"] == "/selection"
+        assert json.loads(received["body"]) == {
+            "bones": ["b"], "cubes": ["c"], "meshes": ["m"], "target_project_id": "model",
+        }
+        assert client._conn is None
+    finally:
+        client._close()
+        server.shutdown()
+        server.server_close()

@@ -200,7 +200,9 @@ class SyncClient:
         return bool(r["ok"]), str(r["error"]), list(r["warnings"])
 
     def post_mode(self, mode: str,
-                  target_project_id: Optional[str] = None) -> Tuple[bool, str]:
+                  target_project_id: Optional[str] = None,
+                  active_anim_id: Optional[str] = None,
+                  time: Optional[float] = None) -> Tuple[bool, str]:
         """POST /mode（BL→BB 模式切换控制消息，2026-08-22）。返回 (ok, error)。
 
         mode ∈ {'edit', 'animate'}：BL 切 Pose Mode → 'animate'（BB 动画模式），
@@ -210,6 +212,10 @@ class SyncClient:
         body_obj: Dict[str, Any] = {"mode": mode}
         if target_project_id:
             body_obj["target_project_id"] = target_project_id
+        if active_anim_id is not None:
+            body_obj["active_anim_id"] = active_anim_id
+        if time is not None:
+            body_obj["time"] = time
         data = json.dumps(body_obj).encode("utf-8")
         with self._ctrl_lock:
             try:
@@ -262,6 +268,46 @@ class SyncClient:
         if 200 <= status < 300:
             return True, ""
         return False, _error_from_body(status, body)
+
+    def get_state(self) -> Tuple[Any, str]:
+        """Read the current Blockbench interaction state."""
+        with self._ctrl_lock:
+            try:
+                status, body = self._request_on(
+                    "_ctrl_conn", "GET", "/state", timeout=min(self._timeout, 1.5))
+            except (http.client.HTTPException, OSError) as e:
+                return None, f"连接失败: {e}"
+        if status != 200:
+            return None, _error_from_body(status, body)
+        state = _parse_json_body(body)
+        if not isinstance(state.get("event_seq"), int):
+            return None, "响应解析失败"
+        return state, ""
+
+    def _post_live_control(self, path, payload, target_project_id):
+        if target_project_id:
+            payload["target_project_id"] = target_project_id
+        with self._ctrl_lock:
+            try:
+                status, body = self._request_on(
+                    "_ctrl_conn", "POST", path, body=json.dumps(payload).encode("utf-8"),
+                    timeout=min(self._timeout, 1.5))
+            except (http.client.HTTPException, OSError) as e:
+                return False, f"连接失败: {e}"
+        return (True, "") if 200 <= status < 300 else (False, _error_from_body(status, body))
+
+    def post_timeline(self, time, playing=False, target_project_id=None):
+        return self._post_live_control("/timeline", {"time": time, "playing": playing},
+                                       target_project_id)
+
+    def post_selection(self, bones, cubes, meshes, target_project_id=None):
+        return self._post_live_control("/selection", {
+            "bones": list(bones), "cubes": list(cubes), "meshes": list(meshes),
+        }, target_project_id)
+
+    def post_camera(self, camera_payload):
+        return self._post_live_control("/camera", dict(camera_payload),
+                                       camera_payload.get("target_project_id"))
 
     def get_snapshot(self) -> Tuple[Any, str]:
         """GET /snapshot，返回 (payload|None, error)。

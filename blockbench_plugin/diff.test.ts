@@ -194,3 +194,12 @@ test('visibility 缺失与显式 true 等价（旧端 payload 不触发无谓更
                            payload([rootBone], [cube('a', { visibility: true })]));
   assert.equal(diff.cubes.updated.length, 0, '缺失 = 可见，不应判成变化');
 });
+
+test('bone visibility alone triggers an update and omission means visible', () => {
+  const visible = payload([rootBone], []);
+  const explicit = payload([{ ...rootBone, visibility: true }], []);
+  const hidden = payload([{ ...rootBone, visibility: false }], []);
+  assert.deepEqual(computeDiff(visible, explicit).bones.updated, []);
+  assert.deepEqual(computeDiff(visible, hidden).bones.updated, hidden.bones);
+  assert.deepEqual(computeDiff(hidden, visible).bones.updated, visible.bones);
+});

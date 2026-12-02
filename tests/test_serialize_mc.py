@@ -1430,3 +1430,24 @@ def test_apply_rig_transform_reparents_bb_root_cubes():
     }
     _apply_rig_transform(payload, arm, True)
     assert payload["cubes"][0]["bone"] == "rig_1"
+
+
+def test_scoped_pose_can_compare_against_animation_and_does_not_change_legacy_tracking():
+    head, rest = _build_bone({"pivot": [0, 8, 0], "rotation": [0, 0, 0]})
+    arm = _FakeArm(
+        bones=[_FakeBone("Arm", None, head=head, matrix=rest)],
+        stored={"blockblend_bb_bones": {"Arm": {"id": "b1"}}},
+        pose_bones=[_FakePoseBone("Arm", None, matrix=rest)],
+    )
+    scene = _anim_scene(arm)
+    scene.set_pose(30, "Arm", _pose_world([0, 30, 0], head, np.eye(4)))
+    scene.frame_set(30)
+    assert abs(serialize_pose_preview(scene, scoped=True)["bones"]["b1"]["rotation"][1] - 30) < 1e-6
+
+    scene.set_pose(30, "Arm", rest)
+    scene.frame_set(30)
+    scene.frame_current_final = 30.5
+    sampled = serialize_pose_preview(scene, scoped=True)
+    assert sampled["frame"] == 30.5
+    assert sampled["bones"]["b1"]["rotation"] == [0, 0, 0]
+    assert serialize_pose_preview(scene) is None

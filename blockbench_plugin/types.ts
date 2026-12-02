@@ -1,4 +1,12 @@
+export interface ModePayload {
+  mode: 'edit' | 'animate';
+  target_project_id?: string;
+  active_anim_id?: string;
+  time?: number;
+}
+
 export interface BonePayload {
+  visibility?: boolean;
   id: string;
   name: string;
   parent: string | null;
@@ -65,9 +73,15 @@ export interface TexturePayload {
   height: number;
   /** PNG 位图 base64（data URL 或纯 base64）。可选：位图不过协议时 BL 端用户手动指定 */
   source?: string;
+  fingerprint?: string;
 }
 
 export interface SyncPayload {
+  event_seq?: number;
+  active_animation_id?: string | null;
+  playing_animation_ids?: string[];
+  timeline_time?: number;
+  molang_variables?: string;
   protocol: 'blockblend';
   /** v3（2026-08-04）：新增 deleted 字段（增量同步）。旧端（v2）会拒绝 v3。 */
   version: 3 | 4;
@@ -117,6 +131,8 @@ export interface PoseBone {
 }
 
 export interface PosePayload {
+  clear?: boolean;
+  target_project_id?: string;
   /** BL 当前帧号（诊断/调试） */
   frame: number;
   /** BL 当前帧映射的时间（秒，frame 模式换算）——BB 播放头跟随 */
@@ -235,3 +251,60 @@ export interface ControlResult {
   session_id?: string;
   revision?: number;
 }
+
+export interface TimelinePayload {
+  time: number;
+  playing?: boolean;
+  target_project_id?: string;
+}
+
+export interface SelectionPayload {
+  bones?: string[];
+  cubes?: string[];
+  meshes?: string[];
+  target_project_id?: string;
+}
+
+export interface StateResponse {
+  project_id: string | null;
+  project_name: string | null;
+  session_id: string;
+  revision: number;
+  mode: 'edit' | 'animate';
+  active_animation_id: string | null;
+  playing_animation_ids: string[];
+  timeline_time: number;
+  molang_variables: string;
+  selection: Required<Pick<SelectionPayload, 'bones' | 'cubes' | 'meshes'>>;
+  event_seq: number;
+}
+
+export interface CameraPayload {
+  position: [number, number, number];
+  target: [number, number, number];
+  ortho: boolean;
+  zoom?: number;
+  fov?: number;
+  target_project_id?: string;
+}
+
+type EditEventMeta = Omit<ProjectBindingMeta, 'project_id'> & { project_id: string };
+
+export interface LiveEventPayloads {
+  mode_changed: object;
+  anim_state_changed: object;
+  timeline_changed: object;
+  selection_changed: object;
+  model_changed: EditEventMeta & { payload: SyncPayload };
+  texture_changed: EditEventMeta & { textures: TexturePayload[] };
+  camera_changed: { project_id: string; camera: CameraPayload };
+}
+
+export type LiveEvent = {
+  [Kind in keyof LiveEventPayloads]: {
+    seq: number;
+    ts: number;
+    type: Kind;
+    payload: LiveEventPayloads[Kind];
+  };
+}[keyof LiveEventPayloads];

@@ -26,7 +26,7 @@ def ui():
     fake.types = types.SimpleNamespace(
         Panel=type("Panel", (), {}),
         Operator=type("Operator", (), {}),
-        UIList=type("UIList", (), {}),
+        AddonPreferences=type("AddonPreferences", (), {}),
         Scene=type("Scene", (), {}),
     )
     # BlockBlendInflateOperator / BlockBlendPushOperator / register() 的属性桩
@@ -35,6 +35,7 @@ def ui():
         StringProperty=lambda **kw: mock.MagicMock(),
         BoolProperty=lambda **kw: mock.MagicMock(),
         IntProperty=lambda **kw: mock.MagicMock(),
+        EnumProperty=lambda **kw: mock.MagicMock(),
     )
     fake.context = types.SimpleNamespace(
         preferences=types.SimpleNamespace(addons={}))
@@ -328,3 +329,137 @@ def test_stage_old_model_restores_on_cancel_and_deletes_on_finish(ui):
     assert arm.hide_viewport is False
     assert cube.hide_viewport is False
     assert hidden_cube.hide_viewport is True
+
+
+def _native_context(mode='ACTION'):
+    from blender_addon import animlib
+    action = _CubeObj("Walk")
+    animlib.init_managed_action(action, "Walk", "walk", loop="hold")
+    action.use_frame_range = True
+    arm = _CubeObj("Rig")
+    arm.type = 'ARMATURE'
+    arm["blockblend_bb_bones"] = {"body": {"pivot": [0, 1.25, 0], "rotation": [0, 0, 0]}}
+    animlib.store(arm, [{"id": "walk", "name": "Walk", "loop": "hold"}])
+    arm.animation_data = types.SimpleNamespace(action=action)
+    scene = types.SimpleNamespace(objects=[arm], blockblend_molang_preview=False)
+    return types.SimpleNamespace(scene=scene, object=arm,
+                                 space_data=types.SimpleNamespace(mode=mode)), action
+
+
+def test_action_editor_header_and_sidebar(ui):
+    from blender_addon import molang_ui
+    context, action = _native_context()
+    layout = mock.MagicMock()
+    panel = ui.BLOCKBLEND_PT_action_editor
+    assert (panel.bl_space_type, panel.bl_region_type, panel.bl_category) == (
+        'DOPESHEET_EDITOR', 'UI', 'Action')
+    assert panel.poll(context)
+    assert panel in ui._classes
+    ui.draw_action_header(types.SimpleNamespace(layout=layout), context)
+    layout.row.return_value.operator.assert_has_calls([
+        mock.call("blockblend.anim_loop", text="保持"),
+        mock.call("blockblend.anim_delete", text="", icon='TRASH'),
+    ], any_order=True)
+
+    layout.reset_mock()
+    panel.draw(types.SimpleNamespace(layout=layout), context)
+    for field in ("loop", "anim_time_update", "blend_weight", "start_delay", "loop_delay"):
+        assert any(call.args[:2] == (context.scene, f"blockblend_anim_{field}")
+                   for call in layout.prop.call_args_list)
+    assert any(call.args[:2] == (action, "frame_end")
+               for call in layout.row.return_value.prop.call_args_list)
+    for operator in ("anim_new", "anim_dup", "anim_rename", "anim_delete"):
+        assert any(call.args[0] == f"blockblend.{operator}"
+                   for call in layout.row.return_value.operator.call_args_list)
+    edit = layout.box.return_value.column.return_value.row.return_value
+    assert edit.operator.call_args.args[0] == "blockblend.molang_edit"
+    assert molang_ui.BlockBlendMolangPanel.bl_space_type == 'GRAPH_EDITOR'
+    assert molang_ui.BlockBlendMolangPanel.poll(context)
+
+    context.space_data.mode = 'DOPESHEET'
+    layout.reset_mock()
+    ui.draw_action_header(types.SimpleNamespace(layout=layout), context)
+    assert not panel.poll(context)
+    assert not layout.mock_calls
+
+
+def test_native_properties_panels_poll_and_draw(ui):
+    obj_panel = ui.BLOCKBLEND_PT_object_cube
+    bone_panel = ui.BLOCKBLEND_PT_bone_props
+    context, _ = _native_context()
+    context.bone = types.SimpleNamespace(name="body")
+    layout = mock.MagicMock()
+    panel = types.SimpleNamespace(layout=layout)
+    assert bone_panel.poll(context)
+    bone_panel.draw(panel, context)
+    layout.prop.assert_called_once_with(context.bone, "blockblend_group_hidden")
+    assert "1.25" in layout.label.call_args_list[0].kwargs["text"]
+    assert not obj_panel.poll(context)
+
+    cube = context.object = _CubeObj("Cube")
+    assert not obj_panel.poll(context)
+    assert not bone_panel.poll(context)
+    cube["blockblend_bb"] = {"id": "cube"}
+    assert obj_panel.poll(context)
+    layout.reset_mock()
+    obj_panel.draw(panel, context)
+    assert layout.prop.call_args_list == [
+        mock.call(cube, "blockblend_cube_inflate"), mock.call(cube, "blockblend_cube_mirror")]
+    cube["blockblend_bb"]["type"] = "mesh"
+    layout.reset_mock()
+    obj_panel.draw(panel, context)
+    layout.prop.assert_called_once_with(cube, "blockblend_mesh_shading")
+
+
+def test_native_ui_callbacks_pair_on_unregister(ui):
+    with mock.patch.multiple(ui.bpy.types, create=True,
+                             DOPESHEET_HT_header=mock.MagicMock(),
+                             VIEW3D_MT_mesh_add=mock.MagicMock()):
+        ui.register()
+        ui.unregister()
+        for name, callback in ui._UI_CALLBACKS[1:]:
+            menu = getattr(ui.bpy.types, name)
+            menu.append.assert_called_once_with(callback)
+            menu.remove.assert_called_once_with(callback)
+
+
+def test_pixel_cube_and_mirror_helpers():
+    from blender_addon import modeling
+    verts, faces = modeling.pixel_box((4, 6, 8), 16)
+    assert len(set(verts)) == 8
+    assert len(faces) == 6 and all(len(set(face)) == 4 for face in faces)
+    assert tuple(max(v[i] for v in verts) for i in range(3)) == (0.125, 0.25, 0.1875)
+    assert set(map(modeling.reflected_x, verts)) == set(verts)
+    assert modeling.reflected_rotation((1, 2, 3)) == (1, -2, -3)
+    assert modeling.mirrored_name("Left_Hand.L.001") == "Right_Hand.R.001"
+    assert modeling.mirrored_name("bright") == "bright"
+    assert modeling.mirrored_name("LeftArm") == "RightArm"
+    source, mirrored = {}, {}
+    modeling.assign_cube_id(source, {"mirror": False})
+    modeling.assign_cube_id(mirrored, dict(source["blockblend_bb"], mirror=True))
+    assert source["blockblend_id"] != mirrored["blockblend_id"]
+    for obj in (source, mirrored):
+        assert obj["blockblend_id"] == obj["blockblend_bb"]["id"]
+    assert not source["blockblend_bb"]["mirror"]
+    with pytest.raises(ValueError):
+        modeling.pixel_box((4, 6, 8), 0)
+
+
+def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
+    context, _ = _native_context()
+    scene = context.scene
+    scene.blockblend_enabled = False
+    scene.blockblend_last_error = ""
+    scene.blockblend_last_sync = ""
+    scene.blockblend_anim_warning = ""
+    cube = context.object = _CubeObj("Cube")
+    cube["blockblend_bb"] = {"id": "cube"}
+    layout = mock.MagicMock()
+    ui.BlockBlendPanel.draw(types.SimpleNamespace(layout=layout), context)
+    layout.template_list.assert_not_called()
+    layout.prop.assert_any_call(cube, "blockblend_cube_inflate")
+    assert any("Walk · 保持" in call.kwargs["text"] for call in layout.label.call_args_list)
+    layout.row.return_value.operator.assert_has_calls([
+        mock.call("blockblend.add_cube", icon='MESH_CUBE'),
+        mock.call("blockblend.mirror_selected", icon='MOD_MIRROR'),
+    ])

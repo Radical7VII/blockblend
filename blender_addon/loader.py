@@ -257,13 +257,15 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
     needs_root = any((c.get("bone") or "bb_root") == "bb_root"
                      for c in [*cubes, *meshes])
     root_name = "root"
+    while root_name in id_to_name.values():
+        root_name += "_"
     if needs_root:
         id_to_name["bb_root"] = root_name
 
     out_bones: List[Dict[str, Any]] = []
     bone_cubes: Dict[str, List[Dict[str, Any]]] = {}
     if needs_root:
-        out_bones.append({"name": root_name, "parent": None,
+        out_bones.append({"name": root_name, "id": "bb_root", "parent": None,
                           "pivot": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0]})
         bone_cubes[root_name] = []
     for b in bones:
@@ -279,6 +281,7 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
             "name": name,
             "id": b.get("id"),
             "parent": parent,
+            "_blockblend_visibility": b.get("visibility", True),
             "pivot": _flip_pivot(b_pivot),
             "rotation": _flip_rotation(b.get("rotation")),
         })
@@ -403,6 +406,7 @@ def payload_to_bedrock_geometry(payload: Dict[str, Any],
     by_name = {b["name"]: b for b in geometry["bones"]}
     for bone in geometry["bones"]:
         bone.pop("id", None)
+        bone.pop("_blockblend_visibility", None)
         bone["cubes"] = [{k: v for k, v in c.items()
                           if not k.startswith("_blockblend_") and k != "id"}
                          for c in bone["cubes"] if "_blockblend_mesh" not in c]

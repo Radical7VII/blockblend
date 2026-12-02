@@ -951,3 +951,50 @@ test('Mesh 导出使用 getSortedVertices() 凸序与纹理名，动画导出 sn
     (Project as any).uuid = savedUuid;
   }
 });
+
+test('snapshot expands uniform numeric strings, preserves expressions and sends playback metadata', () => {
+  reset();
+  const group = new MockGroup({ name: 'Hat' });
+  Outliner.root = [group];
+  const uniform = Object.assign(new MockKeyframe({
+    data_points: [{ x: '0', y: '', z: '' }, { x: '-1.5', y: '', z: '' }],
+  }), { uniform: true });
+  const selected = new MockAnimation({ name: 'Active', animators: {
+    hat: new MockBoneAnimator({ group, scale: [
+      uniform,
+      new MockKeyframe({ time: 1, data_points: [{ x: '+.5', y: '-1.5', z: '2e+1' }] }),
+      new MockKeyframe({ time: 2, data_points: [{ x: 'query.anim_time', y: '0', z: 0 }] }),
+    ] }),
+  } });
+  const overlay = Object.assign(new MockAnimation({ name: 'Overlay' }), { playing: true });
+  AnimationItem.all = [selected, overlay, new MockAnimation({ name: 'Stopped' })];
+  const savedAnimation = globalThis.Animation;
+  const savedTimeline = globalThis.Timeline;
+  globalThis.Animation = { selected };
+  globalThis.Timeline = { time: .125 };
+  (Project as any).variable_placeholders = 'query.hat_scale = 0';
+  try {
+    const fingerprints = objectFingerprints();
+    Object.assign(group, { visibility: false });
+    assert.notEqual(objectFingerprints().get(`b:${group.uuid}`), fingerprints.get(`b:${group.uuid}`));
+    applier.animIds.set(selected, 'stable-active');
+    applier.animIds.set(overlay, 'stable-overlay');
+    const result = serializeProject();
+    assert.ok(result.ok);
+    const { payload } = result;
+    assert.equal(payload.bones.find(b => b.id === group.uuid)?.visibility, false);
+    assert.equal(payload.active_animation_id, 'stable-active');
+    assert.deepEqual(payload.playing_animation_ids, ['stable-overlay']);
+    assert.equal(payload.timeline_time, .125);
+    assert.equal(payload.molang_variables, 'query.hat_scale = 0');
+    const [zero, numeric, expr] = payload.animations[0].bones[group.uuid].scale;
+    assert.deepEqual(zero.value, [0, 0, 0]);
+    assert.deepEqual(zero.post, [-1.5, -1.5, -1.5]);
+    assert.deepEqual(numeric.value, [.5, -1.5, 20]);
+    assert.equal(expr.expr?.x, 'query.anim_time');
+  } finally {
+    globalThis.Animation = savedAnimation;
+    globalThis.Timeline = savedTimeline;
+    delete (Project as any).variable_placeholders;
+  }
+});

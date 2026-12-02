@@ -170,9 +170,16 @@ function mapInterpolation(interp: string): KeyframePayload['interpolation'] {
 
 // 提取单个通道的 keyframe 序列;time 单位为秒(与 animation.length 一致)。
 // S3（2026-09-06）：表达式帧不再跳过——任一轴是 Molang 表达式（exportMolang
-// 返回字符串）时整帧走 `expr` 原样载体（BL 不求值、只透传回推，防整库推回
-// 把 BB 侧表达式关键帧清掉）。S2：2dp 关键帧（pre≠post）附 post。
+// 返回非数字字符串）时整帧走 `expr` 原样载体，供 Blender 预览和回推。
+// S2：2dp 关键帧（pre≠post）附 post。
 // dp0 = pre（关键帧瞬时值，Blender scrub 对齐）；dp1 = post（段出值）。
+function numericAxis(value: unknown): number | undefined {
+  const numeric = typeof value === 'number' ? value
+    : typeof value === 'string' && /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(value)
+      ? Number(value) : NaN;
+  return Number.isFinite(numeric) ? numeric : undefined;
+}
+
 function extractChannel(kfs: _Keyframe[]): KeyframePayload[] {
   const out: KeyframePayload[] = [];
   for (const kf of kfs ?? []) {
@@ -180,28 +187,25 @@ function extractChannel(kfs: _Keyframe[]): KeyframePayload[] {
       time: kf.time,
       interpolation: mapInterpolation(kf.interpolation),
     };
-    // dp0（pre）。get() 对数值返回 number（exportMolang），表达式返回字符串。
-    const raw = [kf.get('x', 0), kf.get('y', 0), kf.get('z', 0)];
-    if (raw.some((v) => typeof v === 'string' || v === undefined || v === null)) {
-      // 表达式帧：原样载体（数值轴也保留 BB 存储形态，不 Number 化）
+    const read = (index: number) => {
+      const x = kf.get('x', index);
+      return kf.uniform === true && numericAxis(x) !== undefined
+        ? [x, x, x]
+        : [x, kf.get('y', index), kf.get('z', index)];
+    };
+    const raw = read(0);
+    const [x, y, z] = raw.map(numericAxis);
+    if (x === undefined || y === undefined || z === undefined) {
       base.expr = { x: raw[0], y: raw[1], z: raw[2] };
-      out.push(base);
-      continue;
-    }
-    const num = raw.map((v) => Number(v));
-    if (!num.every((v) => Number.isFinite(v))) continue;  // 防御：不会到达
-    base.value = [num[0] || 0, num[1] || 0, num[2] || 0];
-    // 2dp（pre≠post，BB UI 手工加 data point 或导入折叠不掉的）→ post
-    if ((kf.data_points?.length ?? 1) > 1) {
-      const raw1 = [kf.get('x', 1), kf.get('y', 1), kf.get('z', 1)];
-      if (!raw1.some((v) => typeof v === 'string' || v === undefined || v === null)) {
-        const num1 = raw1.map((v) => Number(v));
-        if (num1.every((v) => Number.isFinite(v))
-            && num1.some((v, i) => v !== (num[i] || 0))) {
-          base.post = [num1[0] || 0, num1[1] || 0, num1[2] || 0];
+    } else {
+      base.value = [x, y, z];
+      if ((kf.data_points?.length ?? 1) > 1) {
+        const [px, py, pz] = read(1).map(numericAxis);
+        if (px !== undefined && py !== undefined && pz !== undefined
+            && (px !== x || py !== y || pz !== z)) {
+          base.post = [px, py, pz];
         }
       }
-      // dp1 是表达式 → post 不数值化，丢弃（罕见；整帧走 dp0 数值）。
     }
     out.push(base);
   }
@@ -232,8 +236,8 @@ export function objectFingerprints(): Map<string, string> {
         if (n.type === 'group') {
           const g = n as Group;
           const id = applier.getBoneId(g) ?? g.uuid;
-          out.set(`b:${id}`, fnv1a(
-            `g:${g.name}:${g.origin.join(',')}:${g.rotation.join(',')}:${parentBoneId}`));
+          const transform = fnv1a(`${g.origin.join(',')}:${g.rotation.join(',')}:${parentBoneId}`);
+          out.set(`b:${id}`, `${transform}:${fnv1a(`${g.name}:${g.visibility !== false}`)}`);
           if ((g as Group).children?.length) walk((g as Group).children, id);
         } else if (n.type === 'cube') {
           const c = n as Cube;
@@ -289,15 +293,15 @@ export function objectFingerprints(): Map<string, string> {
             const raw0 = [k.get('x', 0), k.get('y', 0), k.get('z', 0)];
             const has2 = (k.data_points?.length ?? 1) > 1;
             const raw1 = has2 ? [k.get('x', 1), k.get('y', 1), k.get('z', 1)] : [];
-            kfParts.push(`${ch}:${k.time}:${raw0.join(',')}`
+            kfParts.push(`${id}:${ch}:${k.time}:${raw0.join(',')}`
               + (has2 ? `|p:${raw1.join(',')}` : '')
-              + `:${k.interpolation}`);
+              + `:${k.interpolation}:${k.uniform === true}`);
           }
         }
       }
       const aid = applier.getAnimId(anim) ?? anim.uuid;
       out.set(`a:${aid}`, fnv1a(
-        `a:${anim.name}:${anim.length}:${anim.loop}:${fnv1a(kfParts.join('|'))}`));
+        `a:${anim.name}:${anim.length}:${anim.loop}:${JSON.stringify([anim.anim_time_update, anim.blend_weight, anim.start_delay, anim.loop_delay])}:${fnv1a(kfParts.join('|'))}`));
     }
   }
   return out;
@@ -315,13 +319,13 @@ export type IncrementalResult =
 // 放进 payload.textures，BL 端据此创建 Blender image 赋给材质节点——否则
 // 同步过来的模型材质只有名字没有贴图，用户还得手动指定。canvas 是 4.9+ 的
 // 主数据源，toDataURL 拿 PNG；位图源（desktop 路径）data: 开头直接用。
-function serializeTextures(): TexturePayload[] {
+export function serializeTextures(onlyNames?: Set<string>): TexturePayload[] {
   if (typeof Project === 'undefined' || !Array.isArray(Project.textures)) {
     return [];
   }
   const out: TexturePayload[] = [];
   for (const t of Project.textures) {
-    if (!t) continue;
+    if (!t || (onlyNames && !onlyNames.has(t.name))) continue;
     let src = '';
     try {
       const canvas = (t as any).canvas;
@@ -339,6 +343,7 @@ function serializeTextures(): TexturePayload[] {
       width: t.width,
       height: t.height,
       source: src,
+      fingerprint: fnv1a(src),
     });
   }
   return out;
@@ -346,11 +351,12 @@ function serializeTextures(): TexturePayload[] {
 
 export function serializeIncremental(
   prevFps: Map<string, string>,
+  event = false,
 ): IncrementalResult {
   const currFps = objectFingerprints();
 
   // 首推（空表）→ 全量：先全量序列化（含 bb_root），不带 deleted
-  if (prevFps.size === 0) {
+  if (!event && prevFps.size === 0) {
     const all = serializeAll();
     if ('error' in all) return { ok: false, error: all.error };
     const payload: SyncPayload = {
@@ -415,6 +421,23 @@ export function serializeIncremental(
   if (typeof Outliner !== 'undefined' && Array.isArray(Outliner.root)) {
     collectParents(Outliner.root, ROOT_ID);
   }
+  if (event) {
+    // Moving a group's pivot can leave its children's model coordinates
+    // unchanged. Send those coordinates so Blender can recompute local offsets.
+    const affected = new Set([...changedBones].filter(id =>
+      currFps.get(`b:${id}`)?.split(':')[0] !== prevFps.get(`b:${id}`)?.split(':')[0]));
+    for (const [id, parent] of parentOf) {
+      if (!affected.has(parent)) continue;
+      if (currFps.has(`b:${id}`)) {
+        changedBones.add(id);
+        affected.add(id);
+      } else if (currFps.has(`c:${id}`)) {
+        changedCubes.add(id);
+      } else if (currFps.has(`m:${id}`)) {
+        changedMeshes.add(id);
+      }
+    }
+  }
   const expandedBones = new Set(changedBones);
   const expandAncestors = (id: string) => {
     let cur = parentOf.get(id);
@@ -423,9 +446,11 @@ export function serializeIncremental(
       cur = parentOf.get(cur);
     }
   };
-  for (const id of changedBones) expandAncestors(id);
-  for (const id of changedCubes) expandAncestors(id);
-  for (const id of changedMeshes) expandAncestors(id);
+  if (!event) {
+    for (const id of changedBones) expandAncestors(id);
+    for (const id of changedCubes) expandAncestors(id);
+    for (const id of changedMeshes) expandAncestors(id);
+  }
 
   const all = serializeAll({
     bones: expandedBones,
@@ -445,7 +470,7 @@ export function serializeIncremental(
     cubes: all.cubes,
     meshes: all.meshes,
     animations: all.animations,
-    textures: serializeTextures(),
+    ...(!event && { textures: serializeTextures() }),
     deleted,
     centered_grid: centeredGrid(),
   };
@@ -499,6 +524,7 @@ function serializeAll(filter?: {
           bones.push({
             id,
             name: g.name,
+            visibility: g.visibility !== false,
             parent: parentBoneId,
             pivot: [...g.origin] as [number, number, number],
             rotation: [...g.rotation] as [number, number, number],
@@ -640,6 +666,8 @@ function serializeAll(filter?: {
 }
 
 export function serializeProject(): SnapshotResult {
+  const selected = typeof Animation === 'undefined' ? undefined
+    : (Animation as unknown as { selected?: _Animation }).selected;
   const all = serializeAll();
   if ('error' in all) return { ok: false, error: all.error };
   const binding = applier.getProjectInfo();
@@ -659,6 +687,11 @@ export function serializeProject(): SnapshotResult {
     animations: all.animations,
     textures: serializeTextures(),
     centered_grid: centeredGrid(),
+    active_animation_id: selected ? (applier.getAnimId(selected) ?? selected.uuid) : null,
+    playing_animation_ids: AnimationItem.all.filter(a => a.playing)
+      .map(a => applier.getAnimId(a) ?? a.uuid),
+    timeline_time: typeof Timeline !== 'undefined' ? Number(Timeline.time || 0) : 0,
+    molang_variables: String((Project as { variable_placeholders?: unknown })?.variable_placeholders ?? ''),
   };
   return { ok: true, payload };
 }

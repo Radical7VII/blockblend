@@ -194,7 +194,7 @@ def _mcblend_arm(scene):
     """场景里 blockblend mcblend 导入的 armature（动画载体）。"""
     managed = [o for o in (getattr(scene, "objects", ()) or ())
                if getattr(o, "type", None) == 'ARMATURE'
-               and o.get("blockblend_bb_bones")]
+               and o.get("blockblend_bb_bones") is not None]
     selected = getattr(scene, "blockblend_active_armature", None)
     if selected in managed:
         return selected
@@ -398,10 +398,18 @@ class BlockBlendPanel(bpy.types.Panel):
         else:
             row.operator("blockblend.start", text="开始同步", icon='PLAY')
 
+        controls = layout.column(align=True)
+        controls.prop(scene, "blockblend_bb_auto_sync")
+        controls.prop(scene, "blockblend_sync_camera")
+        addon = getattr(getattr(context, "preferences", None), "addons", {}).get(__package__)
+        if addon:
+            controls.prop(addon.preferences, "blockblend_live_pose")
+            controls.prop(addon.preferences, "blockblend_sync_selection")
+
         layout.label(text=f"模型：{arm.name}", icon='ARMATURE_DATA')
         managed = [o for o in (getattr(scene, "objects", ()) or ())
                    if getattr(o, "type", None) == 'ARMATURE'
-                   and o.get("blockblend_bb_bones")]
+                   and o.get("blockblend_bb_bones") is not None]
         if len(managed) > 1 and hasattr(scene, "blockblend_active_armature"):
             layout.prop(scene, "blockblend_active_armature", text="活动模型")
 
@@ -451,15 +459,25 @@ class BlockBlendPanel(bpy.types.Panel):
         if scene.blockblend_anim_warning:
             layout.label(text=scene.blockblend_anim_warning, icon='INFO')
 
-        _draw_anim_box(layout, scene)
+        from . import animlib
+        entry, action = animlib.current(arm)
+        summary = (f"{action.name} · {_LOOP_TEXTS[(entry or {}).get('loop', 'once')]}"
+                   if action is not None else "无活动动画")
+        layout.label(text=f"{summary} · 在动作编辑器编辑", icon='ACTION')
 
         obj = getattr(context, "object", None)
-        if (obj is not None and getattr(obj, "type", None) == 'MESH'
-                and obj.get("blockblend_bb") is not None):
-            box = layout.box()
-            box.label(text=f"方块：{obj.name}", icon='MESH_CUBE')
-            value = _cube_inflate_value(obj)
-            box.operator("blockblend.set_inflate", text=f"外扩：{value:g} 像素", icon='MOD_OFFSET')
+        meta = _cube_metadata(obj)
+        if meta is not None and meta.get("type") != "mesh":
+            layout.prop(obj, "blockblend_cube_inflate")
+
+        row = layout.row(align=True)
+        row.operator("blockblend.add_cube", icon='MESH_CUBE')
+        row.operator("blockblend.mirror_selected", icon='MOD_MIRROR')
+        prefs = _prefs()
+        if prefs is not None:
+            layout.prop(prefs, "blockblend_auto_pose_position")
+            layout.prop(prefs, "blockblend_live_pose")
+            layout.prop(prefs, "blockblend_sync_selection")
 
 
 class BlockBlendMorePanel(bpy.types.Panel):
@@ -481,13 +499,6 @@ class BlockBlendMorePanel(bpy.types.Panel):
             box.operator("blockblend.push", text="完整推送到 Blockbench", icon='EXPORT')
             box.operator("blockblend.anim_import", text="仅从 Blockbench 导入动画", icon='IMPORT')
             box.label(text="同一动画会更新本地内容", icon='INFO')
-            from . import animlib
-            arm = _mcblend_arm(scene)
-            current = animlib.current_action(arm)
-            row = box.row()
-            row.enabled = current is not None
-            op = row.operator("blockblend.anim_delete", text="删除当前同步动画", icon='TRASH')
-            op.anim_id = str(animlib._g(current, "blockblend_id") or "") if current is not None else ""
             box = layout.box()
             replace = bool(getattr(scene, "blockblend_replace_on_pull", False))
             box.operator("blockblend.pull",
@@ -606,7 +617,11 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
             self._job = GeometryImport(context.scene, geometry,
                                        with_armature=True,
                                        textures=payload.get("textures"),
-                                       animations=payload.get("animations"))
+                                       animations=payload.get("animations"),
+                                       active_animation_id=payload.get("active_animation_id"),
+                                       playing_animation_ids=payload.get("playing_animation_ids"),
+                                       timeline_time=payload.get("timeline_time"),
+                                       molang_variables=payload.get("molang_variables"))
         except Exception as e:
             _restore_staged_model(self._staged_old_model)
             self._staged_old_model = None
@@ -640,6 +655,8 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
                 watcher._suppress_next_sync = True
                 scene.blockblend_enabled = True
             watcher.ack_fingerprint(self._payload, force=True)
+            if hasattr(watcher, "update_live_subscription"):
+                watcher.update_live_subscription(scene, self._payload)
         except Exception:
             import traceback
             traceback.print_exc()
@@ -927,19 +944,6 @@ def _anim_registry(arm) -> list:
         return []
 
 
-def _anim_action(context, anim_id):
-    """按 id 找内容 action(注册表解析);找不到返回 None。"""
-    import bpy as _b
-    from . import animlib
-    arm = _mcblend_arm(context.scene)
-    if arm is None or not anim_id:
-        return None
-    e = animlib.entry_for_id(arm, anim_id)
-    if e is None:
-        return None
-    return animlib.entry_action(_b.data, e)
-
-
 def _sync_now_guarded(context):
     """非当前场景的手动推（删除动画后让增量 diff 产出 deleted）。"""
     from . import watcher
@@ -954,84 +958,129 @@ def _sync_now_guarded(context):
 _LOOP_TEXTS = {"once": "单次", "loop": "循环", "hold": "保持"}
 
 
-def _anim_list_index_get(scene):
+def _cube_metadata(obj):
+    return obj.get("blockblend_bb") if getattr(obj, "type", None) == 'MESH' else None
+
+
+class BLOCKBLEND_PT_object_cube(bpy.types.Panel):
+    bl_label = "BlockBlend"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'object'
+
+    @classmethod
+    def poll(cls, context):
+        return _cube_metadata(getattr(context, "object", None)) is not None
+
+    def draw(self, context):
+        obj = context.object
+        meta = _cube_metadata(obj)
+        if meta.get("type") == "mesh":
+            self.layout.prop(obj, "blockblend_mesh_shading")
+        else:
+            self.layout.prop(obj, "blockblend_cube_inflate")
+            self.layout.prop(obj, "blockblend_cube_mirror")
+
+
+class BLOCKBLEND_PT_bone_props(bpy.types.Panel):
+    bl_label = "BlockBlend 骨骼组"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'bone'
+
+    @classmethod
+    def poll(cls, context):
+        arm = getattr(context, "object", None)
+        return (getattr(context, "bone", None) is not None
+                and getattr(arm, "type", None) == 'ARMATURE'
+                and arm.get("blockblend_bb_bones") is not None)
+
+    def draw(self, context):
+        bone = context.bone
+        self.layout.prop(bone, "blockblend_group_hidden")
+        stored = context.object.get("blockblend_bb_bones", {}).get(bone.name, {})
+        for key, label in (("pivot", "Pivot (px)"), ("rotation", "Rotation (°)")):
+            value = stored.get(key)
+            if value is not None:
+                self.layout.label(text=f"{label}  " + ", ".join(map(str, value)))
+
+
+def _action_editor_mode(context):
+    return getattr(getattr(context, "space_data", None), "mode", None) == 'ACTION'
+
+
+def draw_action_header(self, context):
     from . import animlib
-    arm = _mcblend_arm(scene)
-    action = animlib.current_action(arm) if arm is not None else None
-    return bpy.data.actions.find(action.name) if action is not None else -1
-
-
-def _anim_list_index_set(scene, index):
-    from . import animlib, watcher
-    arm = _mcblend_arm(scene)
-    if arm is None or not 0 <= index < len(bpy.data.actions):
+    if not _action_editor_mode(context):
         return
-    action = bpy.data.actions[index]
-    for entry in _anim_registry(arm):
-        if animlib.entry_action(bpy.data, entry) == action:
-            if animlib.activate(scene, arm, entry["id"]):
-                if hasattr(watcher, "note_action_activated"):
-                    watcher.note_action_activated(scene, arm)
-                watcher._send_anim_active(str(entry["id"]))
-            return
-
-
-class BLOCKBLEND_UL_animations(bpy.types.UIList):
-    """Native list selection and double-click Action name editing."""
-
-    def filter_items(self, context, data, propname):
-        from . import animlib
-        arm = _mcblend_arm(context.scene)
-        entries = animlib.entries(arm) if arm is not None else []
-        order = {}
-        for index, entry in enumerate(entries):
-            action = animlib.entry_action(bpy.data, entry)
-            if action is not None:
-                order[action.as_pointer()] = index
-        actions = getattr(data, propname)
-        flags = [self.bitflag_filter_item if a.as_pointer() in order else 0
-                 for a in actions]
-        indices = sorted(range(len(actions)),
-                         key=lambda i: order.get(actions[i].as_pointer(), len(entries) + i))
-        neworder = [0] * len(actions)
-        for position, index in enumerate(indices):
-            neworder[index] = position
-        return flags, neworder
-
-    def draw_item(self, context, layout, data, item, icon,
-                  active_data, active_propname, index):
-        from . import animlib
-        arm = _mcblend_arm(context.scene)
-        # draw() 上下文禁止写 ID 属性，且每行重绘不能重复触发迁移；只读 entries()
-        entry = next((e for e in (animlib.entries(arm) if arm is not None else ())
-                      if animlib.entry_action(bpy.data, e) == item), None)
-        if entry is None:
-            return
-        row = layout.row(align=True)
-        row.prop(item, "name", text="", emboss=False, icon='ACTION')
-        lp = entry.get("loop") or "once"
-        op = row.operator("blockblend.anim_loop", text=_LOOP_TEXTS.get(lp, lp))
-        op.anim_id = entry["id"]
-
-
-def _draw_anim_box(layout, scene):
-    from . import animlib
-    arm = _mcblend_arm(scene)
-    box = layout.box()
-    box.label(text="动画", icon='ACTION')
+    arm = _mcblend_arm(context.scene)
     if arm is None:
-        box.label(text="无 blockblend armature（先导入模型）", icon='INFO')
         return
-    entries = animlib.entries(arm)
-    if entries:
-        box.template_list("BLOCKBLEND_UL_animations", "", bpy.data, "actions",
-                          scene, "blockblend_anim_list_index",
-                          rows=min(8, max(2, len(entries))), sort_lock=True)
-    else:
-        box.label(text="暂无动画，请在动作编辑器中新建", icon='INFO')
-    box.label(text="双击动画名称可重命名", icon='INFO')
-    box.label(text="新建、复制：使用动作编辑器", icon='ACTION')
-    box.label(text="确认后自动同步到 Blockbench", icon='INFO')
+    entry, _ = animlib.current(arm)
+    if entry is not None:
+        row = self.layout.row(align=True)
+        row.operator("blockblend.anim_loop", text=_LOOP_TEXTS[entry["loop"]]).anim_id = entry["id"]
+        row.operator("blockblend.anim_delete", text="", icon='TRASH').anim_id = entry["id"]
+
+
+class BlockBlendActionRangeOperator(bpy.types.Operator):
+    bl_idname = "blockblend.anim_range"
+    bl_label = "从场景对齐动作范围"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from . import animlib, props
+        scene = context.scene
+        arm = _mcblend_arm(scene)
+        action = animlib.current_action(arm)
+        if action is None:
+            return {'CANCELLED'}
+        action.use_frame_range = True
+        # Blender clamps each endpoint against the other.
+        action.frame_start = min(action.frame_end, scene.frame_start)
+        action.frame_end = scene.frame_end
+        action.frame_start = scene.frame_start
+        animlib.reconcile_native_actions(bpy.data, arm, scene)
+        props.request_sync(scene, animation=True)
+        return {'FINISHED'}
+
+
+def _draw_action_panel(layout, context):
+    from . import animlib, molang_ui, props
+    scene = context.scene
+    entry, action = animlib.current(_mcblend_arm(scene))
+    row = layout.row(align=True)
+    row.operator("blockblend.anim_new", text="", icon='ADD')
+    if entry is None:
+        layout.label(text="请选择同步动作", icon='INFO')
+        return
+    for op, icon in (("anim_dup", 'DUPLICATE'), ("anim_rename", 'GREASEPENCIL'),
+                     ("anim_delete", 'TRASH')):
+        row.operator(f"blockblend.{op}", text="", icon=icon).anim_id = entry["id"]
+    layout.prop(scene, "blockblend_anim_loop", expand=True)
+    layout.prop(action, "use_frame_range", text="手动动作范围")
+    if action.use_frame_range:
+        row = layout.row(align=True)
+        row.prop(action, "frame_start", text="开始")
+        row.prop(action, "frame_end", text="结束")
+    layout.operator("blockblend.anim_range", icon='PREVIEW_RANGE')
+    for field in props._ANIM_MOLANG_PROPS:
+        layout.prop(scene, f"blockblend_anim_{field}")
+    molang_ui.draw_keyframe_controls(layout.box(), context)
+
+
+class BLOCKBLEND_PT_action_editor(bpy.types.Panel):
+    bl_label = "BlockBlend 动画"
+    bl_space_type = 'DOPESHEET_EDITOR'
+    bl_region_type = 'UI'
+    bl_category = "Action"
+
+    @classmethod
+    def poll(cls, context):
+        return _action_editor_mode(context) and _mcblend_arm(context.scene) is not None
+
+    def draw(self, context):
+        _draw_action_panel(self.layout, context)
 
 
 class BlockBlendAnimUseOperator(bpy.types.Operator):
@@ -1101,6 +1150,7 @@ class BlockBlendAnimNewOperator(bpy.types.Operator):
             self.report({'ERROR'}, "无 blockblend armature")
             return {'CANCELLED'}
         _anim_registry(arm)  # 确保注册表存在(含旧动作迁移)
+        arm.animation_data_create()
         e = animlib.add_entry(_b.data, arm, name="Animation")
         if not animlib.activate(context.scene, arm, e["id"]):
             self.report({'ERROR'}, "新建动画激活失败")
@@ -1283,7 +1333,202 @@ class BlockBlendAnimImportOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
-_classes = (BLOCKBLEND_UL_animations, BlockBlendStartOperator, BlockBlendStopOperator,
+def _selected_model_bone(context, arm, bones):
+    if getattr(context, "object", None) != arm:
+        return None
+    active = getattr(bones, "active", None)
+    if arm.mode == 'EDIT':
+        return active if getattr(active, "select", False) else None
+    if arm.mode == 'POSE':
+        pose_bone = getattr(context, "active_pose_bone", None)
+        if pose_bone is not None:
+            return bones.get(pose_bone.name)
+    if active is not None and (getattr(active, "select", False)
+                               or getattr(arm.pose.bones.get(active.name), "select", False)):
+        return active
+    return None
+
+
+def _bone_pivots(arm, centered):
+    from .serialize_mc import _as_dict, _collect_bone_rest
+    metadata = _as_dict(arm.get("blockblend_bb_bones")) or {}
+    return _collect_bone_rest(arm, metadata, centered)[2]
+
+
+class BlockBlendAddCubeOperator(bpy.types.Operator):
+    bl_idname = "blockblend.add_cube"
+    bl_label = "BlockBlend 方块"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    size_x: bpy.props.FloatProperty(name="X (px)", default=4.0, min=0.001)
+    size_y: bpy.props.FloatProperty(name="Y (px)", default=4.0, min=0.001)
+    size_z: bpy.props.FloatProperty(name="Z (px)", default=4.0, min=0.001)
+    name: bpy.props.StringProperty(name="名称", default="cube")
+
+    @classmethod
+    def poll(cls, context):
+        return _mcblend_arm(context.scene) is not None
+
+    def execute(self, context):
+        from . import jsonimport, modeling, props, serialize_mc
+        arm = _mcblend_arm(context.scene)
+        if arm is None:
+            return {'CANCELLED'}
+        size = (self.size_x, self.size_y, self.size_z)
+        # Managed geometry uses the same Minecraft scale as import and export.
+        scale = jsonimport.MINECRAFT_SCALE_FACTOR
+        try:
+            vertices, faces = modeling.pixel_box(size, scale)
+        except ValueError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        bones = serialize_mc._bones_of(arm)
+        selected = _selected_model_bone(context, arm, bones)
+        target = selected if selected is not None else next(
+            (b for b in bones if b.parent is None), next(iter(bones), None))
+        if target is None:
+            self.report({'ERROR'}, "模型没有可绑定的骨骼")
+            return {'CANCELLED'}
+        centered = bool(arm.get("blockblend_centered_grid", True))
+        pivot = _bone_pivots(arm, centered).get(target.name)
+        if pivot is None:
+            pivot = serialize_mc._pivot_from_bl(serialize_mc._head(target), centered)
+        offset = (0.0, 0.0, 0.0) if selected is not None else coord.to_bl_vec(
+            [-v for v in pivot], scale)
+        tail = serialize_mc.bone_tail_offset(arm, target.name)
+
+        mesh = bpy.data.meshes.new(self.name)
+        mesh.from_pydata(vertices, [], faces)
+        mesh.update()
+        layer = mesh.uv_layers.new(name="UVMap")
+        tex_size = (16, 16)
+        jsonimport._apply_bb_cube_uv(
+            mesh, jsonimport._bb_default_uv_for(size, fractional=True), layer, *tex_size)
+        obj = bpy.data.objects.new(self.name, mesh)
+        context.collection.objects.link(obj)
+        obj.parent = arm
+        obj.parent_type = 'BONE'
+        obj.parent_bone = target.name
+        obj.rotation_mode = 'XZY'
+        obj.location = (offset[0], offset[1] - tail, offset[2])
+        obj.matrix_parent_inverse.identity()
+        modeling.assign_cube_id(obj, {
+            "size": list(size), "mirror": False, "inflate": 0.0,
+            "uv_convention": "blockbench", "texture_size": list(tex_size),
+        })
+        serialize_mc.sync_group_visibility(arm, context.scene.objects)
+        if context.mode == 'OBJECT' and not obj.hide_get():
+            for old in context.selected_objects:
+                old.select_set(False)
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+        props.request_sync(context.scene)
+        return {'FINISHED'}
+
+
+def _mirror_cube(context, source, arm, pivots, plane_x):
+    from mathutils import Matrix
+    from . import modeling, serialize_mc
+    from .jsonimport import MINECRAFT_SCALE_FACTOR
+
+    mesh = source.data.copy()
+    for vertex in mesh.vertices:
+        vertex.co = modeling.reflected_x(vertex.co)
+    mesh.flip_normals()
+    mesh.update()
+
+    obj = source.copy()
+    obj.data = mesh
+    obj.name = modeling.mirrored_name(source.name)
+    context.collection.objects.link(obj)
+    meta = serialize_mc._as_dict(source["blockblend_bb"])
+    meta["mirror"] = not meta.get("mirror", False)
+    # Reflected face loops carry their UVs. Keep the per-face metadata on those faces.
+    for key in ("uv", "uv_faces"):
+        if isinstance(meta.get(key), dict):
+            faces = meta[key]
+            meta[key] = {{"east": "west", "west": "east"}.get(side, side): val
+                         for side, val in faces.items()}
+    modeling.assign_cube_id(obj, meta)
+
+    if source.parent == arm and source.parent_type == 'BONE':
+        source_bone = source.parent_bone
+        other = modeling.mirrored_name(source_bone)
+        target_bone = other if other in pivots else source_bone
+        obj.parent_bone = target_bone
+        old_tail = serialize_mc.bone_tail_offset(arm, source_bone)
+        new_tail = serialize_mc.bone_tail_offset(arm, target_bone)
+        source_pivot = pivots.get(source_bone, (0.0, 0.0, 0.0))
+        target_pivot = pivots.get(target_bone, source_pivot)
+        pivot_delta = (2 * plane_x - source_pivot[0] - target_pivot[0],
+                       source_pivot[1] - target_pivot[1],
+                       source_pivot[2] - target_pivot[2])
+        translation = coord.to_bl_vec(pivot_delta, MINECRAFT_SCALE_FACTOR)
+    else:
+        old_tail = new_tail = 0.0
+        translation = coord.to_bl_vec((2 * plane_x, 0.0, 0.0), MINECRAFT_SCALE_FACTOR)
+        # Unparented cubes also serialize in armature space.
+        obj.parent = arm
+        obj.parent_type = 'OBJECT'
+
+    euler = (source.rotation_euler if source.rotation_mode == 'XZY'
+             else source.matrix_basis.to_quaternion().to_euler('XZY'))
+    obj.rotation_mode = 'XZY'
+    obj.rotation_euler = modeling.reflected_rotation(euler)
+    reflection = Matrix.Diagonal((-1.0, 1.0, 1.0, 1.0))
+    if source.parent is None:
+        parent_inverse = arm.matrix_world.inverted_safe()
+    else:
+        parent_inverse = source.matrix_parent_inverse
+    shift = (translation[0], translation[1] + old_tail - new_tail, translation[2])
+    loc = modeling.reflected_x(source.location)
+    if parent_inverse.is_identity:
+        obj.location = tuple(a + b for a, b in zip(loc, shift))
+        obj.matrix_parent_inverse.identity()
+    else:
+        obj.location = loc
+        obj.matrix_parent_inverse = Matrix.Translation(shift) @ reflection @ parent_inverse @ reflection
+    return obj
+
+
+class BlockBlendMirrorSelectedOperator(bpy.types.Operator):
+    bl_idname = "blockblend.mirror_selected"
+    bl_label = "X 镜像复制"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return getattr(context, "mode", None) == 'OBJECT' and _mcblend_arm(context.scene) is not None
+
+    def execute(self, context):
+        from . import props, serialize_mc
+        arm = _mcblend_arm(context.scene)
+        if arm is None:
+            return {'CANCELLED'}
+        sources = [obj for obj in context.selected_objects
+                   if _cube_metadata(obj) is not None and _cube_metadata(obj).get("type") != "mesh"
+                   and (obj.parent is None or obj.parent == arm)]
+        if not sources:
+            self.report({'WARNING'}, "请选择当前模型的方块")
+            return {'CANCELLED'}
+        centered = bool(arm.get("blockblend_centered_grid", True))
+        pivots = _bone_pivots(arm, centered)
+        copies = [_mirror_cube(context, obj, arm, pivots, 0.0 if centered else 8.0)
+                  for obj in sources]
+        for obj in sources:
+            obj.select_set(False)
+        serialize_mc.sync_group_visibility(arm, context.scene.objects)
+        visible = [obj for obj in copies if not obj.hide_get()]
+        for obj in visible:
+            obj.select_set(True)
+        if visible:
+            context.view_layer.objects.active = visible[-1]
+        serialize_mc.clear_size_cache()
+        props.request_sync(context.scene)
+        return {'FINISHED'}
+
+
+_classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendClearErrorOperator,
             BlockBlendPullOperator, BlockBlendPushOperator,
             BlockBlendImportJsonOperator, BlockBlendExportGeometryOperator,
@@ -1293,7 +1538,10 @@ _classes = (BLOCKBLEND_UL_animations, BlockBlendStartOperator, BlockBlendStopOpe
             BlockBlendAnimNewOperator, BlockBlendAnimDupOperator,
             BlockBlendAnimRenameOperator, BlockBlendAnimDeleteOperator,
             BlockBlendAnimImportOperator,
-            BlockBlendPanel, BlockBlendMorePanel)
+            BlockBlendPanel, BlockBlendMorePanel,
+            BLOCKBLEND_PT_action_editor, BLOCKBLEND_PT_object_cube, BLOCKBLEND_PT_bone_props,
+            BlockBlendActionRangeOperator, BlockBlendAddCubeOperator,
+            BlockBlendMirrorSelectedOperator)
 
 
 def menu_func_import(self, context):
@@ -1308,25 +1556,33 @@ def menu_func_import(self, context):
         icon='FILE_FOLDER')
 
 
+def menu_func_add_cube(self, context):
+    if _mcblend_arm(context.scene) is not None:
+        self.layout.operator("blockblend.add_cube", text="BlockBlend 方块", icon='MESH_CUBE')
+
+
+_UI_CALLBACKS = (
+    ("TOPBAR_MT_file_import", menu_func_import),
+    ("DOPESHEET_HT_header", draw_action_header),
+    ("VIEW3D_MT_mesh_add", menu_func_add_cube),
+)
+
+
 def register():
-    bpy.types.Scene.blockblend_anim_list_index = bpy.props.IntProperty(
-        get=_anim_list_index_get, set=_anim_list_index_set,
-        options={'SKIP_SAVE'})
     for c in _classes:
         bpy.utils.register_class(c)
-    # File > Import 菜单挂载。Blender 对同一回调重复 append 不判重，依赖
-    # register/unregister 配对（addon 启用/禁用/重载都成对调用）。
-    bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
+    for name, callback in _UI_CALLBACKS:
+        owner = getattr(bpy.types, name, None)
+        if owner is not None:
+            owner.append(callback)
 
 
 def unregister():
-    if hasattr(bpy.types.Scene, "blockblend_anim_list_index"):
-        del bpy.types.Scene.blockblend_anim_list_index
-    try:
-        bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
-    except (ValueError, AttributeError):
-        # 未挂载过（异常禁用路径）/ 环境无该菜单类型：忽略
-        pass
+    for name, callback in reversed(_UI_CALLBACKS):
+        try:
+            getattr(bpy.types, name).remove(callback)
+        except (ValueError, AttributeError, RuntimeError):
+            pass
     for c in reversed(_classes):
         try:
             bpy.utils.unregister_class(c)

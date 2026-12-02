@@ -5,8 +5,8 @@ type Animation = _Animation;
 /// <reference types="blockbench-types" />
 import type {
   SyncPayload, BonePayload, CubePayload, PolyMeshPayload, AnimationPayload,
-  KeyframePayload, Diff, PosePayload, PoseBone, SyncResult, ControlResult,
-  HealthResponse, ProjectBindingMeta,
+  KeyframePayload, Diff, PosePayload, PoseBone, SyncResult, ControlResult, StateResponse, SelectionPayload,
+  HealthResponse, ProjectBindingMeta, CameraPayload,
 } from './types.ts';
 import { computeDiff } from './diff.ts';
 import { dbg, fmt, maxCubes } from './log.ts';
@@ -93,24 +93,165 @@ class Applier {
   // 重启后首次拉取也必须能恢复绑定,故不依赖 scene 上下文,按 node.uuid 全表查。
   private persisted: IdMap | null = null;
 
-  // 外部 pose 预览（2026-08-23，BL Pose Mode 操作同步）：纯预览不写
-  // keyframe。
   private externalPose: Map<Group, PoseBone> | null = null;
 
-  // 停用：render_frame overlay 在 Animator.preview 之后把 mesh 写成
-  // rest/静态 pose，BB 播放关键帧无动作（2026-08-26 用户实测）。
   applyExternalPose(): void {
-    return;
+    if (!this.externalPose?.size) return;
+    if (typeof Modes === 'undefined' || !Modes.animate || (typeof Timeline !== 'undefined' && Timeline.playing)
+        || this.activeProjectKey !== (this.currentProjectId() ?? '__default__')) {
+      this.clearExternalPose();
+      return;
+    }
+    for (const [group, pose] of this.externalPose) {
+      const mesh = group.mesh;
+      if (!mesh) continue;
+      const rotation = mesh.fix_rotation;
+      const position = mesh.fix_position;
+      const radians = Math.PI / 180;
+      mesh.rotation.set(
+        (rotation?.x ?? 0) + pose.rotation[0] * radians,
+        (rotation?.y ?? 0) + pose.rotation[1] * radians,
+        (rotation?.z ?? 0) + pose.rotation[2] * radians,
+      );
+      mesh.position.set(
+        (position?.x ?? 0) + pose.position[0],
+        (position?.y ?? 0) + pose.position[1],
+        (position?.z ?? 0) + pose.position[2],
+      );
+      mesh.scale.set(...pose.scale);
+      mesh.updateMatrixWorld?.(true);
+    }
   }
 
   clearExternalPose(): void {
+    if (!this.externalPose) return;
     this.externalPose = null;
+    if (typeof Animator !== 'undefined' && typeof Modes !== 'undefined'
+        && Modes.animate && (typeof Timeline === 'undefined' || !Timeline.playing)) Animator.preview?.();
   }
 
-  // 动画不同步实时位移：/pose 不 overlay、不写 kf。
-  applyPose(_pose: PosePayload): ControlResult {
-    this.externalPose = null;
+  applyPose(pose: PosePayload): ControlResult {
+    const mismatch = this.checkTargetProject(pose.target_project_id);
+    if (mismatch) return mismatch;
+    if (typeof Modes === 'undefined' || !Modes.animate
+        || (typeof Timeline !== 'undefined' && Timeline.playing)) {
+      this.clearExternalPose();
+      return { ok: true };
+    }
+    const resolved = new Map<Group, PoseBone>();
+    if (!pose.clear && Object.keys(pose.bones).length) {
+      const groups = this.indexUuidBones();
+      for (const [id, transform] of Object.entries(pose.bones)) {
+        const group = this.resolveBone(id, groups);
+        if (group) resolved.set(group, transform);
+      }
+    }
+    this.externalPose = resolved.size ? resolved : null;
+    this.applyTimeline(pose.time, undefined, true);
+    this.applyExternalPose();
     return { ok: true };
+  }
+
+  applyTimeline(time: number, _playing?: boolean, preservePose = false): ControlResult {
+    if (typeof Timeline !== 'undefined' && !Timeline.playing) {
+      if (!preservePose) this.externalPose = null;
+      Timeline.setTime(time);
+      if (typeof Animator !== 'undefined') Animator.preview?.();
+    }
+    return { ok: true };
+  }
+
+  applySelection(selection: SelectionPayload): ControlResult {
+    const groups = this.indexUuidBones();
+    const cubes = this.indexUuidCubes();
+    const meshes = this.indexUuidMeshes();
+    const selectedGroups = new Set((selection.bones ?? []).map(id => this.resolveBone(id, groups)));
+    const selectedElements = new Set([
+      ...(selection.cubes ?? []).map(id => this.resolveCube(id, cubes)),
+      ...(selection.meshes ?? []).map(id => this.resolveMesh(id, meshes)),
+    ]);
+    const elements = typeof Outliner === 'undefined' ? undefined : Outliner.selected;
+    if (elements) {
+      for (const old of elements) old.selected = false;
+      elements.length = 0;
+    }
+    const groupSelection = typeof Group === 'undefined' ? undefined : Group.multi_selected ?? Group.selected;
+    if (Array.isArray(groupSelection)) groupSelection.length = 0;
+    for (const group of groups.values()) {
+      group.selected = selectedGroups.has(group);
+      if (group.selected) {
+        groupSelection?.push(group);
+        group.openUp?.();
+      }
+    }
+    for (const node of [...cubes.values(), ...meshes.values()]) {
+      node.selected = selectedElements.has(node);
+      if (node.selected) {
+        elements?.push(node);
+        if (node.parent !== 'root') node.parent?.openUp?.();
+      }
+    }
+    if (typeof updateSelection === 'function') updateSelection();
+    (globalThis as any).Transformer?.updateSelection?.();
+    return { ok: true };
+  }
+
+  advanceRevision(): ProjectBindingMeta {
+    this.getProjectInfo();
+    this.revision++;
+    return this.getProjectInfo();
+  }
+
+  getCameraSnapshot(): CameraPayload | null {
+    const preview = typeof Preview !== 'undefined' ? Preview.selected : undefined;
+    if (!preview?.camera || !preview.controls?.target) return null;
+    const { position } = preview.camera;
+    const { target } = preview.controls;
+    return {
+      position: [position.x, position.y, position.z],
+      target: [target.x, target.y, target.z],
+      ortho: preview.isOrtho,
+      zoom: preview.camOrtho?.zoom,
+      fov: preview.camPers?.fov,
+    };
+  }
+
+  applyCamera(cam: CameraPayload): ControlResult {
+    const mismatch = this.checkTargetProject(cam.target_project_id);
+    if (mismatch) return mismatch;
+    const preview = typeof Preview !== 'undefined' ? Preview.selected : undefined;
+    if (!preview?.camera || !preview.controls?.target) return { ok: false, error: 'Preview unavailable' };
+    if (preview.isOrtho !== cam.ortho) preview.setProjectionMode(cam.ortho);
+    preview.camera.position.set(...cam.position);
+    preview.controls.target.set(...cam.target);
+    if (cam.zoom !== undefined) preview.camOrtho.zoom = cam.zoom;
+    if (cam.fov !== undefined) preview.camPers.fov = cam.fov;
+    preview.camOrtho.updateProjectionMatrix();
+    preview.camPers.updateProjectionMatrix();
+    preview.controls.update();
+    return { ok: true };
+  }
+
+  getStateSnapshot(eventSeq = 0): StateResponse {
+    const info = this.getProjectInfo();
+    const animation = typeof Animation === 'undefined' ? null : Animation.selected;
+    const elements = typeof Outliner === 'undefined' ? [] : Outliner.selected ?? [];
+    const groups = typeof Group === 'undefined' ? [] : Group.multi_selected ?? Group.selected ?? [];
+    return {
+      ...info,
+      mode: typeof Modes !== 'undefined' && Modes.animate ? 'animate' : 'edit',
+      active_animation_id: animation ? this.getAnimId(animation) ?? animation.uuid : null,
+      playing_animation_ids: (typeof AnimationItem === 'undefined' ? [] : AnimationItem.all)
+        .filter(a => a.playing).map(a => this.getAnimId(a as Animation) ?? a.uuid),
+      timeline_time: typeof Timeline === 'undefined' ? 0 : Number(Timeline.time || 0),
+      molang_variables: typeof Project === 'undefined' ? '' : String(Project?.variable_placeholders ?? ''),
+      selection: {
+        bones: groups.map(g => this.getBoneId(g) ?? g.uuid).sort(),
+        cubes: elements.filter(e => e.type === 'cube').map(e => this.getCubeId(e as Cube) ?? e.uuid).sort(),
+        meshes: elements.filter(e => e.type === 'mesh').map(e => this.getMeshId(e as Mesh) ?? e.uuid).sort(),
+      },
+      event_seq: eventSeq,
+    };
   }
 
   // 反向同步反查映射:BB 对象 → Blender 上次推送的 payload id(snapshot 序列化用)
@@ -193,6 +334,7 @@ class Applier {
       this.revision = 0;
       this.recentRequests = new Map();
     }
+    this.externalPose = null;
     this.activeProjectKey = key;
   }
 
@@ -520,6 +662,7 @@ class Applier {
     if (payload.request_id && this.recentRequests.has(payload.request_id)) {
       const cached = this.recentRequests.get(payload.request_id)!;
       dbg(`[BL→BB] 命中幂等请求缓存 request_id=${payload.request_id} rev=${cached.revision}`);
+      this.clearExternalPose();
       return { ...cached, duplicate: true };
     }
 
@@ -580,6 +723,7 @@ class Applier {
 
     // 完全无变化（幂等重放全量包 / 空增量）：不记空 Undo 步、不重建 Canvas。
     if (totalDiffOps === 0 && !(diff.sceneChanged && payload.deleted === undefined)) {
+      this.clearExternalPose();
       const noopResult: SyncResult = {
         ok: true,
         applied: { bones: 0, cubes: 0, meshes: 0, animations: 0 },
@@ -633,6 +777,7 @@ class Applier {
       }
       // Include newly created elements, groups and animations in the redo snapshot as well.
       Undo.finishEdit('BlockBlend sync', buildUndoAspects());
+      const hadExternalPose = this.externalPose !== null;
       this.externalPose = null;
 
       // 渲染刷新：
@@ -685,7 +830,7 @@ class Applier {
       const animate = (typeof Animator !== 'undefined' && Animator.open)
         || (typeof Modes !== 'undefined' && Modes && typeof Modes === 'object'
           && 'animate' in Modes && Boolean(Modes.animate));
-      if ((hasAnimPayload || hasAnimDelete || animsMutated > 0 || (geomMutated > 0 && animate))
+      if ((hadExternalPose || hasAnimPayload || hasAnimDelete || animsMutated > 0 || (geomMutated > 0 && animate))
         && animate && typeof Animator !== 'undefined') {
         if (typeof Animator.preview === 'function') {
           Animator.preview();
@@ -965,12 +1110,14 @@ class Applier {
     let reused = 0, created = 0;
     for (const b of ordered) {
       if (b.id === ROOT_ID) continue;
+      const visible = b.visibility !== false;
       let g = this.resolveBone(b.id, uuidBones);
       if (!g) {
         created++;
         mutated++;
         g = new Group({
           name: b.name,
+          visibility: visible,
           origin: [...b.pivot] as [number, number, number],
           rotation: [...b.rotation] as [number, number, number],
         });
@@ -985,6 +1132,7 @@ class Applier {
         const want = b.parent ? this.resolveBone(b.parent, uuidBones) : this.rootGroup();
         const target = want ?? 'root';
         const changed = g.name !== b.name
+          || (g.visibility !== false) !== visible
           || !vec3Equal(g.origin, b.pivot)
           || !vec3Equal(g.rotation, b.rotation)
           || g.parent !== target;
@@ -1003,6 +1151,7 @@ class Applier {
           }
           // 无条件校正挂载（同 updateCube）：换父必须重挂，否则 BB 端
           // Group 留在旧父下，位置+层级都错。
+          g.visibility = visible;
           if (g.parent !== target) g.addTo(target, 0);
           mutated++;
         }
@@ -1420,9 +1569,8 @@ class Applier {
     return parts.join(';');
   }
 }
-// 不再挂 render_frame overlay（会盖住 Animator.preview 的关键帧播放）。
 export function installPosePreviewHook(): { delete(): void } | null {
-  return { delete() { /* overlay 已停用 */ } };
+  return Blockbench.on('render_frame', () => applier.applyExternalPose());
 }
 
 export const applier = new Applier();

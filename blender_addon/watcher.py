@@ -5,6 +5,8 @@
 错误详情写入 scene.blockblend_last_error，供面板展示。
 """
 import bpy
+import math
+import queue
 import threading
 import time
 import traceback
@@ -13,7 +15,7 @@ from datetime import datetime
 from typing import Dict
 from .serializer import to_incremental, _cube_visible
 from .client import SyncClient, next_retry_delay
-from .coord import payload_fingerprint
+from .coord import effective_fps, frame_to_time, payload_fingerprint
 from . import debuglog
 
 _timer = None
@@ -45,6 +47,7 @@ _last_active_action_binding: tuple | None = None
 # 是否有发送线程在途（主线程读写；子线程不碰）。全量快照幂等，
 # 在途时跳过新发送不会丢数据：期间变更置 _dirty 后由 depsgraph 重新注册 timer 补发
 _sending = False
+_send_result_timer = None
 # 方向感知（双向同步）：BL 端最后确认的序列化指纹（ack 基线）。
 # watcher 序列化后对比：相同 = 内容与 BB 最后推来的一致（回声/幂等）→ 不推；
 # 不同 = BL 侧真实编辑 → 推。receiver apply 成功后调用 ack_fingerprint()
@@ -100,10 +103,11 @@ _last_vis_sig: tuple = ()
 # 切回 Object/其它 → BB 编辑模式（edit）。模式变化不产生 depsgraph 更新
 #（无数据变更），只能靠常驻轻量轮询补盲区（与可见性轮询同构）。enabled 时
 # 每 _MODE_POLL_INTERVAL 秒对比一次 bpy.context.mode，变化 → 后台 POST /mode
-# （fire-and-forget：控制消息可丢失，下次变化重发）。enabled=False 空转。
+# （fire-and-forget：控制消息可丢失，下次变化重发）。本地预览独立更新。
 _MODE_POLL_INTERVAL = 0.25
 _mode_timer = None
 _last_mode: str | None = None
+_last_preview_binding = None
 # 动画脏标记(2026-08-16)：True = 动画输出可能变了，serialize 必须重算动画
 # 指纹(_anim_fingerprint 遍历 fcurve)；False = 动画一定没变，serializer 懒算
 # 直接复用缓存。仅当 depsgraph 含 Action 事件(增删/编辑 keyframe)或播放范围
@@ -195,6 +199,37 @@ def ack_fingerprint(payload: Dict | None = None, force: bool = False) -> None:
         _last_acked_fp = payload_fingerprint(p)
         _, _sent_fps = to_incremental(p, None)
         _sent_fps_scene_id = p.get("scene_id")
+
+
+def note_model_applied(scene, before):
+    """Merge only the Blender fingerprints changed by a remote apply."""
+    global _apply_epoch, _last_acked_fp, _sent_fps, _sent_fps_scene_id
+    global _anim_dirty, _last_vis_sig, _last_obj_set_sig, _last_kf_sig
+    _apply_epoch += 1
+    _anim_dirty = True
+    after = _serialize(scene)
+    if after is None:
+        raise RuntimeError("无法建立增量确认基线")
+    _, old = to_incremental(before, None) if before else ({}, {})
+    _, current = to_incremental(after, None)
+    merged = dict(_sent_fps if _sent_fps_scene_id == after["scene_id"]
+                  and _sent_fps is not None else old)
+    for key in old.keys() - current.keys():
+        merged.pop(key, None)
+    for key, fp in current.items():
+        if old.get(key) != fp:
+            merged[key] = fp
+    _sent_fps, _sent_fps_scene_id = merged, after["scene_id"]
+    if merged == current:
+        _last_acked_fp = payload_fingerprint(after)
+    else:
+        _last_acked_fp = None
+        _mark_dirty()
+    _last_vis_sig = _visibility_sig(scene)
+    _last_obj_set_sig = _scene_obj_set_sig(scene)
+    _last_kf_sig = _keyframe_sig(scene)
+    note_action_activated(scene, _active_managed_arm(scene))
+    _reset_live_pose(scene, send_clear=False)
 
 
 def _scene_str(scene, attr: str) -> str:
@@ -695,18 +730,44 @@ def resume() -> None:
 # BL Pose Mode 移动骨骼（**不插帧**）→ POST /pose → BB 动画模式纯预览
 # 当前帧姿势（不落 keyframe）。与动画同步（F3，插帧后 keyframe）互补：
 # 插帧走 /sync 的 fcurve 采样；不插帧的摆动走本通道。
-_POSE_DEBOUNCE_MS = 50
+_LIVE_INTERVAL = 1 / 30
 _pose_timer = None
 _pose_dirty = False
-# 帧变化同步（2026-08-24）：拖时间轴/播放（frame_set 不触发 depsgraph）→
-# frame_change_post 节流同步当前帧姿态。节流而非防抖：播放中每帧触发，
-# 防抖会等播放结束才发（播放中不跟随）。50ms 与 _POSE_DEBOUNCE_MS 一致。
-_FRAME_POSE_MIN_INTERVAL = 0.05
-_last_frame_pose_time = 0.0
-# 上次发送的 pose 预览内容指纹（2026-08-23 空场景刷屏修复）：静止/无内容时
-# depsgraph ARMATURE 事件持续触发，序列化结果每次相同——内容指纹不变就不
-# 重发（与主同步 _last_acked_fp 回声判定同构）。stop/unregister 时清零。
-_last_pose_fp: str | None = None
+_pose_baseline = None
+_last_pose_modal = None
+_last_pose_fp = None
+_last_timeline_sent = None
+_last_timeline_at = float("-inf")
+_timeline_echo_until = 0.0
+_last_selection_sent = None
+
+
+def _live_preference(name):
+    return getattr(_prefs(), name, True)
+
+
+def _rna_key(value):
+    pointer = getattr(value, "as_pointer", None)
+    return pointer() if callable(pointer) else id(value)
+
+
+def live_scene_key(scene):
+    return (_rna_key(scene), _scene_str(scene, "blockblend_target_project_id"))
+
+
+def update_live_subscription(scene, snapshot=None):
+    from . import events
+    if (scene is not None and getattr(scene, "blockblend_enabled", False)
+            and live_scene_key(scene)[1]):
+        cursor = (snapshot or {}).get("event_seq")
+        session = (snapshot or {}).get("session_id")
+        checkpoint = (session, cursor) if session and isinstance(cursor, int) else None
+        if checkpoint is None:
+            events.start(_port(), live_scene_key(scene))
+        else:
+            events.start(_port(), live_scene_key(scene), checkpoint)
+    else:
+        events.stop()
 
 
 def _is_pose_event(depsgraph) -> bool:
@@ -733,124 +794,304 @@ def _is_pose_event(depsgraph) -> bool:
 
 
 def _mark_pose_dirty() -> None:
-    """pose 变化 → 重置 50ms 防抖（操作完成粒度，同几何）。"""
     global _pose_timer, _pose_dirty
     _pose_dirty = True
-    if _pose_timer is not None:
-        try:
-            bpy.app.timers.unregister(_pose_timer)
-        except ValueError:
-            pass
-    _pose_timer = _register_timer(
-        _on_pose_timer, first_interval=_POSE_DEBOUNCE_MS / 1000.0)
+    if _pose_timer is None:
+        _pose_timer = _register_timer(_on_pose_timer, first_interval=_LIVE_INTERVAL)
 
 
-# pose 发送改为常驻 worker + 最新值合并（2026-08-23 BL 稳定性）：
-# 原实现每次发送 spawn 一个 daemon 线程——高频操作（连续拖骨）下线程堆积，
-# BB 响应慢时（POST 超时 3s）线程数无界增长。现在单一 daemon worker：主
-# 线程只入队最新 pose（在途时覆盖 pending，状态流丢中间帧语义正确），
-# worker 串行发送。stop/unregister 停 worker、清 pending。
 _pose_cond = threading.Condition()
-_pose_pending: dict | None = None
+_pose_pending = None
+_live_controls = {}
 _pose_stop = False
-_pose_worker: threading.Thread | None = None
+_pose_worker = None
+_pose_worker_generation = 0
 
 
 def _ensure_pose_worker() -> None:
-    """确保 pose worker 存活（首次入队时懒启动；stop 后重启自动换新）。"""
     global _pose_worker, _pose_stop
-    _pose_stop = False
     if _pose_worker is not None and _pose_worker.is_alive():
         return
-    _pose_worker = threading.Thread(target=_pose_worker_loop, daemon=True)
+    _pose_stop = False
+    _pose_worker = threading.Thread(
+        target=_pose_worker_loop, args=(_port(), _pose_worker_generation), daemon=True)
     _pose_worker.start()
 
 
 def _queue_pose(pose: dict) -> None:
-    """入队最新 pose（主线程调用）；worker 在途时覆盖为最新（丢中间帧）。"""
     global _pose_pending
     with _pose_cond:
         _pose_pending = pose
         _pose_cond.notify()
 
 
-def _pose_worker_once() -> bool:
-    """取一个待发 pose 并发送（worker 循环单元；测试可同步驱动）。
-
-    返回 False = worker 应退出（stop 信号且无待发）。发送在锁外执行；
-    stop 期间已在途的一次发送不拦截（无害：BB 多收一帧预览）。
-    """
-    global _pose_pending
+def _queue_live_control(method, *args):
+    _ensure_pose_worker()
     with _pose_cond:
-        while _pose_pending is None and not _pose_stop:
-            _pose_cond.wait()
-        if _pose_stop:
-            return False
-        pose = _pose_pending
-        _pose_pending = None
-    try:
-        from .client import SyncClient
-        ok, err = SyncClient.shared(_port()).post_pose(pose)
-        if ok:
-            debuglog.log(f"[BL→BB] pose 预览已发送 帧={pose.get('frame')} "
-                         f"arm={pose.get('armature')} "
-                         f"bones={len(pose.get('bones') or {})}"
-                         + _pose_preview_sample(pose))
-        else:
-            debuglog.log(f"[BL→BB] pose 预览发送失败: {err}")
-    except Exception as e:
-        debuglog.log(f"[BL→BB] pose 预览异常: {e}")
-    return True
-
-
-def _pose_worker_loop() -> None:
-    while True:
-        if not _pose_worker_once():
-            return
-
-
-def _stop_pose_worker() -> None:
-    """停 worker 并丢弃未发送的 pending（stop/unregister 时调用）。"""
-    global _pose_stop, _pose_pending
-    with _pose_cond:
-        _pose_stop = True
-        _pose_pending = None
+        # Move replaced values to the tail to preserve the order of latest updates.
+        _live_controls.pop(method, None)
+        _live_controls[method] = args
         _pose_cond.notify()
 
 
+def _pose_worker_once(port, generation=None) -> bool:
+    global _pose_pending
+    with _pose_cond:
+        current = lambda: not _pose_stop and (
+            generation is None or generation == _pose_worker_generation)
+        while current() and _pose_pending is None and not _live_controls:
+            _pose_cond.wait()
+        if not current():
+            return False
+        if _live_controls:
+            method = next(iter(_live_controls))
+            args = _live_controls.pop(method)
+        else:
+            method, args = "post_pose", (_pose_pending,)
+            _pose_pending = None
+    try:
+        ok, error = getattr(SyncClient.shared(port), method)(*args)
+        if not ok:
+            print(f"[blockblend] {method}: {error}")
+    except Exception as exc:
+        print(f"[blockblend] {method}: {exc}")
+    return True
+
+
+def _pose_worker_loop(port, generation) -> None:
+    while _pose_worker_once(port, generation):
+        pass
+
+
+def _stop_pose_worker() -> None:
+    global _pose_stop, _pose_pending, _pose_worker, _pose_worker_generation
+    with _pose_cond:
+        _pose_stop = True
+        _pose_pending = None
+        _live_controls.clear()
+        _pose_worker_generation += 1
+        _pose_worker = None
+        _pose_cond.notify_all()
+
+
+def _pose_sample(scene):
+    from . import animlib
+    from .serialize_mc import serialize_pose_preview
+    arm = _active_managed_arm(scene)
+    scope = live_scene_key(scene)
+    if (arm is None or not scope[1] or _current_bb_mode() != "animate"
+            or bpy.context.active_object != arm):
+        return None, None
+    key = (scope, _rna_key(arm), animlib.active_id(arm),
+           float(scene.frame_current_final))
+    return key, serialize_pose_preview(scene, scale=_scale(), scoped=True)
+
+
+def _reset_live_pose(scene, *, send_clear=True, capture=True):
+    global _pose_baseline, _last_pose_fp, _pose_pending, _last_pose_modal
+    if send_clear and _last_pose_fp:
+        frame = float(scene.frame_current_final)
+        _ensure_pose_worker()
+        _queue_pose({"frame": frame, "time": frame_to_time(frame, effective_fps(scene)),
+                     "bones": {}, "clear": True, "target_project_id": live_scene_key(scene)[1]})
+    elif not send_clear:
+        with _pose_cond:
+            _pose_pending = None
+    _last_pose_fp = _last_pose_modal = None
+    if capture and _live_preference("blockblend_live_pose"):
+        key, pose = _pose_sample(scene)
+        _pose_baseline = (key, pose) if pose is not None else None
+    else:
+        _pose_baseline = None
+
+
 def _on_pose_timer():
-    """动画不同步实时位移：摆骨不 POST /pose。插帧走主同步 animations。"""
     global _pose_timer, _pose_dirty
+    scene = bpy.context.scene
+    try:
+        if (scene is not None and scene.blockblend_enabled and not _suspend_depth
+                and getattr(bpy.context, "active_object", None) is not None):
+            if _pose_dirty or _last_pose_fp:
+                _send_pose_preview(scene)
+            if _last_pose_fp and _active_modal_edit():
+                _pose_dirty = False
+                return _LIVE_INTERVAL
+    except Exception as exc:
+        scene.blockblend_last_error = f"实时姿态采样失败: {exc}"
+        print(f"[blockblend] {scene.blockblend_last_error}")
     _pose_timer = None
     _pose_dirty = False
     return None
 
 
 def _send_pose_preview(scene) -> None:
-    """停用。实时位移会带动 bone 下 cube 错位；动画只同步 keyframe 数据。"""
-    return None
+    global _pose_baseline, _last_pose_fp, _last_pose_modal
+    if not _live_preference("blockblend_live_pose"):
+        _reset_live_pose(scene, capture=False)
+        return
+    key, pose = _pose_sample(scene)
+    if pose is None:
+        _reset_live_pose(scene, capture=False)
+        return
+    if _pose_baseline is None or key != _pose_baseline[0]:
+        _reset_live_pose(scene, capture=False)
+        _pose_baseline = (key, pose)
+        return
+    baseline = _pose_baseline[1]
+    original_basis = baseline.get("basis", {})
+    basis = pose.get("basis", {})
+
+    def changed(axes, reference):
+        return any(abs(a - b) > 1e-6 * max(1, abs(b)) for a, b in zip(axes, reference))
+
+    dirty = {
+        bid: value for bid, value in pose["bones"].items() if bid in baseline["bones"]
+        and (bid not in basis or bid not in original_basis or changed(basis[bid], original_basis[bid]))
+        and any(changed(axes, baseline["bones"][bid][channel]) for channel, axes in value.items())
+    }
+    modal = _active_modal_edit()
+    if modal and _last_pose_modal is None:
+        _last_pose_modal = _last_pose_fp or {}
+    elif not modal and _last_pose_modal is not None:
+        cancelled = dirty == _last_pose_modal and dirty != (_last_pose_fp or {})
+        _last_pose_modal = None
+        if cancelled:
+            _reset_live_pose(scene, capture=False)
+            _pose_baseline = (key, pose)
+            return
+    if dirty == (_last_pose_fp or {}):
+        return
+    _last_pose_fp = dirty or None
+    _ensure_pose_worker()
+    _queue_pose({"frame": pose["frame"], "time": pose["time"], "bones": dirty,
+                 "clear": not dirty, "target_project_id": live_scene_key(scene)[1]})
+
+
+def _timeline_value(scene):
+    frame = getattr(scene, "frame_current_final", None)
+    if not isinstance(frame, (int, float)):
+        return None
+    screen = getattr(bpy.context, "screen", None)
+    playing = getattr(screen, "is_animation_playing", False) is True
+    scope = live_scene_key(scene)
+    return (scope, frame_to_time(frame, effective_fps(scene)), playing) if scope[1] else None
+
+
+_last_camera_sent = None
+_camera_echo_until = 0.0
+
+
+def _camera_view(scene):
+    wm = getattr(bpy.context, "window_manager", None)
+    for window in getattr(wm, "windows", ()):
+        if window.scene != scene:
+            continue
+        for area in getattr(window.screen, "areas", ()):
+            if area.type == 'VIEW_3D' and area.spaces.active.region_3d is not None:
+                return area, area.spaces.active
+    return None, None
+
+
+def _camera_sample(scene, space):
+    from mathutils import Vector
+    from .coord import camera_to_bb
+
+    region = space.region_3d
+    target = region.view_location
+    eye = target + region.view_rotation @ Vector((0, 0, region.view_distance))
+    arm = _active_managed_arm(scene)
+    centered = bool(arm.get("blockblend_centered_grid", True)) if arm else True
+    camera = camera_to_bb(eye, target, region.view_perspective == 'ORTHO',
+                          centered_grid=centered,
+                          zoom=1 / max(region.view_distance, 0.0001),
+                          fov=math.degrees(2 * math.atan(16 / max(space.lens, 1))))
+    for key in ("position", "target"):
+        camera[key] = [round(axis, 5) for axis in camera[key]]
+    return camera
+
+
+def apply_live_camera(scene, arm, camera):
+    from mathutils import Vector
+    from .coord import camera_from_bb
+
+    global _camera_echo_until, _last_camera_sent
+    area, space = _camera_view(scene)
+    if space is None:
+        return
+    region = space.region_3d
+    if region.view_perspective == 'CAMERA':
+        return
+    centered = bool(arm.get("blockblend_centered_grid", True))
+    eye, target = camera_from_bb(camera, centered_grid=centered)
+    direction = Vector(target) - Vector(eye)
+    if direction.length < 1e-6:
+        return
+    region.view_perspective = 'ORTHO' if camera["ortho"] else 'PERSP'
+    region.view_location = target
+    region.view_rotation = direction.to_track_quat('-Z', 'Y')
+    region.view_distance = (1 / camera["zoom"] if camera["ortho"] and camera.get("zoom")
+                            else direction.length)
+    if camera.get("fov") and 0 < camera["fov"] < 180:
+        space.lens = 16 / math.tan(math.radians(camera["fov"]) / 2)
+    area.tag_redraw()
+    _camera_echo_until = time.monotonic() + 0.3
+    _last_camera_sent = (live_scene_key(scene), _camera_sample(scene, space))
+    with _pose_cond:
+        _live_controls.pop("post_camera", None)
+
+
+def _follow_camera(scene):
+    global _last_camera_sent
+    if not getattr(scene, "blockblend_enabled", False) or not getattr(scene, "blockblend_sync_camera", False):
+        _last_camera_sent = None
+        return
+    project = _scene_str(scene, "blockblend_target_project_id")
+    now = time.monotonic()
+    if not project:
+        return
+    _, space = _camera_view(scene)
+    if space is None or space.region_3d.view_perspective == 'CAMERA':
+        return
+    camera = _camera_sample(scene, space)
+    current = (live_scene_key(scene), camera)
+    previous, _last_camera_sent = _last_camera_sent, current
+    if previous and previous[0] == current[0] and previous != current and now >= _camera_echo_until:
+        _queue_live_control("post_camera", dict(camera, target_project_id=project))
+
+
+def _follow_timeline(scene):
+    global _last_timeline_sent, _last_timeline_at
+    if (_suspend_depth or scene is None or not scene.blockblend_enabled
+            or _current_bb_mode() != "animate"):
+        return
+    now = time.monotonic()
+    value = _timeline_value(scene)
+    if value is None or value == _last_timeline_sent:
+        return
+    if now < _timeline_echo_until:
+        # The inbound handler already records the applied frame. Preserve later
+        # user changes and let the next poll send them once the window expires.
+        return
+    if now - _last_timeline_at >= _LIVE_INTERVAL:
+        _last_timeline_at = now
+        _last_timeline_sent = value
+        scope, seconds, playing = value
+        _queue_live_control("post_timeline", seconds, playing, scope[1])
 
 
 def _on_frame_change(scene=None, *_args):
-    """frame_change_post：不再发送 pose。
+    if (threading.current_thread() is not threading.main_thread()
+            or _suspend_depth or scene is None or not scene.blockblend_enabled
+            or _current_bb_mode() != "animate" or not live_scene_key(scene)[1]):
+        return
+    _reset_live_pose(scene, capture=False)
+    if _live_preference("blockblend_live_pose"):
+        _mark_pose_dirty()
+    _follow_timeline(scene)
 
-    播放/拖时间轴若仍 POST /pose，动画模式会在每一帧写入 keyframe，打乱
-    BB 时间轴。摆骨只走 depsgraph → /pose。
-    """
-    return
 
-
-# 帧轮询兜底（2026-08-24 用户需求补充）：frame_change_post 在部分 Blender
-# 版本/操作（时间轴拖动 scrub）可能不触发 → 常驻轮询检测 frame_current，
-# 帧稳定 _FRAME_SETTLE_MS 后触发一次当前帧姿态同步（拖动完成/跳帧）。
-# 播放中每帧变化不触发（frame_change_post 已做播放节流跟随）；慢拖
-#（每帧停留超阈值）渐进同步。与 frame_change 共用 _send_pose_preview
-# 的内容指纹幂等，重复场景不重发。
-_FRAME_POLL_INTERVAL = 0.1
-_FRAME_SETTLE_MS = 0.2
+_FRAME_POLL_INTERVAL = _LIVE_INTERVAL
 _frame_poll_timer = None
-_last_frame_seen: float | None = None
-_last_frame_change_time = 0.0
 
 
 def _start_frame_poll():
@@ -858,12 +1099,10 @@ def _start_frame_poll():
 
     基线初始化：首次轮询记录当前帧（不触发），只响应之后的帧变化。
     """
-    global _frame_poll_timer, _last_frame_seen, _last_frame_change_time
+    global _frame_poll_timer
     global _last_length_sig, _last_frame_range
     _last_length_sig = None
     _last_frame_range = None
-    _last_frame_seen = None
-    _last_frame_change_time = 0.0
     if _frame_poll_timer is not None:
         try:
             bpy.app.timers.unregister(_frame_poll_timer)
@@ -883,6 +1122,7 @@ def _frame_poll_sig(scene):
         (a.name, bool(getattr(a, 'use_frame_range', False)),
          float(getattr(a, 'frame_start', 0)), float(getattr(a, 'frame_end', 0)),
          bool(getattr(a, 'use_cyclic', False)),
+         bool(getattr(a, 'use_fake_user', False)),
          str(a.get('blockblend_kf', '') or '') if hasattr(a, 'get') else '')
         for a in getattr(bpy.data, 'actions', ())
     )
@@ -897,7 +1137,7 @@ def _active_managed_arm(scene):
     """与 serialize_mc / ui 一致的活动受管理 armature 解析。"""
     managed = [
         o for o in (getattr(scene, "objects", ()) or ())
-        if getattr(o, "type", None) == 'ARMATURE' and o.get("blockblend_bb_bones")
+        if getattr(o, "type", None) == 'ARMATURE' and o.get("blockblend_bb_bones") is not None
     ]
     selected = getattr(scene, "blockblend_active_armature", None)
     if selected in managed:
@@ -909,7 +1149,7 @@ def _active_managed_arm(scene):
 
 
 def note_action_activated(scene, arm=None) -> None:
-    """UIList / 算子调用 animlib.activate 后刷新帧范围与绑定基线，避免误触发整库重烘焙。"""
+    """算子调用 animlib.activate 后刷新帧范围与绑定基线，避免误触发整库重烘焙。"""
     global _last_frame_range, _last_length_sig, _last_active_action_binding
     if scene is None:
         return
@@ -925,70 +1165,47 @@ def note_action_activated(scene, arm=None) -> None:
 
 
 def _on_frame_poll():
-    """Watch animation duration metadata, never the playback cursor or pose."""
+    """Follow native Action metadata and bindings even while sending is paused."""
     global _last_length_sig, _anim_dirty, _last_active_action_binding
     scene = bpy.context.scene
-    if scene is None or _suspend_depth or not scene.blockblend_enabled:
+    if scene is None or _suspend_depth:
         return _FRAME_POLL_INTERVAL
+    _follow_timeline(scene)
     sig = _frame_poll_sig(scene)
+    previous = _last_length_sig
+    same_scene = previous is not None and previous[0] == sig[0]
+    changed = same_scene and sig != previous
+    enabled = scene.blockblend_enabled
     had_range = _last_frame_range is not None and _last_frame_range[0] == id(scene)
-    range_changed = _frame_range_changed(scene) and had_range
-    changed = range_changed
-    bindings_only_changed = False
-    if _last_length_sig is not None and _last_length_sig[0] == id(scene) and sig != _last_length_sig:
-        changed = True
-        if sig[4] != _last_length_sig[4]:
-            bindings_only_changed = True
-    _last_length_sig = sig
+    range_changed = enabled and _frame_range_changed(scene) and had_range
+    arm = _active_managed_arm(scene) if sig != previous else None
 
-    # 原生 Action Editor 切换当前动画时，同步通知 BB /anim-active（同时保留 _request_sync
-    # 让 reconcile_native_actions 捕获同 blockblend_id 的副本；UIList 切换经
-    # note_action_activated 推进基线，不触发无意义重烘焙）。
-    if bindings_only_changed:
-        arm = _active_managed_arm(scene)
-        if arm is not None:
-            from . import animlib
-            ad = getattr(arm, "animation_data", None)
-            active_act = getattr(ad, "action", None) if ad is not None else None
-            aid = animlib._g(active_act, "blockblend_id") if active_act is not None else None
-            if aid and animlib.entry_for_id(arm, str(aid)) is not None:
+    if arm is not None:
+        from . import animlib
+        if not animlib.has_registry(arm):
+            # Legacy files have no registry. Migrate their already managed Actions.
+            animlib.ensure_entries(arm, getattr(bpy.data, "actions", ()))
+        prior_id = animlib.active_id(arm)
+        animlib.reconcile_native_actions(bpy.data, arm, scene)
+        if enabled and changed and sig[4] != previous[4]:
+            aid = animlib.active_id(arm)
+            # A newly adopted native Action is selected after the push ACK.
+            if aid and aid == prior_id and animlib.entry_for_id(arm, str(aid)) is not None:
                 cur_binding = (id(arm), str(aid))
                 if cur_binding != _last_active_action_binding:
                     _last_active_action_binding = cur_binding
                     _send_anim_active(str(aid))
+    _last_length_sig = _frame_poll_sig(scene) if arm is not None else sig
 
-    if changed:
+    if enabled and (changed or range_changed):
         _anim_dirty = True
         _request_sync()
     return _FRAME_POLL_INTERVAL
 
 
-def _pose_preview_sample(pose: dict) -> str:
-    """pose 预览内容采样（诊断 2026-08-23：排查子 bone 连带旋转）。
-
-    只打 **delta 非 0** 的 bone（前 3 个）——用户操作哪个 bone 就显示哪个，
-    全 0 时打前 1 个作为基线。阈值与 serialize_mc 的 float32 噪声阈值一致
-    （静止 pose 的 ~1e-7 噪声不算变化，2026-08-23 空场景刷屏修复）。
-    """
-    from .serialize_mc import _POSE_DELTA_EPS
-    bones = pose.get("bones") or {}
-    changed = []
-    for bid, b in bones.items():
-        r = b.get("rotation") or [0.0, 0.0, 0.0]
-        p = b.get("position") or [0.0, 0.0, 0.0]
-        if any(abs(v) > _POSE_DELTA_EPS for v in r + p):
-            changed.append((bid, b))
-        if len(changed) >= 3:
-            break
-    sample = changed or list(bones.items())[:1]
-    parts = [f"{bid} r={b.get('rotation')} p={b.get('position')}"
-             for bid, b in sample]
-    return " | " + " ; ".join(parts) + f" | 变化{len(changed)}/共{len(bones)}"
-
-
 def _on_depsgraph_update(scene, depsgraph):
     global _anim_dirty, _last_kf_sig, _last_obj_set_sig
-    if _suspend_depth:
+    if _suspend_depth or threading.current_thread() is not threading.main_thread():
         return
     if not scene.blockblend_enabled:
         return
@@ -1020,15 +1237,20 @@ def _on_depsgraph_update(scene, depsgraph):
         _anim_dirty = True
         _request_sync()
         return
-    if _is_pose_event(depsgraph):
+    if _is_pose_event(depsgraph) or (
+            _current_bb_mode() == "animate" and _has_action_datablock_update(depsgraph)):
         sig = _keyframe_sig(scene)
-        if sig != _last_kf_sig:
+        if sig != _last_kf_sig and (sig or _last_kf_sig is not None):
+            if _last_pose_fp:
+                _reset_live_pose(scene, capture=False)
             _anim_dirty = True
             # 模态拖拽中（如 Graph/Dope Sheet 拖关键帧）不能用中间态覆盖 _last_kf_sig，
             # 确认后由 _serialize() 推进；非模态（按 I 插帧）则正常推进。
             if not _active_modal_edit():
                 _last_kf_sig = sig
             _request_sync()
+        elif _live_preference("blockblend_live_pose"):
+            _mark_pose_dirty()
         return
     if not obj_set_changed and not _has_relevant_change(depsgraph):
         return
@@ -1047,15 +1269,92 @@ def _visibility_sig(scene) -> tuple:
     显示器图标任一隐藏即藏），保证「轮询检测的变化」与「序列化输出的
     变化」严格一致，不白触发/漏触发。key 用 blockblend_id（与 payload/
     指纹键一致），无 id 的名字兜底（首次序列化时 _obj_id 生成写回）。
-    bone(EMPTY) 协议不输出 visibility，不进快照。
+    受管理骨架的骨骼隐藏状态也参与轮询。
     """
+    from .serialize_mc import _bones_of
     out = []
     for obj in scene.objects:
-        if getattr(obj, "type", None) != 'MESH':
-            continue
-        cid = getattr(obj, "blockblend_id", None) or obj.name
-        out.append((cid, _cube_visible(obj)))
+        kind = getattr(obj, "type", None)
+        if kind == 'ARMATURE' and obj.get("blockblend_bb_bones") is not None:
+            out.extend(("bone", obj.name, bone.name, not getattr(bone, "hide", False))
+                       for bone in _bones_of(obj))
+        elif kind == 'MESH':
+            cid = getattr(obj, "blockblend_id", None) or obj.name
+            out.append(("mesh", cid, _cube_visible(obj)))
     return tuple(sorted(out))
+
+
+def _selection_targets(arm):
+    if arm is None:
+        return
+    stored = arm.get("blockblend_bb_bones", {})
+    mode = getattr(bpy.context, "mode", "OBJECT")
+    if bpy.context.active_object == arm and mode in {"POSE", "EDIT_ARMATURE"}:
+        bones = arm.pose.bones if mode == "POSE" else arm.data.edit_bones
+        for bone in bones:
+            data = bone.bone if mode == "POSE" else bone
+            bid = data.get("blockblend_id") or stored.get(bone.name, {}).get("id")
+            if bid:
+                yield "bones", bid, bone if hasattr(bone, "select") else data
+    # Bone-parented cubes and meshes belong to this armature only.
+    for obj in arm.children:
+        metadata = obj.get("blockblend_bb")
+        if getattr(obj, "type", None) == "MESH" and metadata and metadata.get("id"):
+            yield ("meshes" if metadata.get("type") == "mesh" else "cubes"), metadata["id"], obj
+
+
+def _live_selection(scene, arm=None):
+    values = {"bones": set(), "cubes": set(), "meshes": set()}
+    for kind, bid, target in _selection_targets(arm if arm is not None else _active_managed_arm(scene)):
+        selected = target.select if kind == "bones" else target.select_get()
+        if selected:
+            values[kind].add(bid)
+    return live_scene_key(scene), tuple(tuple(sorted(ids)) for ids in values.values())
+
+
+def apply_live_selection(scene, arm, selection):
+    selected = {kind: set(selection.get(kind, ())) for kind in ("bones", "cubes", "meshes")}
+    for kind, bid, target in _selection_targets(arm):
+        wanted = bid in selected[kind]
+        if kind == "bones":
+            target.select = wanted
+            if hasattr(target, "select_head"):
+                target.select_head = wanted
+                target.select_tail = wanted
+        elif bpy.context.mode == "OBJECT" and target.name in bpy.context.view_layer.objects:
+            target.select_set(wanted)
+
+
+def _follow_selection(scene):
+    global _last_selection_sent
+    arm = _active_managed_arm(scene)
+    if arm is None or not _live_preference("blockblend_sync_selection") or _active_modal_edit():
+        return
+    value = _live_selection(scene, arm)
+    previous = _last_selection_sent
+    _last_selection_sent = value
+    if value[0][1] and previous is not None and previous[0] == value[0] and previous != value:
+        _queue_live_control("post_selection", *value[1], value[0][1])
+
+
+def note_live_event_applied(scene, arm, events):
+    global _last_mode, _last_preview_binding, _last_timeline_sent
+    global _last_selection_sent, _last_kf_sig
+    if any(kind in events for kind in ("mode_changed", "anim_state_changed", "timeline_changed")):
+        from . import animlib
+        if "mode_changed" in events or "anim_state_changed" in events:
+            note_action_activated(scene, arm)
+            _last_mode = _current_bb_mode()
+            _last_preview_binding = (arm, animlib.current_action(arm), _last_mode)
+            _last_kf_sig = _keyframe_sig(scene)
+        _last_timeline_sent = _timeline_value(scene)
+        _reset_live_pose(scene, send_clear=False)
+        with _pose_cond:
+            _live_controls.pop("post_timeline", None)
+    if "selection_changed" in events or "mode_changed" in events:
+        _last_selection_sent = _live_selection(scene, arm)
+        with _pose_cond:
+            _live_controls.pop("post_selection", None)
 
 
 def _on_vis_poll():
@@ -1082,8 +1381,13 @@ def _on_vis_poll():
         # 挂起期间基线不动：导入完成后首轮对比旧基线若触发，内容与
         # ack 基线一致会被回声判定吞掉，不会白推
         return _VIS_POLL_INTERVAL
+    _follow_selection(scene)
     sig = _visibility_sig(scene)
     if sig != _last_vis_sig:
+        from .serialize_mc import sync_group_visibility
+        for obj in scene.objects:
+            if getattr(obj, "type", None) == 'ARMATURE' and obj.get("blockblend_bb_bones") is not None:
+                sync_group_visibility(obj, obj.children)
         _last_vis_sig = sig
         _request_sync()
     return _VIS_POLL_INTERVAL
@@ -1123,24 +1427,29 @@ def _current_bb_mode() -> str:
     return "animate" if str(m).startswith("POSE") else "edit"
 
 
-def _send_mode(mode: str) -> None:
+def _send_mode(mode: str, active_anim_id=None, time=None) -> None:
     """BL→BB 模式切换（后台线程 fire-and-forget）。失败只记日志不重试。"""
     port = _port()
     target_pid = _scene_str(getattr(bpy, "context", None) and bpy.context.scene,
                             "blockblend_target_project_id")
-    def _do():
+    def _do(port, target_pid, mode, active_anim_id, time):
         try:
             from .client import SyncClient
             client = SyncClient.shared(port)
+            kwargs = {}
             if target_pid:
-                ok, err = client.post_mode(mode, target_project_id=target_pid)
-            else:
-                ok, err = client.post_mode(mode)
+                kwargs["target_project_id"] = target_pid
+            if active_anim_id is not None:
+                kwargs["active_anim_id"] = active_anim_id
+            if time is not None:
+                kwargs["time"] = time
+            ok, err = client.post_mode(mode, **kwargs)
             if not ok:
-                debuglog.log(f"[BL→BB] 模式切换失败({mode}): {err}")
+                print(f"[blockblend] [BL→BB] 模式切换失败({mode}): {err}")
         except Exception as e:
-            debuglog.log(f"[BL→BB] 模式切换异常: {e}")
-    threading.Thread(target=_do, daemon=True).start()
+            print(f"[blockblend] [BL→BB] 模式切换异常: {e}")
+    threading.Thread(target=_do, args=(port, target_pid, mode, active_anim_id, time),
+                     daemon=True).start()
 
 
 def _send_anim_active(anim_id: str) -> None:
@@ -1152,7 +1461,7 @@ def _send_anim_active(anim_id: str) -> None:
     port = _port()
     target_pid = _scene_str(getattr(bpy, "context", None) and bpy.context.scene,
                             "blockblend_target_project_id")
-    def _do():
+    def _do(port, target_pid, anim_id):
         try:
             from .client import SyncClient
             client = SyncClient.shared(port)
@@ -1166,30 +1475,50 @@ def _send_anim_active(anim_id: str) -> None:
             debuglog.log(f"[BL→BB] 设当前动画异常: {e}")
     if _suspend_depth:
         return
-    threading.Thread(target=_do, daemon=True).start()
+    threading.Thread(target=_do, args=(port, target_pid, anim_id), daemon=True).start()
 
 
 def _on_mode_poll():
     """模式轮询回调（常驻 timer，register 启动 / unregister 停止）。
 
-    enabled=False / 导入挂起时空转（不更新基线也不发送——停止后不应再把
-    BB 的模式拽来拽去，导入期间模式切换是噪音）。
-
-    模式跟随常开（2026-09-06）：Pose Mode → BB 动画模式、其它 → 编辑模式。
+    本地 REST/POSE 由偏好控制。联网模式跟随只在同步启用时发送，
+    导入挂起期间暂停轮询。
     """
-    global _mode_timer, _last_mode
+    global _mode_timer, _last_mode, _last_preview_binding
     scene = bpy.context.scene
     if scene is None:
         _mode_timer = None
         return None
-    if not scene.blockblend_enabled:
-        return _MODE_POLL_INTERVAL
     if _suspend_depth:
         return _MODE_POLL_INTERVAL
     mode = _current_bb_mode()
-    if mode != _last_mode:
+    arm = getattr(bpy.context, "active_object", None)
+    managed = getattr(arm, "type", None) == 'ARMATURE' and arm.get("blockblend_bb_bones") is not None
+    binding = None
+    if managed:
+        from . import animlib, molang_preview
+        from .props import auto_pose_position
+        binding = (arm, animlib.current_action(arm), mode)
+        position = 'POSE' if mode == 'animate' else 'REST'
+        position_changed = auto_pose_position() and arm.data.pose_position != position
+        if position_changed:
+            arm.data.pose_position = position
+            with molang_preview.pause():
+                scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
+        if position_changed or binding != _last_preview_binding:
+            molang_preview.sync_for_arm(scene, arm)
+    if scene.blockblend_enabled:
+        update_live_subscription(scene)
+        if binding != _last_preview_binding or (not _live_preference("blockblend_live_pose") and _last_pose_fp):
+            _reset_live_pose(scene)
+    _last_preview_binding = binding
+    if scene.blockblend_enabled and mode != _last_mode:
         _last_mode = mode
-        _send_mode(mode)
+        if managed and mode == 'animate':
+            _send_mode(mode, active_anim_id=animlib.active_id(arm),
+                       time=frame_to_time(scene.frame_current_final, effective_fps(scene)))
+        else:
+            _send_mode(mode)
     return _MODE_POLL_INTERVAL
 
 
@@ -1198,8 +1527,9 @@ def _start_mode_poll():
 
     基线初始化为当前模式：首次轮询不发送（对齐现状），只响应之后的切换。
     """
-    global _mode_timer, _last_mode
+    global _mode_timer, _last_mode, _last_preview_binding
     _last_mode = _current_bb_mode()
+    _last_preview_binding = None
     if _mode_timer is not None:
         try:
             bpy.app.timers.unregister(_mode_timer)
@@ -1248,6 +1578,8 @@ def _serialize(scene):
         print(f"[blockblend] 序列化失败: {e}\n{traceback.format_exc()}")
         return None
     _anim_dirty = False
+    if _last_pose_fp:
+        _reset_live_pose(scene, send_clear=False)
     global _last_kf_sig, _last_vis_sig, _last_obj_set_sig
     _last_kf_sig = _keyframe_sig(scene)
     try:
@@ -1335,7 +1667,15 @@ def _timer_callback():
     # （用户实测：给一条插帧，其余轨道全被删）。轨道删除只走面板显式删除。
     port = _port()
     # outgoing_fp 传全量指纹（ack 基线语义，回声检测用）；inc_payload 是传输内容
-    if not _start_send(inc_payload, port, next_fps=next_fps, outgoing_fp=fp):
+    send_options = {}
+    arm = _active_managed_arm(scene) if inc_payload.get("animations") else None
+    if arm is not None:
+        from .animlib import active_id
+        aid = active_id(arm)
+        if (aid and f"a:{aid}" not in (_sent_fps or {})
+                and any(animation["id"] == aid for animation in inc_payload["animations"])):
+            send_options["post_anim_active"] = aid
+    if not _start_send(inc_payload, port, next_fps=next_fps, outgoing_fp=fp, **send_options):
         # 竞争窗口（_sending 刚置 True）：本次序列化结果不发送。
         # 保留 _dirty 让 _update_ui 完成后补发——在途 payload 不含本次变更，
         # 直接丢弃会永久丢失这些编辑。
@@ -1369,7 +1709,7 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None,
                 post_anim_active: str | None = None) -> bool:
     """起一个发送线程；已有在途发送时返回 False。"""
     global _sending, _outgoing_fp, _pending_next_fps, _pending_next_fps_scene_id
-    global _send_id, _active_send_id, _last_pending_count
+    global _send_id, _active_send_id, _last_pending_count, _send_result_timer
     if _sending:
         return False
     _sending = True
@@ -1385,11 +1725,23 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None,
     # 代际递增：stop/unregister 后旧线程的 _update_ui 与本代际不符 → 作废
     _send_id += 1
     _active_send_id = _send_id
+    results = queue.SimpleQueue()
+
+    def consume_result():
+        global _send_result_timer
+        try:
+            apply_result = results.get_nowait()
+        except queue.Empty:
+            return _LIVE_INTERVAL
+        _send_result_timer = None
+        return apply_result()
+
+    _send_result_timer = _register_timer(consume_result, first_interval=0)
     threading.Thread(
         target=_send, daemon=True,
         args=(payload, port, _active_send_id, _outgoing_fp,
               _pending_next_fps, _pending_next_fps_scene_id, _apply_epoch,
-              manual, force_rebind, post_anim_active, binding_meta),
+              manual, force_rebind, post_anim_active, binding_meta, results),
     ).start()
     return True
 
@@ -1397,7 +1749,7 @@ def _start_send(payload, port, next_fps=None, outgoing_fp=None,
 def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch,
           manual: bool = False, force_rebind: bool = False,
           post_anim_active: str | None = None,
-          binding_meta: Dict | None = None):
+          binding_meta: Dict | None = None, results=None):
     # shared 实例：跨发送复用 keep-alive 连接（实例内锁串行化）
     client = SyncClient.shared(port)
     wire_payload = {**payload, **binding_meta} if binding_meta else payload
@@ -1431,6 +1783,8 @@ def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch,
             return None
         if apply_epoch != _apply_epoch:
             _sending = False
+            if _dirty and _timer is None:
+                _timer = _register_timer(_timer_callback, first_interval=0)
             return None
         s = bpy.context.scene
         if s is None or (not s.blockblend_enabled and not manual):
@@ -1539,7 +1893,10 @@ def _send(payload, port, send_id, outgoing_fp, next_fps, scene_id, apply_epoch,
             _schedule_retry()
         return None
 
-    bpy.app.timers.register(_update_ui, first_interval=0)
+    if results is not None:
+        results.put(_update_ui)
+    elif threading.current_thread() is threading.main_thread():
+        _register_timer(_update_ui, first_interval=0)
 
 
 def _schedule_retry():
@@ -1602,6 +1959,38 @@ def _retry_callback():
     return None
 
 
+def _stop_live():
+    from . import events
+    global _pose_baseline, _last_timeline_sent, _last_timeline_at
+    global _last_selection_sent, _last_pose_fp, _last_pose_modal, _timeline_echo_until
+    global _pose_timer, _pose_dirty, _last_camera_sent, _camera_echo_until
+    _last_camera_sent = None
+    _camera_echo_until = 0.0
+    events.stop()
+    _stop_pose_worker()
+    if _pose_timer is not None:
+        try:
+            bpy.app.timers.unregister(_pose_timer)
+        except (ValueError, RuntimeError):
+            pass
+        _pose_timer = None
+    _pose_dirty = False
+    _pose_baseline = _last_pose_fp = _last_pose_modal = None
+    _last_timeline_sent = _last_selection_sent = None
+    _last_timeline_at = float("-inf")
+    _timeline_echo_until = 0.0
+
+
+def _cancel_send_result():
+    global _send_result_timer
+    if _send_result_timer is not None:
+        try:
+            bpy.app.timers.unregister(_send_result_timer)
+        except (ValueError, RuntimeError):
+            pass
+        _send_result_timer = None
+
+
 def stop():
     """停止同步：取消排队中的防抖/重试 timer，重置状态显示为「已停止」。
 
@@ -1633,7 +2022,8 @@ def stop():
     _pending_edit = False
     _last_pose_fp = None
     _last_echo_fp = None
-    _stop_pose_worker()
+    _stop_live()
+    _cancel_send_result()
     try:
         from .serialize_mc import (reset_pose_tracking,
                                    clear_rest_cache, clear_size_cache)
@@ -1801,8 +2191,7 @@ def register():
         except ValueError:
             pass
     bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
-    # frame_change_post：播放/拖动时间轴 → 同步当前帧姿态（2026-08-24）。
-    # frame_set 不触发 depsgraph，只能靠这个 handler 补盲区（防重复注册）。
+    # frame_change_post follows the playhead independently of pose edits.
     existing_fc = [h for h in bpy.app.handlers.frame_change_post
                    if getattr(h, "__name__", "") == "_on_frame_change"]
     for h in existing_fc:
@@ -1823,9 +2212,12 @@ def register():
     _start_vis_poll()
     _start_mode_poll()
     _start_frame_poll()
+    update_live_subscription(bpy.context.scene)
 
 
 def unregister():
+    _stop_live()
+    _cancel_send_result()
     for h in list(bpy.app.handlers.load_post):
         if getattr(h, '__name__', '') == '_on_load_post':
             bpy.app.handlers.load_post.remove(h)
@@ -1851,21 +2243,16 @@ def unregister():
             except ValueError:
                 pass
     global _timer, _retry_timer, _sending, _active_send_id, _vis_timer, _last_vis_sig
-    global _mode_timer, _last_mode
+    global _mode_timer, _last_mode, _last_preview_binding
     global _pose_timer, _pose_dirty, _last_pose_fp, _last_echo_fp
     global _gate_timer, _pending_edit
-    global _last_frame_pose_time
-    global _frame_poll_timer, _last_frame_seen, _last_frame_change_time
+    global _frame_poll_timer
     global _anim_dirty, _serialized_scene_id
     _anim_dirty = True
     _serialized_scene_id = None
     _last_pose_fp = None
     _last_echo_fp = None
     _pending_edit = False
-    _stop_pose_worker()
-    _last_frame_pose_time = 0.0
-    _last_frame_seen = None
-    _last_frame_change_time = 0.0
     try:
         from .serialize_mc import (reset_pose_tracking,
                                    clear_rest_cache, clear_size_cache)
@@ -1903,6 +2290,7 @@ def unregister():
     _last_vis_sig = ()
     _mode_timer = None
     _last_mode = None
+    _last_preview_binding = None
     _pose_timer = None
     _pose_dirty = False
     _gate_timer = None

@@ -386,3 +386,28 @@ def animation_length(frame_end: float, fps: float) -> float:
     """mcblend：`(frame_end − 1) / fps`。"""
     f = float(fps) if float(fps) > 0.0 else 24.0
     return max(float(frame_end) - 1.0, 0.0) / f
+
+
+def camera_to_bb(position, target, ortho, *, centered_grid=True, zoom=None, fov=None):
+    """Convert viewport points to Blockbench's Y-up model grid, in pixels."""
+    offset = 0 if centered_grid else 8
+
+    def point(v):
+        return [offset - 16 * v[0], 16 * v[2], 16 * v[1] + offset]
+
+    camera = {"position": point(position), "target": point(target), "ortho": ortho}
+    if zoom is not None:
+        camera["zoom"] = zoom
+    if fov is not None:
+        camera["fov"] = fov
+    return camera
+
+
+def camera_from_bb(camera, *, centered_grid=True):
+    """Return the preview eye and orbit target in Blender scene units."""
+    offset = 0 if centered_grid else 8
+
+    def point(v):
+        return ((offset - v[0]) / 16, (v[2] - offset) / 16, v[1] / 16)
+
+    return point(camera["position"]), point(camera["target"])

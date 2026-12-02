@@ -328,3 +328,60 @@ def test_capture_current_scene_range_only_updates_active_model():
     animlib.capture_current_scene_range(scene)
     assert animlib.entry_for_id(arm1, e1["id"])["frame_end"] == 35
     assert animlib.entry_for_id(arm2, e2["id"])["frame_end"] == 50
+
+
+def test_native_action_metadata_and_deletion_preserve_virtual_entries():
+    data = _data(FakeDataActions())
+    arm, scene = _arm(), _scene()
+    track = animlib.add_entry(data, arm, name="Track", loop="hold", origin="bb")
+    virtual = animlib.upsert_entry(data, arm, {"id": "virtual", "origin": "bb"})
+    action = data.actions.get("Track")
+    assert action.use_fake_user
+    arm.animation_data.action = action
+
+    action.use_cyclic = True
+    action.use_frame_range = True
+    action.frame_start, action.frame_end = 2.6, 18.4
+    action.use_fake_user = False
+    animlib.reconcile_native_actions(data, arm, scene)
+    entry = animlib.entry_for_id(arm, track["id"])
+    assert (entry["loop"], entry["frame_start"], entry["frame_end"]) == ("loop", 3, 18)
+    assert action["blockblend_loop"] == "loop"
+    assert action.use_fake_user
+
+    action.use_cyclic = False
+    animlib.reconcile_native_actions(data, arm, scene)
+    assert animlib.entry_for_id(arm, track["id"])["loop"] == "once"
+    assert animlib.set_entry_loop(arm, track["id"], "hold", data) == "hold"
+    assert action["blockblend_last_cyclic"] is False
+    arm.animation_data.action = None
+    animlib.reconcile_native_actions(data, arm, scene)
+    assert animlib.entry_for_id(arm, track["id"])["loop"] == "hold"
+
+    animlib.reconcile_native_actions(types.SimpleNamespace(actions=None), arm, scene)
+    assert len(animlib.entries(arm)) == 2
+    data.actions.remove(action)
+    animlib.reconcile_native_actions(data, arm, scene)
+    assert animlib.entries(arm) == [virtual]
+
+
+def test_animation_molang_fields_set_and_clear_without_touching_other_fields():
+    data = _data(FakeDataActions())
+    arm = _arm()
+    entry = animlib.add_entry(data, arm, name="Walk", loop="hold")
+    aid = entry["id"]
+    for field in animlib.ANIM_FIELDS:
+        assert animlib.set_entry_field(arm, aid, field, "query.anim_time")
+        assert animlib.entry_for_id(arm, aid)[field] == "query.anim_time"
+        assert animlib.set_entry_field(arm, aid, field, "")
+        assert field not in animlib.entry_for_id(arm, aid)
+    assert not animlib.set_entry_field(arm, aid, "loop", "loop")
+    assert not animlib.set_entry_field(arm, aid, "loop_delay", object())
+    assert not animlib.set_entry_field(arm, "unknown", "loop_delay", "1")
+    assert animlib.entry_for_id(arm, aid) == entry
+    action = data.actions.get("Walk")
+    action.use_fake_user = False
+    animlib.upsert_entry(data, arm, entry, action)
+    assert action.use_fake_user
+    assert animlib.remove_entry(data, arm, aid)
+    assert not action.use_fake_user

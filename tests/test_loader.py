@@ -388,3 +388,24 @@ def test_pull_matches_bbmodel_geometry():
         "inflate cube 世界盒全等（bbmodel 单独带 inflate vs payload 烘焙进 origin/size）"
     # 非 inflate cube 世界盒也全等（同构 sanity）
     assert _world_box(bb_cubes["Mir"]) == _world_box(pull_cubes["Mir"])
+
+
+def test_payload_to_geometry_keeps_bone_and_cube_visibility_independent():
+    from blender_addon.jsonimport import _plan_import
+    from blender_addon.loader import payload_to_geometry
+
+    payload = {
+        "bones": [
+            {"id": "head", "name": "Head", "visibility": False},
+            {"id": "hat", "name": "Hat", "parent": "head"},
+        ],
+        "cubes": [
+            {"id": "hat_box", "bone": "hat", "visibility": True},
+            {"id": "head_box", "bone": "head", "visibility": False},
+        ],
+    }
+    plan = _plan_import(payload_to_geometry(payload))
+    assert {b["name"]: b["visibility"] for b in plan["bones"]} == {
+        "Head": False, "Hat": True}
+    assert {c["id"]: c["_blockblend_visibility"] for _, c in plan["cubes"]} == {
+        "hat_box": True, "head_box": False}

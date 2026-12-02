@@ -1,5 +1,6 @@
 """Real Blender native Action data-block workflow regression."""
 import runpy
+from tempfile import TemporaryDirectory
 from pathlib import Path
 ns = runpy.run_path(str(Path(__file__).with_name('headless_animation_length_rt.py')))
 bpy, arm, scene = ns['bpy'], ns['arm'], ns['scene']
@@ -51,3 +52,31 @@ first_id=first[0]['id']
 empty_action.name='First native renamed'
 assert serialize_mc.serialize_mc_scene(empty_scene)['animations'][0]['id']==first_id
 print('NATIVE ACTION CREATE COPY RENAME UNLINK PASSED')
+
+assert all(a.use_fake_user for a in (original, copy, new, empty_action))
+empty_action.use_frame_range = True
+empty_action.frame_start = 3
+empty_action.frame_end = 61
+empty_action.use_cyclic = True
+first = serialize_mc.serialize_mc_scene(empty_scene)['animations'][0]
+entry = animlib.entry_for_id(empty_arm, first_id)
+assert entry['loop'] == first['loop'] == empty_action['blockblend_loop'] == 'loop'
+assert (entry['frame_start'], entry['frame_end']) == (3, 61)
+empty_action.use_cyclic = False
+assert serialize_mc.serialize_mc_scene(empty_scene)['animations'][0]['loop'] == 'once'
+animlib.set_entry_loop(empty_arm, first_id, 'hold', bpy.data)
+assert serialize_mc.serialize_mc_scene(empty_scene)['animations'][0]['loop'] == 'hold'
+empty_arm.animation_data.action = None
+assert len(serialize_mc.serialize_mc_scene(empty_scene)['animations']) == 1
+bpy.data.actions.remove(empty_action, do_unlink=True)
+assert serialize_mc.serialize_mc_scene(empty_scene)['animations'] == []
+assert animlib.entry_for_id(empty_arm, first_id) is None
+print('NATIVE ACTION FAKE USER / CYCLIC / RANGE / DELETE PASSED')
+
+# Save after native unlink to verify that the inactive Actions survive a .blend write.
+with TemporaryDirectory() as tmp:
+    blend = str(Path(tmp) / "native-library.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True)
+    with bpy.data.libraries.load(blend) as (source, _):
+        assert {original.name, copy.name, new.name}.issubset(source.actions)
+print('NATIVE UNLINKED ACTIONS SURVIVE SAVE')

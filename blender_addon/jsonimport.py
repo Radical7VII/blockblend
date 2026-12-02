@@ -82,11 +82,11 @@ def _mc_set_size_positions_outward(size: Collection[float],
     return [tuple(float(x) for x in (pos_delta * np.array(s))) for s in signs]
 
 
-def _bb_default_uv_for(size: Collection[float], mirror: bool = False) -> Dict[str, Any]:
+def _bb_default_uv_for(size: Collection[float], mirror: bool = False,
+                       *, fractional: bool = False) -> Dict[str, Any]:
     """Blockbench exact box_uv layout (04-uv.md §6.1) in CubeFace.UVToLocal convention."""
-    s0 = int(abs(float(size[0])))
-    s1 = int(abs(float(size[1])))
-    s2 = int(abs(float(size[2])))
+    unit = float if fractional else int
+    s0, s1, s2 = (unit(abs(float(n))) for n in size)
     faces = {
         "east":  {"uv": [0.0, float(s2)],               "uv_size": [float(s2), float(s1)]},
         "north": {"uv": [float(s2), float(s2)],         "uv_size": [float(s0), float(s1)]},
@@ -236,6 +236,7 @@ def _plan_import(geometry: Dict[str, Any], with_armature: bool = True,
             "pivot": [float(x) for x in (b.get("pivot") or [0.0, 0.0, 0.0])],
             "rotation": [float(x) for x in (b.get("rotation") or [0.0, 0.0, 0.0])],
             "parent": b.get("parent"),
+            "visibility": b.get("_blockblend_visibility", True),
         })
     cubes = _parse_cubes(bones)
     from .polymesh import bedrock_to_element
@@ -628,7 +629,9 @@ class GeometryImport:
     def __init__(self, scene: Any, geometry: Dict[str, Any],
                  with_armature: bool = True,
                  textures: Optional[List[Dict[str, Any]]] = None,
-                 animations: Optional[List[Dict[str, Any]]] = None):
+                 animations: Optional[List[Dict[str, Any]]] = None,
+                 active_animation_id=None, playing_animation_ids=None,
+                 timeline_time=None, molang_variables=None):
         import bpy
         self._bpy = bpy
         plan = _plan_import(geometry, with_armature=with_armature,
@@ -643,6 +646,10 @@ class GeometryImport:
         # 动画（BB→BL，2026-08-24：F3.1 反向）。拉取/导入的 SyncPayload
         # animations → armature action（_P_ANIMATIONS 阶段，_P_FINISH 前）。
         self.animations = list(animations or [])
+        self.active_animation_id = active_animation_id
+        self.playing_animation_ids = list(dict.fromkeys(playing_animation_ids or []))
+        self.timeline_time = timeline_time
+        self.molang_variables = molang_variables
         self.stats["animations"] = len(self.animations)
         # 运行状态
         self._phase = self._P_TEXTURES
@@ -654,7 +661,7 @@ class GeometryImport:
             "textures", "bones", "cubes", "bone_parents", "cube_parents",
             "bone_rotations", "cube_rotations", "edit_bones",
             "edit_parents", "keep_transform"))
-        self.total_units += sum(len((a.get("bones") or {}))
+        self.total_units += sum(max(1, len(a.get("bones") or {}))
                                 for a in self.animations)
         # 构建产物
         self.bone_objs: Dict[str, Any] = {}
@@ -782,8 +789,7 @@ class GeometryImport:
             self._created.append(arm_obj)
             self._arm_data = arm_data
             self.armature = arm_obj
-            if self.bb_bones:
-                arm_obj["blockblend_bb_bones"] = dict(self.bb_bones)
+            arm_obj["blockblend_bb_bones"] = dict(self.bb_bones)
             # F2.6（2026-08-23）：角点原点工程（centered_grid=false）坐标已
             # X/Z −8 居中，记录到 armature——serialize_mc 反推时对称 +8 回
             # BB 内部，否则拉取后推回整体偏移 8px 持续往返。缺失 = 居中
@@ -823,8 +829,12 @@ class GeometryImport:
                 b.get("id"): name for name, b in self.bb_bones.items()
                 if b.get("id")}
             self._items = [(a, bid) for a in self.animations
-                           for bid in (a.get("bones") or {}).keys()]
+                           for bid in ((a.get("bones") or {}).keys() or [None])]
         elif p == self._P_FINISH:
+            from . import molang_preview
+            if self.armature is not None:
+                for name, bone in self.bb_bones.items():
+                    self._arm_data.bones[name].hide = not bone["visibility"]
             self._finish_animations()
             # Flush _P_CORRECT location adjustments so matrix_world is fresh immediately.
             if self.with_armature:
@@ -832,6 +842,10 @@ class GeometryImport:
             for obj, _bname, _rotation in self.cube_objs:
                 if not obj.get("blockblend_bb", {}).get("visibility", True):
                     obj.hide_set(True)
+            if self.armature is not None:
+                from .serialize_mc import sync_group_visibility
+                sync_group_visibility(self.armature, (obj for obj, _, _ in self.cube_objs))
+                molang_preview.sync_for_arm(self.scene, self.armature)
             if self.with_armature:
                 for empty in list(self.bone_objs.values()):
                     try:
@@ -880,7 +894,11 @@ class GeometryImport:
             obj.parent_type = 'BONE'
             obj.matrix_parent_inverse = parent_inverse
         elif p == self._P_ANIMATIONS:
-            self._do_animation_bone(*item)
+            anim, bone_id = item
+            if bone_id is None:
+                self._anim_action_for(anim)
+            else:
+                self._do_animation_bone(anim, bone_id)
         elif p == self._P_CORRECT:
             obj, bname = item
             # keep-transform 尾残留直接校正 **location**（BONE 空间，相对
@@ -969,6 +987,9 @@ class GeometryImport:
         action 按 payload 序登记进 arm 注册表,顺序=BB 展示序,BL 已有轨
         (blender origin,全量导入不清)排在其后。
         """
+        if self.molang_variables is not None:
+            from . import molang_preview
+            molang_preview.set_variables(self.scene, self.molang_variables)
         if not self.animations:
             arm = getattr(self, "armature", None)
             if arm is not None:
@@ -1026,6 +1047,32 @@ class GeometryImport:
             except Exception:
                 pass
 
+        arm = self.armature
+        if arm is None:
+            return
+        from . import animlib, molang_preview
+        from .coord import effective_fps
+        from .props import auto_pose_position
+        has_animation_state = self.animations or self.timeline_time is not None
+        if has_animation_state and self._bpy.context.mode == 'OBJECT' and auto_pose_position():
+            arm.data.pose_position = 'REST'
+        action_ids = [a["id"] for a in self.animations if a.get("id")]
+        if action_ids:
+            arm.animation_data_create()
+            if not self.active_animation_id or not animlib.activate(
+                    self.scene, arm, self.active_animation_id, apply_scene_state=False):
+                animlib.activate(self.scene, arm, action_ids[0], apply_scene_state=False)
+        active_id = animlib.active_id(arm)
+        molang_preview.sync_preview_overlay_tracks(arm, {
+            aid: self._anim_actions[aid] for aid in self.playing_animation_ids
+            if aid != active_id and aid in self._anim_actions
+        })
+        time = self.timeline_time
+        if isinstance(time, (float, int)) and math.isfinite(time):
+            frame = _anim_frame_of(self.scene, time, effective_fps(self.scene))
+            whole = math.floor(frame)
+            self.scene.frame_set(whole, subframe=frame - whole)
+
     # ── 各工作项实现（mcblend 构建序列逐项复刻）──────────────────
 
     def _do_texture(self, tex: Dict[str, Any]) -> None:
@@ -1055,14 +1102,15 @@ class GeometryImport:
             self._flip_rotation = _flip_rotation
         self.bb_bones[name] = {
             "id": b.get("id"),
+            "visibility": b["visibility"],
             "pivot": list(b["pivot"]),
             "rotation": self._flip_rotation(b["rotation"]),
         }
 
-    def _do_cube(self, item: Tuple[str, Dict[str, Any]]) -> None:
+    def _do_cube(self, item: Tuple[str, Dict[str, Any]], obj=None) -> None:
         """cube → Mesh（mcblend 构建序列：UV 变换前 → set_size → pivot → translate）。"""
         if item[1].get("_blockblend_mesh") is not None:
-            self._do_poly_mesh(item)
+            self._do_poly_mesh(item, obj)
             return
         bpy = self._bpy
         bname, c = item
@@ -1072,15 +1120,10 @@ class GeometryImport:
         inflate, mirror = c["inflate"], c["mirror"]
         uv, tex = c["uv"], c["texture"]
 
-        mesh = bpy.data.meshes.new(cname)
-        mesh.from_pydata(list(_CUBE_VERTS), [], list(_CUBE_FACES))
-        try:
-            mesh.update()
-        except Exception:
-            pass
-        obj = bpy.data.objects.new(cname, mesh)
-        self.scene.collection.objects.link(obj)
-        self._created.append(obj)
+        existing = obj is not None
+        obj = self._mesh_object(cname, _CUBE_VERTS, _CUBE_FACES, obj)
+        mesh = obj.data
+        mesh.update()
         # rotation_mode='XZY'（与 _mc_rotation 的欧拉序一致）：后续
         # obj.rotation_euler 分量按 XZY 解释，serialize_mc 反推 rotation
         # 直接读分量（2026-08-21 编辑检测）。必须在 rotate 前设置，
@@ -1088,7 +1131,7 @@ class GeometryImport:
         obj.rotation_mode = 'XZY'
 
         # UV（变换前，bound_box / 法线需要原始 ±0.5 cube）
-        layer = mesh.uv_layers.new()
+        layer = mesh.uv_layers.active or mesh.uv_layers.new()
         cube_ts = c.get("_blockblend_texture_size")
         cube_tw, cube_th = float(self.tex_w), float(self.tex_h)
         if isinstance(cube_ts, (list, tuple)) and len(cube_ts) >= 2:
@@ -1101,7 +1144,9 @@ class GeometryImport:
         use_bb_uv = (self.uv_space == "blockbench")
         size_sign = tuple(-1 if float(s) < 0.0 else 1 for s in size)
         cp = None
-        if use_bb_uv:
+        if existing and c.get("_blockblend_faces") is None:
+            pass
+        elif use_bb_uv:
             if isinstance(uv, dict) and uv:
                 _apply_bb_cube_uv(mesh, uv, layer, cube_tw, cube_th, size_sign=size_sign)
             else:
@@ -1214,8 +1259,33 @@ class GeometryImport:
             except Exception:
                 pass  # 离线/异常环境（fake bpy）不崩，纹理名已在存值
         self.cube_objs.append((obj, bname, rotation))
+        if existing:
+            mesh.update()
 
-    def _do_poly_mesh(self, item: Tuple[str, Dict[str, Any]]) -> None:
+    def _mesh_object(self, name, vertices, faces, obj):
+        if obj is None:
+            mesh = self._bpy.data.meshes.new(name)
+            mesh.from_pydata(list(vertices), [], list(faces))
+            obj = self._bpy.data.objects.new(name, mesh)
+            self.scene.collection.objects.link(obj)
+            self._created.append(obj)
+            return obj
+        if obj.data.users > 1:
+            obj.data = obj.data.copy()
+        mesh = obj.data
+        if (len(mesh.vertices) == len(vertices)
+                and [tuple(p.vertices) for p in mesh.polygons] == list(faces)):
+            for vertex, co in zip(mesh.vertices, vertices):
+                vertex.co = co
+        else:
+            mesh.clear_geometry()
+            mesh.from_pydata(list(vertices), [], list(faces))
+        mesh.materials.clear()
+        obj.name = name
+        obj.scale = (1, 1, 1)
+        return obj
+
+    def _do_poly_mesh(self, item: Tuple[str, Dict[str, Any]], obj=None) -> None:
         """Blockbench Mesh → Blender 多边形对象；UV 保持 Blender 每 loop 独立。"""
         bpy = self._bpy
         bname, c = item
@@ -1236,19 +1306,17 @@ class GeometryImport:
         xyz = [(-float(verts[k][0]) / 16.0,
                 float(verts[k][2]) / 16.0,
                 float(verts[k][1]) / 16.0) for k in keys]
-        mesh = bpy.data.meshes.new(c["name"])
-        mesh.from_pydata(xyz, [], polygons)
-        obj = bpy.data.objects.new(c["name"], mesh)
-        self.scene.collection.objects.link(obj)
-        self._created.append(obj)
+        obj = self._mesh_object(c["name"], xyz, polygons, obj)
+        mesh = obj.data
         obj.rotation_mode = 'XZY'
         obj.location = _mc_vec(c["pivot"])
         mesh_size = c.get("_blockblend_texture_size") or [self.tex_w, self.tex_h]
         tex_w = float(mesh_size[0] or 16)
         tex_h = float(mesh_size[1] or 16)
         if polygons:
-            layer = mesh.uv_layers.new()
+            layer = mesh.uv_layers.active or mesh.uv_layers.new()
             for poly, fkey in zip(mesh.polygons, face_keys):
+                poly.use_smooth = source.get("shading") == "smooth"
                 f = faces[fkey]
                 for li, vkey in zip(poly.loop_indices, f["vertices"]):
                     u, v = (f.get("uv") or {}).get(vkey, (0.0, 0.0))
@@ -1286,6 +1354,7 @@ class GeometryImport:
                                 poly.material_index = mat_list.index(mat)
             except Exception:
                 pass
+        mesh.update()
         self.cube_objs.append((obj, bname, c.get("rotation") or [0, 0, 0]))
 
     def _uv_converter_for(self, tex_w: Optional[float] = None,
@@ -1332,7 +1401,8 @@ def import_geometry(scene: Any, geometry: Dict[str, Any],
 def import_animations_into(scene: Any, data: Any, arm: Any,
                            animations: List[Dict[str, Any]],
                            id2name: Optional[Dict[str, str]] = None,
-                           warnings: Optional[List[str]] = None) -> int:
+                           warnings: Optional[List[str]] = None, *,
+                           replace_channels: bool = False) -> int:
     """BB→BL 动画导入（受控按钮，2026-09-06）：把 payload.animations 灌进
     **既有** mcblend armature 的动作库，不重建几何。
 
@@ -1436,6 +1506,17 @@ def import_animations_into(scene: Any, data: Any, arm: Any,
             sc: dict = {}
             animlib.kf_sidecar_clear(action)
             bones = (a.get("bones") or {}) if isinstance(a.get("bones"), dict) else {}
+            if replace_channels and arm.animation_data is not None:
+                arm.animation_data.action = action
+                curves = _anim_fcurves_for(action, arm)
+                if curves is not None:
+                    for curve in list(curves):
+                        path = curve.data_path
+                        if path.startswith("pose.bones[") and path.rsplit(".", 1)[-1] in {
+                            "location", "rotation_euler", "rotation_quaternion",
+                            "rotation_axis_angle", "scale",
+                        }:
+                            curves.remove(curve)
             for bone_id, channels in bones.items():
                 bname = id2name.get(str(bone_id))
                 if bname is None:

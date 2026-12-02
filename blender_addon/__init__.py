@@ -15,9 +15,7 @@ def register():
     ui.register()
     molang_ui.register()
     watcher.register()
-    # 2026-08-18：BB→BL 改为手动（点「同步到 Blender」拉取 GET /snapshot），
-    # 不再自动接收 BB 推送 → 不启动 receiver。receiver.py 保留（潜在复用），
-    # 手动拉取走 client.get_snapshot，不经本地接收端。
+    # watcher owns the event subscription on the Blockbench HTTP port.
     errors.install()
 
 

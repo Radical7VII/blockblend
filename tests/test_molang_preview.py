@@ -54,5 +54,17 @@ class MolangPreviewTests(unittest.TestCase):
         self.assertEqual(molang_preview._evaluate(second)["Bone"]["rotation"][0], 2)
 
 
+    def test_overlay_sessions_keep_their_own_preview_state(self):
+        keys = [{"time": 0, "expr": {
+            "x": "variable.counter=variable.counter+1;return variable.counter;",
+            "y": 0, "z": 0}, "interpolation": "linear"}]
+        for session in ("active", "overlay"):
+            out = molang_preview._evaluate(request(0, keys, session))
+            self.assertEqual(out["Bone"]["rotation"][0], 1)
+        for session in ("active", "overlay"):
+            out = molang_preview._evaluate(request(.25, keys, session))
+            self.assertEqual(out["Bone"]["rotation"][0], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

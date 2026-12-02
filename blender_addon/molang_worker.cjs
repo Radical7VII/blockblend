@@ -1,11 +1,8 @@
 // BlockBlend local preview worker. The bundled MolangJS is version 1.7.0 (MIT).
 const readline = require('node:readline');
 const Molang = require('./vendor/molang.cjs');
-let parser = new Molang();
-let session = '';
-let lastLifeTime = -Infinity;
-let lastRequest = '';
-let lastAnswer = null;
+const sessions = new Map();
+let generation;
 
 function number(value, fallback = 0) {
   const n = Number(value);
@@ -15,14 +12,18 @@ function number(value, fallback = 0) {
 function run(req) {
   const t = number(req.time);
   const lifeTime = number(req.life_time, t);
-  if (req.session !== session || lifeTime < lastLifeTime - 1e-8) {
-    parser = new Molang();
-    session = req.session;
-    lastLifeTime = -Infinity;
-    lastRequest = '';
+  if (generation !== req.generation) {
+    sessions.clear();
+    generation = req.generation;
   }
+  let state = sessions.get(req.session);
+  if (!state || lifeTime < state.lastLifeTime - 1e-8) {
+    state = { parser: new Molang(), lastLifeTime: -Infinity, lastRequest: '' };
+    sessions.set(req.session, state);
+  }
+  const { parser, lastLifeTime } = state;
   const signature = JSON.stringify(req);
-  if (signature === lastRequest) return lastAnswer;
+  if (signature === state.lastRequest) return state.lastAnswer;
   parser.global_variables = {
     'query.life_time': lifeTime,
     'query.time_stamp': Math.floor(lifeTime * 20) / 20,
@@ -71,9 +72,9 @@ function run(req) {
       });
     }
   }
-  lastLifeTime = lifeTime;
-  lastRequest = signature;
-  lastAnswer = out;
+  state.lastLifeTime = lifeTime;
+  state.lastRequest = signature;
+  state.lastAnswer = out;
   return out;
 }
 

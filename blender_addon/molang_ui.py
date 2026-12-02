@@ -8,7 +8,7 @@ from .ui import _mcblend_arm
 def _target(context):
     arm = _mcblend_arm(context.scene)
     pb = getattr(context, "active_pose_bone", None)
-    if arm is None or pb is None or pb.id_data is not arm:
+    if arm is None or pb is None or pb.id_data != arm:
         return None
     action = animlib.current_action(arm)
     if action is None:
@@ -144,11 +144,34 @@ class BlockBlendMolangJump(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def draw_keyframe_controls(layout, context):
+    from . import molang_preview
+    col = layout.column(align=True)
+    target = _target(context)
+    if target is not None:
+        _, pb, action, _ = target
+        col.label(text=f"当前骨骼：{pb.name}")
+        for channel, keys in (animlib.kf_sidecar(action).get("expr", {})
+                              .get(pb.name, {}) or {}).items():
+            for time_key in sorted(keys, key=float):
+                op = col.operator("blockblend.molang_jump",
+                                  text=f"{channel} · {time_key} 秒", icon='KEYFRAME')
+                op.time = float(time_key)
+    edit = col.row()
+    edit.enabled = target is not None
+    edit.operator("blockblend.molang_edit", text="编辑选中骨骼当前时间的表达式")
+    col.prop(context.scene, "blockblend_molang_preview", text="在 Blender 中预览")
+    if context.scene.blockblend_molang_preview:
+        col.prop(context.scene, "blockblend_molang_variables", text="预览变量")
+        col.operator("blockblend.molang_refresh", text="更新预览曲线", icon='FILE_REFRESH')
+        if molang_preview.status():
+            col.label(text=molang_preview.status()[:100], icon='INFO')
+
+
 class BlockBlendMolangPanel(bpy.types.Panel):
-    bl_label = "Molang 动画"
-    bl_idname = "VIEW3D_PT_blockblend_molang"
-    bl_parent_id = "VIEW3D_PT_blockblend"
-    bl_space_type = 'VIEW_3D'
+    bl_label = "BlockBlend Molang"
+    bl_idname = "GRAPH_EDITOR_PT_blockblend_molang"
+    bl_space_type = 'GRAPH_EDITOR'
     bl_region_type = 'UI'
     bl_category = "BlockBlend"
 
@@ -158,25 +181,7 @@ class BlockBlendMolangPanel(bpy.types.Panel):
         return arm is not None and animlib.current_action(arm) is not None
 
     def draw(self, context):
-        from . import molang_preview
-        col = self.layout.column(align=True)
-        target = _target(context)
-        if target is not None:
-            _, pb, action, _ = target
-            col.label(text=f"当前骨骼：{pb.name}")
-            for channel, keys in (animlib.kf_sidecar(action).get("expr", {})
-                                  .get(pb.name, {}) or {}).items():
-                for time_key in sorted(keys, key=float):
-                    op = col.operator("blockblend.molang_jump",
-                                      text=f"{channel} · {time_key} 秒", icon='KEYFRAME')
-                    op.time = float(time_key)
-        col.operator("blockblend.molang_edit", text="编辑选中骨骼当前时间的表达式")
-        col.prop(context.scene, "blockblend_molang_preview", text="在 Blender 中预览")
-        if context.scene.blockblend_molang_preview:
-            col.prop(context.scene, "blockblend_molang_variables", text="预览变量")
-            col.operator("blockblend.molang_refresh", text="更新预览曲线", icon='FILE_REFRESH')
-            if molang_preview.status():
-                col.label(text=molang_preview.status()[:100], icon='INFO')
+        draw_keyframe_controls(self.layout, context)
 
 
 _CLASSES = (BlockBlendMolangEdit, BlockBlendMolangRefresh,

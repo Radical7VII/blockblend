@@ -767,13 +767,12 @@ def test_start_send_real_thread_delivers_payload_and_clears_sending(fake_bpy):
             assert body["scene_id"] == "m"
             assert "b1" in [b["id"] for b in body["bones"]]
 
-            # _send 在主线程 timer 上注册 _update_ui；等它排上来再执行
+            # The send result is queued by the worker and consumed on this thread.
+            assert registered
             for _ in range(500):
-                if registered:
+                if registered[-1]() is None:
                     break
                 time.sleep(0.01)
-            assert registered, "_send 未注册 _update_ui 回调"
-            registered[-1]()
     finally:
         srv.shutdown()
         srv.server_close()
@@ -827,13 +826,13 @@ def test_visibility_sig_tracks_native_hide(fake_bpy):
 
 
 def test_visibility_sig_only_meshes(fake_bpy):
-    """bone(EMPTY) 不进可见性快照：协议不输出 bone visibility，漏掉也不丢同步。"""
+    """旧 Empty 不是当前骨架的骨骼，不进可见性轮询。"""
     from blender_addon import watcher
     e = _FakeVisObj("E", "e1", hidden=True)
     e.type = 'EMPTY'
     m = _FakeVisObj("M", "m1", hidden=False)
     sig = watcher._visibility_sig(_vis_scene(e, m))
-    assert sig == (("m1", True),), "EMPTY 不应进快照"
+    assert sig == (("mesh", "m1", True),), "EMPTY 不应进快照"
 
 
 def test_vis_poll_triggers_dirty_on_hide_change(fake_bpy):
@@ -1351,18 +1350,16 @@ def test_pose_worker_sends_and_coalesces_latest(fake_bpy):
     pose_a = {"frame": 1.0, "armature": "a", "bones": {"b1": {}}}
     pose_b = {"frame": 2.0, "armature": "a", "bones": {"b1": {}}}
     pose_c = {"frame": 3.0, "armature": "a", "bones": {"b1": {}}}
-    with mock.patch.object(SyncClient, "shared",
-                           return_value=fake_client), \
-            mock.patch.object(watcher, "_port", return_value=1234):
+    with mock.patch.object(SyncClient, "shared", return_value=fake_client):
         # 入队 A → worker 消费并发送
         watcher._queue_pose(pose_a)
-        assert watcher._pose_worker_once() is True
+        assert watcher._pose_worker_once(1234) is True
         assert sent == [pose_a]
         # worker 忙时连入 B、C → pending 覆盖为最新（丢中间帧 B）
         watcher._queue_pose(pose_b)
         watcher._queue_pose(pose_c)
         assert watcher._pose_pending is pose_c, "在途期间必须只保留最新"
-        assert watcher._pose_worker_once() is True
+        assert watcher._pose_worker_once(1234) is True
         assert sent == [pose_a, pose_c], f"中间帧必须丢弃: {sent}"
     watcher._pose_pending = None
     watcher._pose_stop = False
@@ -1591,17 +1588,17 @@ def test_send_mode_posts_via_client_thread(fake_bpy):
             pass
 
     with mock.patch.object(watcher.threading, "Thread", FakeThread):
-        watcher._send_mode("animate")
+        watcher._send_mode("animate", active_anim_id="walk", time=0.0)
     assert len(started) == 1
     target = started[0][0]
     calls = []
     fake_client = mock.MagicMock()
-    fake_client.post_mode = lambda m: calls.append(m) or (True, "")
+    fake_client.post_mode = lambda m, **kwargs: calls.append((m, kwargs)) or (True, "")
     from blender_addon.client import SyncClient
     with mock.patch.object(SyncClient, "shared", return_value=fake_client), \
             mock.patch.object(watcher, "_port", return_value=1234):
-        target()  # 手动执行线程体（离线不真开线程；_port 保持 patch）
-    assert calls == ["animate"]
+        target(*started[0][1])  # 手动执行线程体
+    assert calls == [("animate", {"active_anim_id": "walk", "time": 0.0})]
 
 
 # ── 模态编辑门控（2026-09-06，见 docs/blender/01-operator-edit-lifecycle.md）──
@@ -1754,3 +1751,85 @@ def test_undo_post_invalidates_restored_data(fake_bpy):
                            side_effect=lambda: marked.append(True)):
         watcher._on_undo_post(None)
     assert marked == [True]
+
+
+def test_live_pose_throttles_and_clears_without_pushing_keyframes(fake_bpy):
+    from blender_addon import watcher
+
+    baseline = {"arm": {"position": [0, 0, 0]}, "hat": {"scale": [0, 0, 0]}}
+    moved = {**baseline, "arm": {"position": [1, 0, 0]}}
+    scene = watcher.bpy.context.scene
+    scene.blockblend_enabled = True
+    scene.blockblend_target_project_id = "p"
+    scene.frame_current_final = 8.0
+    key = ("scope",)
+    poses = [{"bones": bones, "frame": 8, "time": 0.25} for bones in (baseline, moved, moved, baseline)]
+    queued = mock.Mock()
+    main_sync = mock.Mock()
+
+    with mock.patch.multiple(
+            watcher, _pose_timer=None, _pose_dirty=False, _pose_baseline=None,
+            _last_pose_fp=None, _suspend_depth=0, _last_kf_sig=(), _last_pose_modal=None), \
+            mock.patch.object(watcher, "_pose_sample", side_effect=[(key, pose) for pose in poses]), \
+            mock.patch.object(watcher, "_ensure_pose_worker"), \
+            mock.patch.object(watcher, "_queue_pose", queued), \
+            mock.patch.object(watcher, "_request_sync", main_sync), \
+            mock.patch.object(watcher, "_frame_range_changed", return_value=False), \
+            mock.patch.object(watcher, "_active_modal_edit", return_value=False), \
+            mock.patch.object(watcher, "_scene_obj_set_sig", return_value=()), \
+            mock.patch.object(watcher, "_is_pose_event", return_value=True), \
+            mock.patch.object(watcher, "_keyframe_sig", return_value=()), \
+            mock.patch.object(watcher, "_live_preference", return_value=True), \
+            mock.patch.object(watcher.bpy.app.timers, "register") as register:
+        watcher._send_pose_preview(scene)
+        for _ in range(10):
+            watcher._on_depsgraph_update(scene, mock.Mock(updates=[]))
+        register.assert_called_once_with(watcher._on_pose_timer, first_interval=1 / 30)
+        watcher._on_pose_timer()
+        watcher._send_pose_preview(scene)
+        watcher._send_pose_preview(scene)
+
+    main_sync.assert_not_called()
+    assert [call.args[0]["bones"] for call in queued.call_args_list] == [
+        {"arm": moved["arm"]}, {},
+    ]
+    assert queued.call_args.kwargs == {}
+    assert queued.call_args.args[0]["clear"] is True
+
+
+def test_live_timeline_and_selection_send_only_after_echo_guard(fake_bpy):
+    from blender_addon import watcher
+
+    scene = watcher.bpy.context.scene
+    scene.blockblend_enabled = True
+    scene.blockblend_target_project_id = "project"
+    scene.frame_current_final = 4.0
+    scene.render.fps = 24
+    scene.render.fps_base = 1
+    scope = watcher.live_scene_key(scene)
+    arm = object()
+    local = (scope, (("bone",), ("cube",), ("mesh",)))
+    with mock.patch.multiple(
+            watcher, _suspend_depth=0, _last_timeline_sent=(scope, 0, False),
+            _last_timeline_at=0.0, _timeline_echo_until=5.25,
+            _last_selection_sent=local), \
+            mock.patch.object(watcher, "_current_bb_mode", return_value="animate"), \
+            mock.patch.object(watcher, "_active_managed_arm", return_value=arm), \
+            mock.patch.object(watcher, "_live_preference", return_value=True), \
+            mock.patch.object(watcher, "_active_modal_edit", return_value=False), \
+            mock.patch.object(watcher, "_live_selection", return_value=local) as selection, \
+            mock.patch.object(watcher.time, "monotonic", return_value=5.0) as clock, \
+            mock.patch.object(watcher, "_queue_live_control") as out:
+        watcher._follow_timeline(scene)
+        watcher._follow_selection(scene)
+        out.assert_not_called()
+        clock.return_value = 5.3
+        watcher._follow_timeline(scene)
+        watcher._follow_timeline(scene)
+        selection.return_value = (scope, ((), ("cube",), ()))
+        watcher._follow_selection(scene)
+        watcher._follow_selection(scene)
+        assert out.call_args_list == [
+            mock.call("post_timeline", 0.125, False, "project"),
+            mock.call("post_selection", (), ("cube",), (), "project"),
+        ]

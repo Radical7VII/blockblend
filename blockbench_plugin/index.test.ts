@@ -1,12 +1,7 @@
-// 验证 BB 端推送链路（2026-08-07）：
-// - seq 单调递增 + localStorage 持久化（插件重载后不归零，防 BL 端 stale 全拒）
-// - 200+非 stale → 增量基线前移；失败 → 指数退避重试（BL 恢复后自动补发）
-// - 200+stale → 基线不动、不重试（内容已被更新推送覆盖）
-// - fetch 在途去重：在途期间的编辑完成后自动重推
-// 每个用例用带 query 的 import 拿到独立模块实例（隔离模块级状态）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+const httpFetch = globalThis.fetch;
 let caseNo = 0;
 
 // ---- mock 全局 ----
@@ -16,31 +11,6 @@ const localStorageMock = {
   getItem(k: string) { return this._m.get(k) ?? null; },
   setItem(k: string, v: string) { this._m.set(k, String(v)); },
   removeItem(k: string) { this._m.delete(k); },
-};
-
-// fetch 队列：每个测试预置响应；push 到 fetchCalls 供断言
-let fetchQueue: Array<{
-  status?: number; body?: any; reject?: boolean; pending?: boolean;
-}> = [];
-let fetchCalls: Array<{ url: string; body: any }> = [];
-let pendingResolvers: Array<(r: Response) => void> = [];
-
-(globalThis as any).fetch = async (url: string, opts: any) => {
-  const c = fetchQueue.shift() ?? { status: 200, body: { ok: true } };
-  fetchCalls.push({ url, body: JSON.parse(opts.body) });
-  if (c.reject) throw new Error('connection refused');
-  if (c.pending) {
-    // 支持 abort：signal 触发时 reject（模拟 PUSH_TIMEOUT_MS 超时）
-    return new Promise<Response>((res, rej) => {
-      pendingResolvers.push(res);
-      opts?.signal?.addEventListener('abort', () =>
-        rej(new DOMException('aborted', 'AbortError')));
-    });
-  }
-  return new Response(JSON.stringify(c.body ?? { ok: true }), {
-    status: c.status ?? 200,
-    headers: { 'Content-Type': 'application/json' },
-  });
 };
 
 let pluginDef: any = null;
@@ -63,12 +33,9 @@ let pluginDef: any = null;
 (globalThis as any).Settings = {
   get: (k: string) => {
     if (k === 'blockblend_port') return '0';
-    if (k === 'blockblend_push_timeout_ms') return settingsOverrides.pushTimeoutMs ?? undefined;
     return undefined;
   },
 };
-// 测试注入：Settings 键覆盖（超时/调试等）。每测试重置。
-const settingsOverrides: { pushTimeoutMs?: number } = {};
 (globalThis as any).Setting = class { delete() { } };
 (globalThis as any).Format = { id: 'bedrock' };
 (globalThis as any).Outliner = { root: [], nodes: [] };
@@ -79,8 +46,9 @@ const settingsOverrides: { pushTimeoutMs?: number } = {};
 (globalThis as any).localStorage = localStorageMock;
 // mock net：Node 原生 net 适配（端口 0 = 随机，避免冲突）
 const net = await import('node:net');
+let listening: ReturnType<typeof net.createServer>;
 (globalThis as any).requireNativeModule = () => ({
-  createServer(cb: any) { return net.createServer(cb); },
+  createServer(cb: any) { return listening = net.createServer(cb); },
 });
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -144,15 +112,7 @@ function markDirty() {
   (listeners['finished_edit'] ?? []).forEach((cb) => cb());
 }
 
-function resetListeners() {
-  for (const k of Object.keys(listeners)) delete listeners[k];
-}
-
 async function withPlugin(fn: (def: any) => Promise<void> | void) {
-  settingsOverrides.pushTimeoutMs = undefined;
-  // 上一测试若有 pending fetch 被 abort（超时用例），其 resolver 会留在队列里，
-  // 下一测试 shift 时拿到的是别人的 resolver → 本测试的 fetch 永不完成。
-  pendingResolvers = [];
   const def = await loadPlugin();
   try {
     await fn(def);
@@ -161,28 +121,55 @@ async function withPlugin(fn: (def: any) => Promise<void> | void) {
   }
 }
 
-test('禁用自动推送：BB 编辑不再触发 BB→BL 推送（2026-08-18 手动模式）', async () => {
-  // 用户决策：BL→BB 实时 + BB→BL 手动（BL 点「同步到 Blender」拉取）。
-  // onload 不再注册 finished_edit/load_project/new_project 监听器 → markDirty
-  // 派发事件无人消费，fetchCalls 不应增长（无自动推送）。
-  fetchQueue = [];
-  fetchCalls = [];
-  localStorageMock._m.clear();
-  resetListeners();
-  resetOutliner();
-  await withPlugin(async () => {
-    addBone('BoneA');
-    markDirty();          // 派发 finished_edit（模拟 BB 编辑）——禁用后无监听器
-    await sleep(700);     // 潜在 500ms 静默 + 推送窗口（负向等待：验证不发生）
-    assert.equal(fetchCalls.length, 0, '禁用后编辑不触发自动推送');
-
-    // load_project 也不触发
+test('finished_edit coalesces model and bitmap edits and preserves pending local edits across /sync', async () => {
+  const { applier } = await import('./applier.ts');
+  const g = globalThis as any;
+  let source = 'data:image/png;base64,old';
+  const first = addBone('Original');
+  const other = new MockGroup({ name: 'Other' });
+  g.Outliner.root.push(other);
+  g.Project = { uuid: 'm5-project', name: 'M5', textures: [
+    { name: 'paint.png', width: 2, height: 2, canvas: { toDataURL: () => source } },
+  ] };
+  const apply = applier.apply;
+  let syncCount = 0;
+  applier.apply = () => {
+    renameBone(other, `Renamed by Blender ${++syncCount}`);
+    markDirty();
+    return { ok: true };
+  };
+  try {
+    await withPlugin(async () => {
+      await waitFor(() => listening.listening);
+      const url = `http://127.0.0.1:${(listening.address() as { port: number }).port}`;
+      const poll = (since: number, timeout = 0) =>
+        httpFetch(url + `/events?since=${since}&timeout=${timeout}`).then(r => r.json());
+      const postSync = () => httpFetch(url + '/sync', { method: 'POST', body: JSON.stringify({
+        protocol: 'blockblend', version: 3, bones: [], cubes: [],
+      }) });
+      assert.equal((await postSync()).status, 200);
+      assert.deepEqual((await poll(0, 350)).events, []);
+      renameBone(first, 'Intermediate');
+      markDirty();
+      source = 'data:image/png;base64,new';
+      renameBone(first, 'Final');
+      markDirty();
+      assert.equal((await postSync()).status, 200);
+      const firstBatch = await poll(0, 1500);
+      const batch = [...firstBatch.events, ...(await poll(firstBatch.seq)).events];
+      assert.deepEqual(batch.map(e => e.type), ['texture_changed', 'model_changed']);
+      assert.equal(batch[0].payload.textures[0].source, source);
+      assert.equal(batch[0].payload.project_id, 'm5-project');
+      assert.deepEqual(batch[1].payload.payload.bones.map(b => b.name), ['Final']);
+      assert.deepEqual(batch[1].payload.payload.deleted, []);
+      assert.equal(batch[1].payload.revision, batch[0].payload.revision + 1);
+      markDirty();
+      assert.deepEqual((await poll(batch.at(-1).seq, 400)).events, []);
+    });
+  } finally {
+    applier.apply = apply;
     resetOutliner();
-    addBone('BoneB');
-    (listeners['load_project'] ?? []).forEach((cb) => cb());
-    await sleep(700);
-    assert.equal(fetchCalls.length, 0, '切工程也不触发自动推送');
-  });
+  }
 });
 
 test('switchBlockbenchMode：切动画/编辑模式，缺模式报错（2026-08-22）', async () => {
@@ -201,4 +188,116 @@ test('switchBlockbenchMode：切动画/编辑模式，缺模式报错（2026-08-
   const r3 = mod.switchBlockbenchMode('edit', {});
   assert.equal(r3.ok, false);
   assert.ok(r3.error && r3.error.includes('edit'), r3.error);
+});
+
+test('all inbound controls suppress synchronous listeners and polling echoes', { timeout: 3000 }, async () => {
+  const { applier } = await import('./applier.ts');
+  const g = globalThis as any;
+  const timeline = { time: 0, playing: false, setTime(time: number) { this.time = time; } };
+  g.Project = { uuid: 'live-project', name: 'Test', textures: [], variable_placeholders: '' };
+  g.Timeline = timeline;
+  g.Modes = {
+    animate: false,
+    options: { animate: { select() {
+      g.Modes.animate = true;
+      for (const callback of listeners.select_mode) callback();
+    } } },
+  };
+  const originals = {
+    apply: applier.apply, selectAnimation: applier.selectAnimation, applyPose: applier.applyPose,
+    applySelection: applier.applySelection, applyTimeline: applier.applyTimeline,
+  };
+  const mutations = (event: string) => {
+    g.Project.variable_placeholders += 'v.test=1;';
+    for (const callback of listeners[event]) callback();
+    return { ok: true };
+  };
+  applier.apply = () => mutations('finished_edit');
+  applier.selectAnimation = () => mutations('select_animation');
+  applier.applyPose = () => mutations('finished_edit');
+  applier.applySelection = () => mutations('update_selection');
+  applier.applyTimeline = (time) => { timeline.setTime(time); return mutations('finished_edit'); };
+  try {
+    await withPlugin(async () => {
+      await waitFor(() => listening.listening);
+      const url = `http://127.0.0.1:${(listening.address() as { port: number }).port}`;
+      for (const [path, payload] of [
+        ['/sync', { protocol: 'blockblend', version: 3, bones: [], cubes: [] }],
+        ['/mode', { mode: 'animate', time: 1 }],
+        ['/anim-active', { id: 'walk' }],
+        ['/timeline', { time: 2 }],
+        ['/selection', { bones: ['b'] }],
+        ['/pose', { frame: 1, time: 0, clear: true, bones: {} }],
+      ] as const) {
+        const response = await httpFetch(url + path, { method: 'POST', body: JSON.stringify(payload) });
+        assert.equal(response.status, 200, path);
+      }
+      assert.equal((await (await httpFetch(url + '/state')).json()).mode, 'animate');
+      const poll = (since: number, timeout: number) =>
+        httpFetch(url + `/events?since=${since}&timeout=${timeout}`).then(r => r.json());
+      assert.deepEqual((await poll(0, 80)).events, []);
+      timeline.setTime(3.5);
+      const result = await poll(0, 500);
+      assert.equal(result.seq, 1);
+      assert.equal(result.events[0].type, 'timeline_changed');
+      assert.equal(result.events[0].payload.time, 3.5);
+    });
+    for (const event of ['render_frame', 'finished_edit', 'select_mode', 'update_selection', 'timeline_play', 'select_animation']) {
+      assert.equal(listeners[event].length, 0, event);
+    }
+  } finally {
+    Object.assign(applier, originals);
+    delete g.Modes;
+    delete g.Timeline;
+  }
+});
+
+test('event hub bounds history and nested suppression does not advance the cursor', async () => {
+  const { EventHub } = await import('./events_hub.ts');
+  const hub = new EventHub();
+  assert.throws(() => hub.withSuppressedOutgoing(() => {
+    hub.withSuppressedOutgoing(() => hub.emit('selection_changed', {}));
+    hub.emit('timeline_changed', {});
+    throw new Error('inbound failed');
+  }), /inbound failed/);
+  assert.equal(hub.seq, 0);
+  for (let i = 0; i < 260; i++) hub.emit('timeline_changed', { time: i });
+  const batch = await hub.poll(0, 100, new AbortController().signal);
+  assert.equal(batch.events.length, 256);
+  assert.equal(batch.events[0].seq, 5);
+  assert.equal(batch.seq, 260);
+});
+
+test('camera input updates the preview grid and suppresses its reflected event', async () => {
+  const { applier } = await import('./applier.ts');
+  const g = globalThis as any;
+  g.Project = { uuid: 'camera-project', name: 'Camera', textures: [] };
+  g.Format.centered_grid = false;
+  let camera = { position: [0, 4, 10], target: [0, 0, 0], ortho: false };
+  const originals = { getCameraSnapshot: applier.getCameraSnapshot, applyCamera: applier.applyCamera };
+  applier.getCameraSnapshot = () => camera as ReturnType<typeof applier.getCameraSnapshot>;
+  applier.applyCamera = (incoming) => { camera = incoming; return { ok: true }; };
+  try {
+    await withPlugin(async () => {
+      await waitFor(() => listening.listening);
+      const url = `http://127.0.0.1:${(listening.address() as { port: number }).port}`;
+      const poll = (since: number, timeout: number) =>
+        httpFetch(url + `/events?since=${since}&timeout=${timeout}`).then(r => r.json());
+      await poll(0, 80); // Sample the initial camera.
+      const response = await httpFetch(url + '/camera', { method: 'POST', body: JSON.stringify({
+        position: [18, 5, 24], target: [8, 0, 8], ortho: true,
+      }) });
+      assert.equal(response.status, 200);
+      assert.deepEqual(camera.position, [10, 5, 16]);
+      assert.deepEqual(camera.target, [0, 0, 0]);
+      assert.deepEqual((await poll(0, 350)).events, []);
+      camera = { ...camera, position: [11, 5, 16] };
+      const batch = await poll(0, 500);
+      assert.equal(batch.events[0].type, 'camera_changed');
+      assert.deepEqual(batch.events[0].payload.camera.position, [19, 5, 24]);
+    });
+  } finally {
+    Object.assign(applier, originals);
+    delete g.Format.centered_grid;
+  }
 });

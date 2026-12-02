@@ -30,6 +30,29 @@ class BlockBlendPreferences(bpy.types.AddonPreferences):
     # 模式跟随（BL Pose Mode ↔ BB 动画模式）2026-09-06 起常开，不再设开关；
     # 编辑完成增量推送（几何+动画关键帧）与可见性同步（按 H 隐藏/显示）
     # 均为核心行为，不受开关影响。
+    blockblend_auto_pose_position: bpy.props.BoolProperty(
+        name="自动切换 REST/POSE", default=True,
+        description="在对象和编辑模式显示静止姿态，在姿态模式显示当前动画",
+    )
+
+    blockblend_live_pose: bpy.props.BoolProperty(
+        name="实时摆骨预览", default=True,
+        description="姿态模式下未插帧移动骨骼也实时同步预览到 Blockbench",
+    )
+    blockblend_sync_selection: bpy.props.BoolProperty(
+        name="双向选区联动", default=True,
+        description="同步 Blender 与 Blockbench 的当前选中元素",
+    )
+
+    blockblend_bb_auto_sync: bpy.props.BoolProperty(
+        name="BB→BL 原地热同步", default=True,
+        description="新场景默认接收 Blockbench 模型和贴图编辑",
+    )
+    blockblend_sync_camera: bpy.props.BoolProperty(
+        name="视角同步（实验）", default=False,
+        description="新场景默认双向同步主 3D 视口",
+    )
+
     def draw(self, context):
         layout = self.layout
         layout.prop(self, "blockblend_port")
@@ -37,6 +60,17 @@ class BlockBlendPreferences(bpy.types.AddonPreferences):
         layout.prop(self, "blockblend_debounce_ms")
         layout.prop(self, "blockblend_debug")
         layout.prop(self, "blockblend_max_cubes")
+        layout.prop(self, "blockblend_auto_pose_position")
+        layout.prop(self, "blockblend_live_pose")
+        layout.prop(self, "blockblend_sync_selection")
+        layout.prop(self, "blockblend_bb_auto_sync")
+        layout.prop(self, "blockblend_sync_camera")
+
+
+def auto_pose_position():
+    addon = bpy.context.preferences.addons.get(__package__)
+    return getattr(addon.preferences if addon else None,
+                   "blockblend_auto_pose_position", True)
 
 
 def _on_enabled_changed(self, context):
@@ -52,9 +86,11 @@ def _on_enabled_changed(self, context):
     值一致（拉取后 BL = BB 内容）。PullOperator 置 True 前设
     _suppress_next_sync。
     """
-    if not self.blockblend_enabled:
-        return
     from . import watcher
+    if not self.blockblend_enabled:
+        watcher._stop_live()
+        return
+    watcher.update_live_subscription(self)
     if watcher._suppress_next_sync:
         watcher._suppress_next_sync = False
         return
@@ -63,7 +99,7 @@ def _on_enabled_changed(self, context):
 
 def _poll_active_armature(self, obj):
     """只允许选择 BlockBlend 管理的 armature，避免误选灯光/相机/普通物体。"""
-    return getattr(obj, "type", None) == 'ARMATURE' and bool(obj.get("blockblend_bb_bones"))
+    return getattr(obj, "type", None) == 'ARMATURE' and obj.get("blockblend_bb_bones") is not None
 
 
 def _on_active_armature_changed(self, context):
@@ -75,14 +111,153 @@ def _on_active_armature_changed(self, context):
         pass
 
 
+_ANIM_MOLANG_PROPS = {
+    "anim_time_update": "动画时间更新",
+    "blend_weight": "混合权重",
+    "start_delay": "开始延迟",
+    "loop_delay": "循环延迟",
+}
+_LOOP_ITEMS = (
+    ("once", "单次", "", 0),
+    ("loop", "循环", "", 1),
+    ("hold", "保持", "", 2),
+)
+
+
+def request_sync(scene, *, animation=False):
+    from . import watcher
+    if animation:
+        watcher._anim_dirty = True
+    if getattr(scene, "blockblend_enabled", False):
+        watcher._request_sync()
+
+
+def _get_inflate(obj):
+    from .serialize_mc import get_cube_inflate
+    return get_cube_inflate(obj)
+
+
+def _set_inflate(obj, value):
+    from .serialize_mc import set_cube_inflate
+    meta = obj.get("blockblend_bb")
+    if meta is None or meta.get("type") == "mesh":
+        return
+    if obj.data.users > 1 and value != _get_inflate(obj):
+        obj.data = obj.data.copy()
+    if set_cube_inflate(obj, value):
+        request_sync(bpy.context.scene)
+
+
+def _get_mirror(obj):
+    return bool(obj.get("blockblend_bb", {}).get("mirror", False))
+
+
+def _set_mirror(obj, value):
+    from .serialize_mc import clear_size_cache
+    meta = obj.get("blockblend_bb")
+    if meta is not None and meta.get("type") != "mesh":
+        meta["mirror"] = value
+        clear_size_cache()
+        request_sync(bpy.context.scene)
+
+
+def _get_mesh_shading(obj):
+    return int(obj.get("blockblend_bb", {}).get("shading") == "smooth")
+
+
+def _set_mesh_shading(obj, value):
+    meta = obj.get("blockblend_bb")
+    if meta is not None and meta.get("type") == "mesh":
+        meta["shading"] = "smooth" if value else "flat"
+        for polygon in obj.data.polygons:
+            polygon.use_smooth = bool(value)
+        request_sync(bpy.context.scene)
+
+
+def _set_bone_hidden(bone, value):
+    from .serialize_mc import sync_group_visibility
+    bone.hide = value
+    scene = bpy.context.scene
+    if scene is not None:
+        for arm in scene.objects:
+            if arm.type == 'ARMATURE' and arm.data == bone.id_data:
+                sync_group_visibility(arm, scene.objects)
+        request_sync(scene)
+
+
+def _active_entry(scene):
+    from . import animlib
+    from .ui import _mcblend_arm
+    arm = _mcblend_arm(scene)
+    return arm, animlib.current(arm)[0]
+
+
+def _molang_property(field, label):
+    def get(scene):
+        _, entry = _active_entry(scene)
+        return (entry or {}).get(field, "")
+
+    def set(scene, value):
+        from . import animlib
+        arm, entry = _active_entry(scene)
+        if entry and animlib.set_entry_field(arm, entry["id"], field, value):
+            request_sync(scene, animation=True)
+
+    return bpy.props.StringProperty(name=label, get=get, set=set)
+
+
+def _get_anim_loop(scene):
+    from .animlib import LOOP_VALUES
+    _, entry = _active_entry(scene)
+    return LOOP_VALUES.index((entry or {}).get("loop", "once"))
+
+
+def _set_anim_loop(scene, value):
+    from . import animlib
+    arm, entry = _active_entry(scene)
+    if entry and 0 <= value < len(animlib.LOOP_VALUES):
+        animlib.set_entry_loop(arm, entry["id"], animlib.LOOP_VALUES[value], bpy.data)
+        request_sync(scene, animation=True)
+
+
+def _scene_toggle(name, label, default):
+    def get(scene):
+        addon = bpy.context.preferences.addons.get(__package__)
+        return scene.get(name, getattr(addon.preferences if addon else None, name, default))
+
+    def set_value(scene, value):
+        scene[name] = bool(value)
+
+    return bpy.props.BoolProperty(name=label, default=default, get=get, set=set_value)
+
+
 def register():
+    bpy.types.Object.blockblend_cube_inflate = bpy.props.FloatProperty(
+        name="外扩 (px)", soft_min=-16.0, soft_max=16.0,
+        get=_get_inflate, set=_set_inflate)
+    bpy.types.Object.blockblend_cube_mirror = bpy.props.BoolProperty(
+        name="镜像 UV", get=_get_mirror, set=_set_mirror)
+    bpy.types.Object.blockblend_mesh_shading = bpy.props.EnumProperty(
+        name="着色", items=(("flat", "平直", "", 0), ("smooth", "平滑", "", 1)),
+        get=_get_mesh_shading, set=_set_mesh_shading)
+    bpy.types.Bone.blockblend_group_hidden = bpy.props.BoolProperty(
+        name="在 Blockbench 中隐藏", get=lambda bone: bone.hide, set=_set_bone_hidden)
+    for field, label in _ANIM_MOLANG_PROPS.items():
+        setattr(bpy.types.Scene, f"blockblend_anim_{field}", _molang_property(field, label))
+    bpy.types.Scene.blockblend_anim_loop = bpy.props.EnumProperty(
+        name="循环形式", items=_LOOP_ITEMS, get=_get_anim_loop, set=_set_anim_loop)
     bpy.types.Scene.blockblend_enabled = bpy.props.BoolProperty(
         name="已开启", default=False,
-        description="同步已开启；开启即立即推送一次全量快照，之后 Blender 编辑确认后增量推送；反向同步请使用按钮",
+        description="同步已开启；开启即立即推送一次全量快照，之后 Blender 编辑确认后增量推送，并联动实时交互；接收当前绑定工程的增量",
         update=_on_enabled_changed,
     )
     # 偏好设置（Preferences > Add-ons > BlockBlend）
     bpy.utils.register_class(BlockBlendPreferences)
+    for name, label, default in (
+        ("blockblend_bb_auto_sync", "BB→BL 原地热同步", True),
+        ("blockblend_sync_camera", "视角同步（实验）", False),
+    ):
+        setattr(bpy.types.Scene, name, _scene_toggle(name, label, default))
     bpy.types.Scene.blockblend_status = bpy.props.StringProperty(default="未连接")
     bpy.types.Scene.blockblend_last_sync = bpy.props.StringProperty(default="")
     bpy.types.Scene.blockblend_last_error = bpy.props.StringProperty(
@@ -143,7 +318,9 @@ def register():
 
 def unregister():
     for prop in (
-        "blockblend_enabled",
+        *(f"blockblend_anim_{field}" for field in _ANIM_MOLANG_PROPS),
+        "blockblend_anim_loop", "blockblend_enabled",
+        "blockblend_bb_auto_sync", "blockblend_sync_camera",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
         "blockblend_anim_warning",
         "blockblend_id", "blockblend_active_armature", "blockblend_replace_on_pull",
@@ -153,8 +330,13 @@ def unregister():
     ):
         if hasattr(bpy.types.Scene, prop):
             delattr(bpy.types.Scene, prop)
-    if hasattr(bpy.types.Object, "blockblend_id"):
-        delattr(bpy.types.Object, "blockblend_id")
+    for owner, name in ((bpy.types.Object, "blockblend_id"),
+                        (bpy.types.Object, "blockblend_cube_inflate"),
+                        (bpy.types.Object, "blockblend_cube_mirror"),
+                        (bpy.types.Object, "blockblend_mesh_shading"),
+                        (bpy.types.Bone, "blockblend_group_hidden")):
+        if hasattr(owner, name):
+            delattr(owner, name)
     try:
         bpy.utils.unregister_class(BlockBlendPreferences)
     except RuntimeError:

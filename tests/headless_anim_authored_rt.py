@@ -1,17 +1,5 @@
-"""真实 Blender headless：pose 采样只导"亲手 K 过关键帧"的帧动画(2026-09-06)。
-
-用户决策（对比 mcblend 后）：维持现状，**不**做 mcblend 那种"全局关键帧
-时刻整树 pose 烘焙"（IK/约束带动的骨也会被烤进 payload）。我们只导出
-Blender 里真的有关键帧的骨头/帧：
-- 一条动画只有手动关键帧（frame 2、10，只 K 骨 b1 的 rotation）；
-- 同骨架里 b2 是同步骨(id 在 bb_bones)，但自身没有关键帧，只被 Copy
-  Rotation 约束跟着 b1 转（在评估视图里确实在动）；
-- 断言：payload.animations 只含 b1，且 rotation 只有这 2 个作者帧时刻
-  （时间 = (f-1)/fps，无中间补帧）；b2 不出现（不被烘焙）。
-
-回归价值：若未来按 mcblend 参考把采样改成整树烘焙/并集时刻，本测试立刻
-标红。运行：Blender --background --factory-startup --python tests/headless_anim_authored_rt.py
-"""
+"""Verify sparse authored keys, adaptive Bezier fidelity and evaluated constraints."""
+import math
 import sys
 import os
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -103,13 +91,22 @@ expected = sorted([1.0 / 24.0, 9.0 / 24.0])  # (f-1)/fps
 assert len(rot) == 2, rot
 assert all(abs(t - e) < 1e-3 for t, e in zip(times, expected)), (times, expected)
 
-# 2. Bezier 曲线段: 必须烘焙中间整数帧以保证 Blender ↔ Blockbench 视觉 1:1
+# 2. Bezier 曲线段: 保留作者帧并验证自适应采样的播放误差。
 for fc in _anim_fcurves(a, arm):
     for kp in fc.keyframe_points:
         kp.interpolation = 'BEZIER'
 pl_bez, _ = serialize_mc_scene(scene, 16.0, anim_dirty=True, return_ignored=True)
 rot_bez = pl_bez["animations"][0]["bones"]["b1"]["rotation"]
-assert len(rot_bez) == 9, f"Bezier segment frames 2..10 must bake 9 samples: {rot_bez}"
+assert rot_bez[0]["time"] == round(expected[0], 4)
+assert rot_bez[-1]["time"] == round(expected[1], 4)
+assert len(rot_bez) > 2
+fc = next(fc for fc in _anim_fcurves(a, arm) if fc.array_index == 1)
+for left, right in zip(rot_bez, rot_bez[1:]):
+    for i in range(9):
+        mix = i / 8
+        time = left["time"] + mix * (right["time"] - left["time"])
+        estimate = left["value"][2] + mix * (right["value"][2] - left["value"][2])
+        assert abs(estimate - math.degrees(fc.evaluate(1 + time * 24))) < 0.2
 # 3. 真正改变相对姿态的约束(同级 Copy Rotation): 必须求值并导出以保证视觉 1:1
 con_sib = arm.pose.bones["Static"].constraints.new('COPY_ROTATION')
 con_sib.target = arm

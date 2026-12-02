@@ -1895,3 +1895,19 @@ def test_serialize_survives_singular_parent_matrix():
     assert "uC" in cube_ids, "奇异父下的 cube 也要输出"
     c = payload["cubes"][0]
     assert c["size"] == [2.0, 2.0, 2.0], "尺寸照常（dimensions 与父矩阵无关）"
+
+
+def test_incremental_bone_visibility_keeps_descendant_geometry_out():
+    from blender_addon.serializer import object_fingerprints, to_incremental
+
+    head = dict(id="head", name="Head", parent="bb_root", pivot=[0, 0, 0])
+    hat = dict(id="hat", name="Hat", parent="head", pivot=[0, 1, 0])
+    cube = dict(id="box", bone="hat", visibility=True)
+    before = dict(bones=[head, hat], cubes=[cube])
+    old = object_fingerprints(before)
+    hidden = dict(before, bones=[dict(head, visibility=False), hat])
+    delta, _ = to_incremental(hidden, old)
+    assert delta["bones"] == [hidden["bones"][0]]
+    assert delta["cubes"] == []
+    explicit = dict(before, bones=[dict(head, visibility=True), hat])
+    assert object_fingerprints(explicit) == old

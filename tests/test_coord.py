@@ -354,3 +354,16 @@ def test_rot_uv_corner_matches_blockbench_uv_to_local_clockwise():
     # Explicit spot check: at 90° CW, 3D TL (0,0) samples UV SW (0,1); at 270°, UV NE (1,0).
     assert rot_uv_corner((0, 0), 1) == (0, 1)
     assert rot_uv_corner((0, 0), 3) == (1, 0)
+
+
+def test_camera_preview_coordinates_follow_the_model_origin():
+    from blender_addon.coord import camera_from_bb, camera_to_bb
+
+    for centered, offset in ((True, 0), (False, 8)):
+        eye = (1.5, 2, -3)
+        target = (0.25, -0.5, 1.5)
+        camera = camera_to_bb(eye, target, True, centered_grid=centered, zoom=2, fov=55)
+        assert camera["position"] == [offset - 24, -48, offset + 32]
+        assert camera["target"] == [offset - 4, 24, offset - 8]
+        assert (camera["ortho"], camera["zoom"], camera["fov"]) == (True, 2, 55)
+        assert camera_from_bb(camera, centered_grid=centered) == (eye, target)

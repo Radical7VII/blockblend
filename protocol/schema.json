@@ -11,21 +11,10 @@
     "scale": { "type": "number", "minimum": 0 },
     "textures": {
       "type": "array",
-      "description": "纹理位图（BB→BL，2026-08-18）：BL 端创建 Blender image 赋给材质。可选：旧端/无位图时不带",
-      "items": {
-        "type": "object",
-        "required": ["name", "width", "height"],
-        "properties": {
-          "name": { "type": "string" },
-          "width": { "type": "number", "minimum": 1 },
-          "height": { "type": "number", "minimum": 1 },
-          "source": {
-            "type": "string",
-            "description": "PNG 位图 base64（data URL 或纯 base64）。可选：拿不到位图时 BL 端用户手动指定"
-          }
-        }
-      }
+      "description": "BB→BL PNG 位图，按纹理名更新 Blender Image",
+      "items": { "$ref": "#/$defs/texture" }
     },
+    "event_seq": { "type": "integer", "minimum": 0, "description": "/snapshot 对应的事件游标" },
     "seq": {
       "type": "integer",
       "minimum": 0,
@@ -46,7 +35,7 @@
     "revision": {
       "type": "integer",
       "minimum": 0,
-      "description": "Blockbench 当前工程已应用的同步版本号（每次成功 /sync 递增）；可选"
+      "description": "Blockbench 当前工程已应用的同步版本号（每次成功 /sync、model_changed 或 texture_changed 递增）；可选"
     },
     "request_id": {
       "type": "string",
@@ -73,12 +62,17 @@
       "type": "boolean",
       "description": "BB 工程坐标系是否居中（F2.6，2026-08-23）：false = 角点原点（Java block/item，0..16），BL 端导入时 cube origin/pivot 与 bone pivot 的 X/Z 轴 −8 居中并在 armature 记录标记，推回时对称 +8；true/缺失 = 居中（Bedrock/generic，−8..8），不偏移。可选（旧端无）"
     },
+    "active_animation_id": { "type": ["string", "null"] },
+    "playing_animation_ids": { "type": "array", "items": { "type": "string" } },
+    "timeline_time": { "type": "number" },
+    "molang_variables": { "type": "string" },
     "bones": {
       "type": "array",
       "items": {
         "type": "object",
         "required": ["id", "name", "parent", "pivot", "rotation"],
         "properties": {
+          "visibility": { "type": "boolean", "default": true },
           "id": { "type": "string" },
           "name": { "type": "string" },
           "parent": { "type": ["string", "null"] },
@@ -189,6 +183,85 @@
     }
   },
   "$defs": {
+    "texture": {
+      "type": "object",
+      "required": ["name", "width", "height"],
+      "properties": {
+        "name": { "type": "string" },
+        "width": { "type": "number", "minimum": 1 },
+        "height": { "type": "number", "minimum": 1 },
+        "source": { "type": "string", "description": "PNG data URL 或纯 base64" },
+        "fingerprint": { "type": "string", "description": "源 PNG 内容指纹" }
+      }
+    },
+    "cameraPayload": {
+      "type": "object",
+      "required": ["position", "target", "ortho"],
+      "properties": {
+        "position": { "$ref": "#/$defs/vec3", "description": "观察点，使用 BB 模型网格坐标" },
+        "target": { "$ref": "#/$defs/vec3", "description": "观察目标，使用 BB 模型网格坐标" },
+        "ortho": { "type": "boolean" },
+        "zoom": { "type": "number", "exclusiveMinimum": 0 },
+        "fov": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180 },
+        "target_project_id": { "type": "string" }
+      }
+    },
+    "eventsResponse": {
+      "type": "object",
+      "required": ["seq", "events"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 0 },
+        "session_id": { "type": "string" },
+        "history_lost": { "type": "boolean" },
+        "events": { "type": "array", "items": { "$ref": "#/$defs/liveEvent" } }
+      }
+    },
+    "liveEvent": {
+      "type": "object",
+      "required": ["seq", "type", "payload", "ts"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "type": {
+          "enum": ["mode_changed", "anim_state_changed", "timeline_changed", "selection_changed",
+                   "model_changed", "texture_changed", "camera_changed"]
+        },
+        "payload": {
+          "type": "object",
+          "required": ["project_id"],
+          "properties": { "project_id": { "type": "string" } }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "model_changed" } } },
+          "then": { "properties": { "payload": {
+            "required": ["revision", "payload"],
+            "properties": {
+              "revision": { "type": "integer", "minimum": 0 },
+              "payload": { "$ref": "#", "required": ["deleted"] }
+            }
+          } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "texture_changed" } } },
+          "then": { "properties": { "payload": {
+            "required": ["revision", "textures"],
+            "properties": {
+              "revision": { "type": "integer", "minimum": 0 },
+              "textures": { "type": "array", "items": { "$ref": "#/$defs/texture" } }
+            }
+          } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "camera_changed" } } },
+          "then": { "properties": { "payload": {
+            "required": ["camera"],
+            "properties": { "camera": { "$ref": "#/$defs/cameraPayload" } }
+          } } }
+        }
+      ]
+    },
     "vec3": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
     "vec2": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
     "cube_face_uv": {
@@ -198,6 +271,98 @@
         "uv": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
         "rotation": { "type": "number" },
         "texture": { "type": ["string", "null"], "description": "可选面级纹理名；缺失时沿用 cube.texture 或保留接收端原值" }
+      }
+    },
+    "mode": {
+      "type": "object",
+      "required": ["mode"],
+      "properties": {
+        "mode": { "enum": ["edit", "animate"] },
+        "target_project_id": { "type": "string" },
+        "active_anim_id": { "type": "string" },
+        "time": { "type": "number" }
+      }
+    },
+    "stable_ids": { "type": "array", "items": { "type": "string" } },
+    "timeline": {
+      "type": "object",
+      "required": ["time"],
+      "properties": {
+        "time": { "type": "number" },
+        "playing": { "type": "boolean" },
+        "target_project_id": { "type": "string" }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "properties": {
+        "bones": { "$ref": "#/$defs/stable_ids" },
+        "cubes": { "$ref": "#/$defs/stable_ids" },
+        "meshes": { "$ref": "#/$defs/stable_ids" },
+        "target_project_id": { "type": "string" }
+      }
+    },
+    "pose": {
+      "type": "object",
+      "required": ["frame", "time", "bones"],
+      "properties": {
+        "frame": { "type": "number" },
+        "time": { "type": "number" },
+        "clear": { "type": "boolean" },
+        "target_project_id": { "type": "string" },
+        "bones": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["rotation", "position", "scale"],
+            "properties": {
+              "rotation": { "$ref": "#/$defs/vec3" },
+              "position": { "$ref": "#/$defs/vec3" },
+              "scale": { "$ref": "#/$defs/vec3" }
+            }
+          }
+        }
+      }
+    },
+    "state": {
+      "type": "object",
+      "required": ["project_id", "project_name", "session_id", "revision", "mode",
+        "active_animation_id", "playing_animation_ids", "timeline_time",
+        "molang_variables", "selection", "event_seq"],
+      "properties": {
+        "project_id": { "type": ["string", "null"] },
+        "project_name": { "type": ["string", "null"] },
+        "session_id": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 0 },
+        "mode": { "enum": ["edit", "animate"] },
+        "active_animation_id": { "type": ["string", "null"] },
+        "playing_animation_ids": { "$ref": "#/$defs/stable_ids" },
+        "timeline_time": { "type": "number" },
+        "molang_variables": { "type": "string" },
+        "selection": {
+          "$ref": "#/$defs/selection",
+          "required": ["bones", "cubes", "meshes"]
+        },
+        "event_seq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "live_event": {
+      "type": "object",
+      "required": ["seq", "type", "payload", "ts"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "type": { "enum": ["mode_changed", "anim_state_changed", "timeline_changed", "selection_changed"] },
+        "payload": { "type": "object" },
+        "ts": { "type": "number", "description": "Unix timestamp in milliseconds" }
+      }
+    },
+    "events": {
+      "type": "object",
+      "required": ["seq", "events"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 0 },
+        "events": { "type": "array", "items": { "$ref": "#/$defs/live_event" } },
+        "session_id": { "type": "string" }
       }
     },
     "keyframe": {

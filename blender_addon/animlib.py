@@ -112,6 +112,7 @@ def init_managed_action(action: Any, name: str, anim_id: str,
     注册表时代 canonical 在 arm 的 entry 上,这里写 action 镜像(旧文件迁移
     时会读它重建 entry;active 快速路径读 id)。新代码请用 add/upsert。
     """
+    action.use_fake_user = True
     _s(action, "blockblend_id", anim_id)
     if origin is not None:
         _s(action, "blockblend_origin", origin)
@@ -131,6 +132,7 @@ def set_loop(action: Any, loop: str) -> str:
     _s(action, "blockblend_loop", loop)
     try:
         action.use_cyclic = (loop == "loop")
+        _s(action, "blockblend_last_cyclic", bool(action.use_cyclic))
     except Exception:
         pass
     return loop
@@ -229,6 +231,8 @@ def normalize_entry(e: dict) -> dict:
         "frame_start": _num(e.get("frame_start")),
         "frame_end": _num(e.get("frame_end")),
     }
+    if e.get("action_seen") and out["action"]:
+        out["action_seen"] = True
     for k in ANIM_FIELDS:
         v = e.get(k)
         if v:
@@ -328,6 +332,7 @@ def ensure_entries(arm: Any, actions_iter: Optional[Iterable[Any]] = None,
             "loop": str(_g(a, "blockblend_loop", "once") or "once"),
             "origin": str(_g(a, "blockblend_origin", "blender") or "blender"),
             "action": str(getattr(a, "name", "")) or None,
+            "action_seen": True,
             "frame_start": fs,
             "frame_end": fe,
         })
@@ -418,6 +423,7 @@ def add_entry(bpy_data: Any, arm: Any, action: Optional[Any] = None,
         "id": aid, "name": nm, "loop": loop, "origin": origin,
         "action": str(getattr(action, "name", "")) if action is not None else None,
         "frame_start": frame_start, "frame_end": frame_end,
+        "action_seen": action is not None,
     }
     if extra:
         entry_dict.update({k: v for k, v in extra.items()
@@ -440,6 +446,7 @@ def upsert_entry(bpy_data: Any, arm: Any, entry: dict,
     if action is None and e.get("action"):
         action = entry_action(bpy_data, e)
     if action is not None:
+        e.update(action=action.name, action_seen=True)
         init_managed_action(
             action, e["name"], e["id"], loop=e["loop"],
             frame_start=e.get("frame_start"), frame_end=e.get("frame_end"),
@@ -491,11 +498,24 @@ def set_entry_name(bpy_data: Any, arm: Any, anim_id: str,
         except Exception:
             pass
     e["name"] = str(new_name)
-    e["action"] = str(getattr(a, "name", new_name)) if a is not None else new_name
+    e["action"] = str(getattr(a, "name", new_name)) if a is not None else e.get("action")
     lst = [x if x["id"] != anim_id else normalize_entry(e)
            for x in entries(arm)]
     store(arm, lst)
     return True
+
+
+def set_entry_field(arm: Any, anim_id: str, field: str, value: Any) -> bool:
+    """Store an animation-level Molang expression. An empty value clears it."""
+    if field not in ANIM_FIELDS or not isinstance(value, str):
+        return False
+    lst = entries(arm)
+    for entry in lst:
+        if entry["id"] == anim_id:
+            entry[field] = value
+            store(arm, lst)
+            return True
+    return False
 
 
 def set_entry_loop(arm: Any, anim_id: str, loop: str,
@@ -550,13 +570,14 @@ def current(arm: Any) -> Tuple[Optional[dict], Optional[Any]]:
     return (None, a)
 
 
-def activate(scene: Any, arm: Any, target: Any) -> bool:
+def activate(scene: Any, arm: Any, target: Any, *, apply_scene_state: bool = True) -> bool:
     """设当前编辑动画。target = entry dict | anim_id str | action。
 
     - 有注册表:按 anim_id/entry;action 缺失自动重建空 action(blender 轨
       不丢;bb 轨跳过)。
     - 无注册表(legacy):target 为 action 时走旧 activate_action 语义。
     切走前把 scene 帧范围写回旧 entry/action,切回时套上新的(帧长随动画)。
+    导入时由调用方设置时间轴和预览，可仅绑定 Action。
     """
     if not has_registry(arm):
         # legacy: 仅支持 action
@@ -577,7 +598,8 @@ def activate(scene: Any, arm: Any, target: Any) -> bool:
     # 或 prev 尚无记录帧长=新建)时才回写;导入后从未被 activate 加载的轨
     # (scene 是别的时间轴状态)不回写,防盖掉导入帧长。
     prev_e, prev_a = current(arm)
-    if prev_e is not None and prev_e["id"] != anim_id:
+    if (apply_scene_state and prev_e is not None and prev_e["id"] != anim_id
+            and not getattr(prev_a, "use_frame_range", False)):
         prev_owned = _scene_owner.get(id(arm)) == prev_e["id"]
         prev_unknown = (prev_e.get("frame_end") is None)
         if prev_owned or prev_unknown:
@@ -594,7 +616,8 @@ def activate(scene: Any, arm: Any, target: Any) -> bool:
                 _s(prev_a, "blockblend_frame_start", fs)
                 _s(prev_a, "blockblend_frame_end", fe)
     # 本调用将由我们把 target 的 stored frames 套到 scene(或为其记录当前)
-    _scene_owner[id(arm)] = anim_id
+    if apply_scene_state:
+        _scene_owner[id(arm)] = anim_id
     # 解析/重建内容 action
     try:
         import bpy as _b
@@ -610,7 +633,7 @@ def activate(scene: Any, arm: Any, target: Any) -> bool:
                             frame_start=entry.get("frame_start"),
                             frame_end=entry.get("frame_end"),
                             origin=entry.get("origin") or "blender")
-        entry["action"] = str(getattr(action, "name", ""))
+        entry.update(action=action.name, action_seen=True)
         lst = [x if x["id"] != anim_id else entry for x in entries(arm)]
         store(arm, lst)
     if action is None:
@@ -619,9 +642,14 @@ def activate(scene: Any, arm: Any, target: Any) -> bool:
         ad = getattr(arm, "animation_data", None)
         if ad is None:
             raise AttributeError("no animation_data")
+        if apply_scene_state and hasattr(scene, "blockblend_molang_preview"):
+            from . import molang_preview
+            molang_preview.prepare_action_switch(scene, arm)
         ad.action = action
     except Exception:
         return False
+    if not apply_scene_state:
+        return True
     fs, fe = entry.get("frame_start"), entry.get("frame_end")
     if fs is None and fe is None:
         try:
@@ -642,6 +670,11 @@ def activate(scene: Any, arm: Any, target: Any) -> bool:
                 scene.frame_end = fe
             except Exception:
                 pass
+    if hasattr(scene, "blockblend_molang_preview"):
+        from . import molang_preview
+        with molang_preview.pause():
+            scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
+        molang_preview.sync_for_arm(scene, arm)
     return True
 
 
@@ -714,7 +747,7 @@ def remove_managed_action(bpy_data: Any, action: Any, arm: Any = None) -> None:
     """legacy:删除动作库 action;若是 armature active 先摘除。"""
     if not is_managed(action):
         return
-    if arm is not None and current_action(arm) is action:
+    if arm is not None and current_action(arm) == action:
         try:
             arm.animation_data.action = None
         except Exception:
@@ -725,11 +758,12 @@ def remove_managed_action(bpy_data: Any, action: Any, arm: Any = None) -> None:
 def _drop_action(bpy_data: Any, action: Any, arm: Any = None) -> None:
     if action is None:
         return
-    if arm is not None and current_action(arm) is action:
+    if arm is not None and current_action(arm) == action:
         try:
             arm.animation_data.action = None
         except Exception:
             pass
+    action.use_fake_user = False
     try:
         bpy_data.actions.remove(action, do_unlink=True)
     except Exception:
@@ -749,13 +783,7 @@ def _remove_action_by_id(bpy_data: Any, anim_id: str) -> None:
         items = []
     for a in items:
         if str(_g(a, "blockblend_id") or "") == anim_id:
-            try:
-                bpy_data.actions.remove(a, do_unlink=True)
-            except Exception:
-                try:
-                    bpy_data.actions.remove(a)
-                except Exception:
-                    pass
+            _drop_action(bpy_data, a)
             return
 
 
@@ -799,6 +827,8 @@ def capture_current_scene_range(scene: Any) -> None:
         action = current_action(target)
     if action is None:
         return
+    if getattr(action, "use_frame_range", False):
+        return
     fs, fe = int(scene.frame_start), int(scene.frame_end)
     _s(action, 'blockblend_frame_start', fs)
     _s(action, 'blockblend_frame_end', fe)
@@ -807,36 +837,91 @@ def capture_current_scene_range(scene: Any) -> None:
         store(target, [entry if e['id'] == entry['id'] else e for e in entries(target)])
 
 
-def reconcile_native_actions(bpy_data: Any, arm: Any, scene: Any) -> None:
-    """Follow native Action creation/copy/rename on a managed rig.
+def _native_frames(action):
+    if getattr(action, "use_frame_range", False):
+        return int(round(action.frame_start)), int(round(action.frame_end))
+    return stored_frames(action)
 
-    Existing entries retain their IDs. An assigned copy may carry the source ID,
-    so resolve the existing owner before adopting the copy with a fresh ID.
-    Unlinking an Action is not deletion of the animation library entry.
-    """
+
+def reconcile_native_actions(bpy_data: Any, arm: Any, scene: Any) -> None:
+    """Follow native Action edits and preserve the identity of copied tracks."""
     if not has_registry(arm):
         return
+    try:
+        actions = list(bpy_data.actions)
+    except (AttributeError, TypeError):
+        actions = None
+    by_name = {a.name: a for a in actions or ()}
+    by_id = {}
+    for action in actions or ():
+        aid = _g(action, "blockblend_id")
+        if aid:
+            by_id.setdefault(str(aid), []).append(action)
+
     original = entries(arm)
     updated = []
     owners = {}
     for entry in original:
-        action = entry_action(bpy_data, entry)
-        if action is not None:
-            owners[entry['id']] = action
-            entry = dict(entry, name=action.name, action=action.name)
+        aid = entry["id"]
+        name = entry.get("action")
+        candidate = by_name.get(name)
+        matches = by_id.get(aid, ())
+        if candidate is not None and _g(candidate, "blockblend_id") == aid:
+            action = candidate
+        elif len(matches) == 1:
+            action = matches[0]
+        else:
+            action = None
+        if action is None:
+            if (actions is not None and name and not matches
+                    and (entry["origin"] != "bb" or entry.get("action_seen"))):
+                continue
+            updated.append(entry)
+            continue
+
+        owners[aid] = action
+        entry = dict(entry, name=action.name, action=action.name, action_seen=True)
+        if not getattr(action, "use_fake_user", False):
+            action.use_fake_user = True
+        cyclic = bool(getattr(action, "use_cyclic", False))
+        last = _g(action, "blockblend_last_cyclic", entry["loop"] == "loop")
+        if cyclic != bool(last):
+            if cyclic:
+                entry["loop"] = "loop"
+            elif entry["loop"] == "loop":
+                entry["loop"] = "once"
+        if _g(action, "blockblend_loop") != entry["loop"]:
+            _s(action, "blockblend_loop", entry["loop"])
+        if _g(action, "blockblend_last_cyclic") != cyclic:
+            _s(action, "blockblend_last_cyclic", cyclic)
+        if getattr(action, "use_frame_range", False):
+            fs, fe = _native_frames(action)
+            entry.update(frame_start=fs, frame_end=fe)
+            if stored_frames(action) != (fs, fe):
+                _s(action, "blockblend_frame_start", fs)
+                _s(action, "blockblend_frame_end", fe)
         updated.append(entry)
     if updated != original:
         store(arm, updated)
-    ad = getattr(arm, 'animation_data', None)
-    active = getattr(ad, 'action', None) if ad is not None else None
-    if active is None or any(a is active for a in owners.values()):
+
+    ad = getattr(arm, "animation_data", None)
+    active = getattr(ad, "action", None)
+    if active is None or any(a == active for a in owners.values()):
         return
-    inherited_id = str(_g(active, 'blockblend_id') or '')
-    source = next((e for e in updated if e['id']==inherited_id), None)
-    aid = new_animation_id() if inherited_id in owners else inherited_id or new_animation_id()
-    fs, fe = stored_frames(active)
+    inherited_id = str(_g(active, "blockblend_id") or "")
+    source = next((e for e in updated if e["id"] == inherited_id), None)
+    aid = new_animation_id() if inherited_id in by_id and (
+        inherited_id in owners or len(by_id[inherited_id]) > 1
+    ) else inherited_id or new_animation_id()
+    fs, fe = _native_frames(active)
+    loop = _g(active, "blockblend_loop", "once")
+    cyclic = bool(getattr(active, "use_cyclic", False))
+    if cyclic:
+        loop = "loop"
+    elif loop == "loop":
+        loop = "once"
     add_entry(bpy_data, arm, action=active, name=active.name, anim_id=aid,
-              origin='blender', loop=_g(active, 'blockblend_loop', 'once') or 'once',
+              origin="blender", loop=loop,
               frame_start=fs if fs is not None else int(scene.frame_start),
               frame_end=fe if fe is not None else int(scene.frame_end),
               extra=source)

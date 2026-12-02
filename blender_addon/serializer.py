@@ -578,7 +578,10 @@ def _obj_sig(obj: Any) -> tuple:
         tuple(float(v) for v in scl) if scl else (),
         _bbox_sig(obj) if otype == 'MESH' else (),
         _uv_sig(obj) if otype == 'MESH' else (),
-        (_cube_inflate(obj), _cube_visible(obj), _mirror_of(obj)) if otype == 'MESH' else (),
+        (_cube_inflate(obj), _mirror_of(obj),
+         bool((getattr(obj, "get", lambda *_: None)("blockblend_bb") or {}).get("mirror")))
+        if otype == 'MESH' else (),
+        _cube_visible(obj) if otype in ('EMPTY', 'MESH') else True,
     )
 
 
@@ -885,6 +888,10 @@ def _cube_visible(obj: Any) -> bool:
     hide_get() 依赖 view layer，离线/异常环境取不到就只看 hide_viewport。
     """
     hidden = bool(getattr(obj, "hide_viewport", False))
+    get = getattr(obj, "get", None)
+    if get is not None and get("blockblend_group_hidden"):
+        stored_visibility = get("blockblend_bb", {}).get("visibility", True)
+        return not hidden and bool(get("blockblend_group_saved_eye", stored_visibility))
     try:
         hidden = hidden or bool(obj.hide_get())
     except Exception:
@@ -954,6 +961,7 @@ def _serialize_bones_cubes(objects: Any, scale: float):
             rec = {
                 "id": bid, "name": obj.name, "parent": parent_id,
                 "rotation": coord.rotation_from_xzy_euler(e),
+                "visibility": _cube_visible(obj),
             }
             if len(_part_cache) >= _PART_CACHE_LIMIT:
                 _part_cache.clear()
@@ -1263,8 +1271,8 @@ def object_fingerprints(payload: Dict) -> Dict[str, str]:
     for b in payload.get("bones") or []:
         parent = b.get("parent") or BB_ROOT
         local = _sub3(_vec3(b.get("pivot")), abs_p.get(parent, [0.0, 0.0, 0.0]))
-        fps[f"b:{b['id']}"] = _stable_hash(
-            f"bone|{b.get('name')}|{parent}|{local}|{b.get('rotation')}")
+        geometry = _stable_hash(f"bone|{b.get('name')}|{parent}|{local}|{b.get('rotation')}")
+        fps[f"b:{b['id']}"] = f"{geometry}:{b.get('visibility', True) is not False}"
     for c in payload.get("cubes") or []:
         parent = c.get("bone") or BB_ROOT
         pp = abs_p.get(parent, [0.0, 0.0, 0.0])
@@ -1272,7 +1280,7 @@ def object_fingerprints(payload: Dict) -> Dict[str, str]:
         local_pv = _sub3(_vec3(c.get("pivot")), pp)
         fps[f"c:{c['id']}"] = _stable_hash(
             f"cube|{c.get('name')}|{parent}|{local_o}|{c.get('size')}|"
-            f"{local_pv}|{c.get('rotation')}|{c.get('inflate')}|{c.get('uv')}|"
+            f"{local_pv}|{c.get('rotation')}|{c.get('inflate')}|{c.get('mirror') is True}|{c.get('uv')}|"
             f"{c.get('texture')}|{c.get('texture_size')}|{c.get('visibility')}")
     for m in payload.get("meshes") or []:
         parent = m.get("bone") or BB_ROOT
@@ -1319,14 +1327,20 @@ def to_incremental(payload: Dict,
     inc["cubes"] = _changed("c", payload.get("cubes") or [])
     # BB stores absolute model pivots. A moved ancestor requires the current
     # descendant coordinates too, even if their relative fingerprints match.
-    affected = {b["id"] for b in inc["bones"]}
+    # The visibility suffix does not change descendants' absolute transforms.
+    affected = set()
+    changed_bones = {b["id"] for b in inc["bones"]}
+    for bid in changed_bones:
+        key = f"b:{bid}"
+        if curr_fps[key].partition(":")[0] != prev_fps.get(key, "").partition(":")[0]:
+            affected.add(bid)
     bones = payload.get("bones") or []
     while True:
         expanded = affected | {b["id"] for b in bones if b.get("parent") in affected}
         if expanded == affected:
             break
         affected = expanded
-    inc["bones"] = [b for b in bones if b["id"] in affected]
+    inc["bones"] = [b for b in bones if b["id"] in affected or b["id"] in changed_bones]
     changed_cubes = {c["id"] for c in inc["cubes"]}
     inc["cubes"] = [c for c in payload.get("cubes") or []
                     if c["id"] in changed_cubes or c.get("bone") in affected]

@@ -73,6 +73,7 @@ class MockGroup {
     this.name = opts.name;
     this.origin = opts.origin;
     this.rotation = opts.rotation;
+    this.visibility = opts.visibility !== false;
     this.children = [];
     this.mesh = new MockMesh();
     groups.set(this.uuid, this);
@@ -834,39 +835,105 @@ test('cube 换父（更新路径）→ BB Cube 重挂新 bone，origin/pivot 应
   assert.equal(cubes.size, 2, '复用更新路径，不复制新 cube');
 });
 
-test('applyPose 不 overlay、不写 kf（避免钉 rest 盖住播放）', () => {
+test('scoped pose preserves animation on untouched bones and clears on playback, edit and sync', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
   resetAnimMocks();
   const full = fullPayload(); full.scene_id = 'pose-test';
   applier.apply(full);
-  const savedAnimator = globalThis.Animator;
-  globalThis.Animator = { open: true, preview() {} };
+  const bone = applier.boneNodes.b1;
+  const hat = applier.boneNodes.b2;
+  const saved = { Animator: globalThis.Animator, Modes: globalThis.Modes, Timeline: globalThis.Timeline };
+  globalThis.Modes = { animate: true };
+  globalThis.Timeline = { time: 0, playing: false, setTime(time) { this.time = time; } };
+  globalThis.Animator = { open: false, preview() {
+    bone.mesh.rotation.set(0, 0, 0);
+    hat.mesh.scale.set(0, 0, 0);
+  } };
+  const pose = {
+    frame: 30, time: 1.25,
+    bones: { b1: { rotation: [0, 90, 0], position: [1, 2, 3], scale: [1, 2, 1] } },
+  };
+  const assertCleared = () => {
+    Animator.preview();
+    applier.applyExternalPose();
+    assert.equal(bone.mesh.rotation.y, 0);
+    assert.equal(hat.mesh.scale.x, 0);
+  };
   try {
-    const b1 = applier.boneNodes['b1'];
-    const r0 = b1.mesh.rotation.y;
-    const r = applier.applyPose({
-      frame: 30, time: 1.25,
-      bones: {
-        b1: { rotation: [0, 10, 0], position: [1, 2, 3], scale: [1, 2, 1] },
-      },
-    });
-    assert.equal(r.ok, true);
-    assert.equal(b1.mesh.rotation.y, r0, '不 overlay mesh');
-    assert.equal(animations.size, 0, '不写 keyframe');
+    assert.ok(applier.applyPose(pose).ok);
+    assert.equal(Timeline.time, 1.25);
+    assert.equal(bone.mesh.rotation.y, Math.PI / 2);
+    assert.equal(bone.mesh.position.x, 1);
+    assert.equal(hat.mesh.scale.x, 0);
+    Animator.preview();
+    applier.applyExternalPose();
+    assert.equal(bone.mesh.rotation.y, Math.PI / 2);
+    assert.equal(hat.mesh.scale.x, 0);
+    assert.equal(animations.size, 0);
+
+    applier.applyPose({ ...pose, clear: true });
+    assertCleared();
+    applier.applyPose(pose);
+    Timeline.playing = true;
+    assertCleared();
+    applier.applyTimeline(2);
+    assert.equal(Timeline.time, 1.25);
+    Timeline.playing = false;
+    assertCleared();
+
+    applier.applyPose(pose);
+    Modes.animate = false;
+    assertCleared();
+    Modes.animate = true;
+    assertCleared();
+
+    applier.applyPose(pose);
+    assert.ok(applier.apply(full).ok);
+    assertCleared();
+    applier.applyTimeline(2);
+    assert.equal(Timeline.time, 2);
   } finally {
-    globalThis.Animator = savedAnimator;
+    Object.assign(globalThis, saved);
     resetAnimMocks();
   }
 });
 
-test('applyExternalPose 为空操作', () => {
+test('selection resolves stable ids, opens parents and refreshes the transformer', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
-  const full = fullPayload(); full.scene_id = 'pose-test2';
-  applier.apply(full);
-  const b1 = applier.boneNodes['b1'];
-  b1.mesh.rotation.y = 0;
-  applier.applyExternalPose();
-  assert.equal(b1.mesh.rotation.y, 0);
+  const full = fullPayload(); full.scene_id = 'selection-test';
+  assert.ok(applier.apply(full).ok);
+  const bone = applier.boneNodes.b1;
+  const cube = applier.cubeNodes.c1;
+  const mesh = new MockPolyMesh({ name: 'poly', origin: [0, 0, 0], rotation: [0, 0, 0] });
+  applier.meshIds.set(mesh, 'stable-mesh');
+  applier.meshNodes['stable-mesh'] = mesh;
+  mesh.parent = bone;
+  let opened = 0;
+  let updates = 0;
+  bone.openUp = () => opened++;
+  const oldTransformer = globalThis.Transformer;
+  Outliner.selected = [];
+  MockGroup.multi_selected = [];
+  globalThis.Transformer = { updateSelection() { updates++; } };
+  try {
+    assert.ok(applier.applySelection({ bones: ['b1'], cubes: ['c1'], meshes: ['stable-mesh'] }).ok);
+    assert.deepEqual(Outliner.selected, [cube, mesh]);
+    assert.deepEqual(MockGroup.multi_selected, [bone]);
+    assert.deepEqual(applier.getStateSnapshot().selection,
+      { bones: ['b1'], cubes: ['c1'], meshes: ['stable-mesh'] });
+    assert.equal(opened, 3);
+    applier.applySelection({});
+    assert.deepEqual(Outliner.selected, []);
+    assert.equal(bone.selected, false);
+    assert.equal(cube.selected, false);
+    assert.equal(mesh.selected, false);
+    assert.equal(updates, 2);
+  } finally {
+    delete Outliner.selected;
+    delete MockGroup.multi_selected;
+    globalThis.Transformer = oldTransformer;
+    polyMeshes.clear();
+  }
 });
 
 test('applyPose 非法 bone 不报错', () => {
@@ -1527,5 +1594,53 @@ test('Undo 快照包含 groups 与新建后的 elements，且完全无变化时�
     Undo.finishEdit = savedFinish;
     if (savedGroupAll) Object.defineProperty(MockGroup, 'all', savedGroupAll);
     else delete (MockGroup as any).all;
+  }
+});
+
+test('bone visibility applies on create and update, with a Canvas visibility refresh', () => {
+  cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
+  lsStore.clear(); simulatePluginRestart();
+  const oldCanvas = Canvas;
+  let refreshed = 0;
+  globalThis.Canvas = { ...oldCanvas, updateVisibility() { refreshed++; } };
+  try {
+    const payload = cubeWith({});
+    const bone = { ...payload.bones[0], id: 'hat', parent: 'bb_root', name: 'Hat' };
+    payload.bones.push({ ...bone, visibility: false });
+    assert.ok(applier.apply(payload).ok);
+    const [group] = groups.values();
+    assert.equal(group.visibility, false);
+    const before = refreshed;
+    assert.ok(applier.apply({ ...payload, bones: [payload.bones[0], bone] }).ok);
+    assert.equal(groups.get(group.uuid), group);
+    assert.equal(group.visibility, true);
+    assert.equal(refreshed, before + 1);
+  } finally {
+    globalThis.Canvas = oldCanvas;
+  }
+});
+
+test('applies and reads the selected preview camera', async () => {
+  const { applier } = await import('./applier.ts');
+  const vec = () => ({ x: 0, y: 0, z: 0, set(x, y, z) { Object.assign(this, { x, y, z }); } });
+  const projectionUpdates = [];
+  const camOrtho = { position: vec(), zoom: 1, updateProjectionMatrix() { projectionUpdates.push('ortho'); } };
+  const camPers = { position: vec(), fov: 45, updateProjectionMatrix() { projectionUpdates.push('persp'); } };
+  let controlUpdates = 0;
+  const preview = {
+    isOrtho: false, camOrtho, camPers,
+    controls: { target: vec(), update() { controlUpdates++; } },
+    setProjectionMode(ortho) { this.isOrtho = ortho; return this; },
+    get camera() { return this.isOrtho ? this.camOrtho : this.camPers; },
+  };
+  globalThis.Preview = { selected: preview };
+  try {
+    const camera = { position: [4, 8, 16], target: [1, 2, 3], ortho: true, zoom: 2, fov: 70 };
+    assert.deepEqual(applier.applyCamera(camera), { ok: true });
+    assert.deepEqual(applier.getCameraSnapshot(), camera);
+    assert.deepEqual(projectionUpdates, ['ortho', 'persp']);
+    assert.equal(controlUpdates, 1);
+  } finally {
+    delete globalThis.Preview;
   }
 });

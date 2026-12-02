@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from . import anim_bake
 from .coord import animation_length, effective_fps, frame_to_time, rotation_delta_near
 from .jsonimport import BONE_TAIL_LENGTH
 from .serializer import _cube_visible  # 可见性判据，与 watcher 轮询共用
@@ -323,6 +324,40 @@ def set_cube_inflate(obj: Any, value: float) -> bool:
     return True
 
 
+def sync_group_visibility(arm, objects):
+    """Apply inherited bone visibility while preserving each mesh's own eye state."""
+    bones = {b.name: b for b in _bones_of(arm)}
+    hidden_by_name = {}
+
+    def group_hidden(bone):
+        if bone is None:
+            return False
+        if bone.name not in hidden_by_name:
+            hidden_by_name[bone.name] = getattr(bone, "hide", False) or group_hidden(bone.parent)
+        return hidden_by_name[bone.name]
+
+    for obj in objects:
+        if getattr(obj, "parent", None) != arm or getattr(obj, "parent_type", None) != 'BONE':
+            continue
+        stored = obj.get("blockblend_bb")
+        if stored is None:
+            continue
+        hidden = group_hidden(bones.get(obj.parent_bone))
+        was_hidden = obj.get("blockblend_group_hidden", False)
+        if hidden and not was_hidden:
+            obj["blockblend_group_saved_eye"] = not obj.hide_get()
+            obj["blockblend_group_hidden"] = True
+            obj.hide_set(True)
+        elif was_hidden and not hidden:
+            visible = obj.get("blockblend_group_saved_eye", stored.get("visibility", True))
+            if "blockblend_group_saved_eye" in obj:
+                del obj["blockblend_group_saved_eye"]
+            del obj["blockblend_group_hidden"]
+            obj.hide_set(not visible)
+        elif hidden and not obj.hide_get():
+            obj.hide_set(True)
+
+
 def _bones_of(arm: Any):
     """bone 数据源：Edit Mode 用 edit_bones（未提交编辑），否则 data bones。
 
@@ -531,8 +566,8 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
             m_self = bone_matrices.get(b.name)
             if m_self is None:
                 raise ValueError("no bone matrix")
-            m_parent = (bone_matrices.get(b.parent.name)
-                        if b.parent is not None else None)
+            parent = anim_bake.synced_parent(b, bone_id_by_name)
+            m_parent = bone_matrices.get(parent.name) if parent is not None else None
             rel = m_self if m_parent is None else (
                 _mat_inv(m_parent) @ m_self)
             if rel is None:
@@ -544,9 +579,9 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
             # armature 空间（平移列 = head_local 绝对），必须父逆才是父空间。
             local_head = (rel[0][3], rel[1][3], rel[2][3])
             rest_pivot_local[b.name] = _pivot_from_bl(local_head, centered_grid)
-            if b.parent is not None and b.parent.name in rest_pivot:
+            if parent is not None:
                 offset = _pivot_from_bl(local_head, True)
-                pivot = [rest_pivot[b.parent.name][i] + offset[i]
+                pivot = [rest_pivot[parent.name][i] + offset[i]
                          for i in range(3)]
         except Exception:
             pass
@@ -576,8 +611,8 @@ def _collect_bone_rest(arm: Any, stored_bones: Dict[str, Any],
 # Empty 体系（serializer.serialize_animations）同构。
 
 _pose_dp_re = re.compile(
-    r'pose\.bones\["([^"]+)"\]\.'
-    r'(rotation_euler|rotation_quaternion|rotation_axis_angle|location|scale)')
+    anim_bake.BONE_PATH.pattern +
+    r'\.(rotation_euler|rotation_quaternion|rotation_axis_angle|location|scale)$')
 _pose_channel_map = {
     "rotation_euler": "rotation",
     "rotation_quaternion": "rotation",
@@ -631,32 +666,10 @@ def _anim_id(action: Any) -> str:
 
 
 def _anim_fcurves(action: Any, arm: Any):
-    """action → fcurve 列表，兼容 Blender 4.4+ action slots。
-
-    4.4 起 Action 无 `.fcurves`，keyframe 在 action slots 的 channelbag
-    （经 bpy_extras.anim_utils.action_get_channelbag_for_slot 取）。
-    """
-    fcurves = getattr(action, "fcurves", None)
-    if fcurves is not None:
-        return list(fcurves)
-    try:
-        from bpy_extras import anim_utils
-    except ImportError:
-        return []
-    slot = None
+    """Read curves from the action slot used for evaluation."""
     ad = getattr(arm, "animation_data", None)
-    if ad is not None:
-        slot = getattr(ad, "action_slot", None)
-    if slot is None:
-        slots = getattr(action, "slots", None)
-        if slots and len(slots) > 0:
-            slot = slots[0]
-    if slot is None:
-        return []
-    cb = anim_utils.action_get_channelbag_for_slot(action, slot)
-    if cb is None:
-        return []
-    return list(getattr(cb, "fcurves", []))
+    slot = getattr(ad, "action_slot", None) if getattr(ad, "action", None) == action else None
+    return anim_bake.action_curves(action, _action_sampling_slot(action, slot))
 
 
 def _action_sampling_slot(action: Any, preferred: Any = None) -> Any:
@@ -689,7 +702,7 @@ def _set_action_for_sampling(animation_data: Any, action: Any) -> Any:
         animation_data.action = action
     except Exception:
         return old_slot
-    slot = _action_sampling_slot(action)
+    slot = _action_sampling_slot(action, getattr(animation_data, "action_slot", None))
     if slot is not None and hasattr(animation_data, "action_slot"):
         try:
             animation_data.action_slot = slot
@@ -724,28 +737,25 @@ def _anim_binding(action: Any, scene: Any, scale: float, fps: float,
 
 
 def _pose_rotation_delta(pb: Any, rest_rot: Dict[str, List[float]],
-                         bname: str) -> List[float]:
+                         bname: str, *, preserve_undefined=False, managed=None) -> Optional[List[float]]:
     """pose bone 当前帧 → BB 内部 rotation delta（相对 rest，度）。"""
     m_self = getattr(pb, "matrix", None)
     if m_self is None:
         return [0.0, 0.0, 0.0]
-    parent = getattr(pb, "parent", None)
-    m_parent = getattr(parent, "matrix", None) if parent is not None else None
+    undefined = None if preserve_undefined else [0.0, 0.0, 0.0]
+    if anim_bake.has_singular_scale(m_self):
+        return undefined
+    parent = anim_bake.synced_parent(pb, managed) if managed is not None else getattr(pb, "parent", None)
+    m_parent = getattr(parent, "matrix", None)
     if m_parent is None:
         rel = m_self
     else:
         inv = _mat_inv(m_parent)
         if inv is None:
-            # Parent bone has singular (e.g. 0-scale) matrix: preserve rest orientation.
-            return [0.0, 0.0, 0.0]
+            return undefined
         rel = inv @ m_self
-    # Degenerate zero-scale self matrix has undefined orientation → delta 0.
-    try:
-        arr = np.asarray(rel, dtype=float)[:3, :3]
-        if float(np.max(np.abs(arr))) < 1e-9:
-            return [0.0, 0.0, 0.0]
-    except Exception:
-        pass
+    if anim_bake.has_singular_scale(rel):
+        return undefined
     e = _mat_to_euler_xzy(rel)
     if e is None:
         return [0.0, 0.0, 0.0]
@@ -754,7 +764,7 @@ def _pose_rotation_delta(pb: Any, rest_rot: Dict[str, List[float]],
 
 
 def _pose_position_delta(pb: Any, rest_pivot_local: Dict[str, List[float]],
-                         bname: str, centered_grid: bool) -> List[float]:
+                         bname: str, centered_grid: bool, *, managed=None) -> List[float]:
     """pose bone 当前帧 → BB 内部 position delta（**父空间**位移）。
 
     2026-08-23 修（用户实测「转父骨骼子 cube 跟着飘」）：position 是
@@ -767,7 +777,7 @@ def _pose_position_delta(pb: Any, rest_pivot_local: Dict[str, List[float]],
     if m is None:
         return [0.0, 0.0, 0.0]
     try:
-        parent = getattr(pb, "parent", None)
+        parent = anim_bake.synced_parent(pb, managed) if managed is not None else getattr(pb, "parent", None)
         if parent is not None:
             m_parent = getattr(parent, "matrix", None)
             inv = _mat_inv(m_parent) if m_parent is not None else None
@@ -784,12 +794,12 @@ def _pose_position_delta(pb: Any, rest_pivot_local: Dict[str, List[float]],
     return [pivot[i] - rp[i] for i in range(3)]
 
 
-def _pose_scale_delta(pb: Any) -> List[float]:
+def _pose_scale_delta(pb: Any, *, managed=None) -> List[float]:
     """pose bone scale → BB 内部 scale keyframe（相对 rest=1，swap 内部序）。"""
     m_self = getattr(pb, "matrix", None)
     if m_self is not None and hasattr(m_self, "to_scale"):
         try:
-            parent = getattr(pb, "parent", None)
+            parent = anim_bake.synced_parent(pb, managed) if managed is not None else getattr(pb, "parent", None)
             m_parent = getattr(parent, "matrix", None) if parent is not None else None
             if m_parent is None:
                 rel = m_self
@@ -858,19 +868,7 @@ def _pose_delta_zero(rot: List[float], pos: List[float], scl: List[float],
     return True
 
 
-def _expanded_bake_frames(frames: Any) -> set:
-    """把需要烘焙的关键帧范围扩展为包含端点的整数场景帧。
-
-    Blender 的 Bezier/quaternion/大幅旋转通道不能直接映射成 Minecraft
-    插值；采样器需要在原始 subframe 键与整数场景帧上求值。该纯函数独立
-    出来供离线 golden test 锁定边界，调用方再把结果写回通道帧集合。
-    """
-    expanded = set(frames or ())
-    if not expanded:
-        return expanded
-    expanded.update(range(math.ceil(min(expanded)),
-                          math.floor(max(expanded)) + 1))
-    return expanded
+_expanded_bake_frames = anim_bake.expanded_bake_frames
 
 
 _LOOP_VALUES = ("once", "loop", "hold")
@@ -995,7 +993,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             if not has_synced:
                 for fc in _anim_fcurves(active, arm):
                     m = _pose_dp_re.match(getattr(fc, "data_path", ""))
-                    if m and m.group(1) in bone_id_by_name:
+                    if m and anim_bake.bone_name(fc) in bone_id_by_name:
                         has_synced = True
                         break
             if has_synced:
@@ -1055,13 +1053,11 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 fe = getattr(action, "blockblend_frame_end", None)
         return (fs, fe)
 
-    def _anim_length(action: Any) -> float:
-        if getattr(action, 'use_frame_range', False) is True:
-            return round(animation_length(float(action.frame_end), fps), 4)
-        _fs, _fe = _cand_frames(action)
-        fe = _fe if _fe is not None \
-            else float(getattr(scene, "frame_end", 250) or 250)
-        return round(animation_length(fe, fps), 4)
+    def _cand_end(action: Any) -> float:
+        if getattr(action, "use_frame_range", False) is True:
+            return float(action.frame_end)
+        _fs, fe = _cand_frames(action)
+        return fe if fe is not None else float(getattr(scene, "frame_end", 250) or 250)
 
     def _cand_loop(action: Any) -> str:
         e = meta.get(id(action))
@@ -1071,72 +1067,62 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
 
     # 采样单条 action（调用前已把 arm ad.action 设成它，fcurve/slot 一致）
     def sample_one(cand: Any, allow_empty: bool):
-        bone_frames: Dict[Tuple[str, str], set] = {}
-        interp_at: Dict[Tuple[str, str, float], str] = {}
-        # Collect per-(bname, chan) fcurve metadata for per-segment baking.
-        chan_fcs: Dict[Tuple[str, str], List[Tuple[str, List[Tuple[float, float, str]]]]] = {}
-        for fc in _anim_fcurves(cand, arm):
+        curves = [fc for fc in _anim_fcurves(cand, arm) if anim_bake.active(fc)]
+        chan_fcs = {}
+        bone_frames = {}
+        modifier_channels = set()
+        non_euler_channels = set()
+        linear_extrapolation = {}
+        for fc in curves:
             m = _pose_dp_re.match(getattr(fc, "data_path", ""))
             if not m:
                 continue
-            bname = m.group(1)
+            bname = anim_bake.bone_name(fc)
             if bname not in bone_id_by_name:
-                continue  # 用户自建/未同步 bone 的通道不参与
-            prop_name = m.group(2)
-            chan = _pose_channel_map[prop_name]
-            points = sorted(
-                ((float(kp.co[0]), float(kp.co[1]),
-                  getattr(kp, "interpolation", "LINEAR"))
-                 for kp in getattr(fc, "keyframe_points", [])),
-                key=lambda item: item[0],
-            )
-            if not points:
                 continue
-            chan_fcs.setdefault((bname, chan), []).append((prop_name, points))
-            for f, _v, _it in points:
-                bone_frames.setdefault((bname, chan), set()).add(f)
+            prop_name = m.group(2)
+            key = (bname, _pose_channel_map[prop_name])
+            points = anim_bake.key_points(fc)
+            if points:
+                channel_curves = chan_fcs.setdefault(key, [])
+                if getattr(fc, "extrapolation", "") == "LINEAR":
+                    linear_extrapolation.setdefault(key, set()).add(len(channel_curves))
+                channel_curves.append(points)
+                bone_frames.setdefault(key, set()).update(f for f, _, _ in points)
+            if anim_bake.has_active_modifiers(fc) or getattr(fc, "sampled_points", ()):
+                modifier_channels.add(key)
+            if prop_name in ("rotation_quaternion", "rotation_axis_angle"):
+                non_euler_channels.add(key)
 
-        # Detect bones driven by active constraints, drivers, or (on active action) NLA tracks.
-        extra_bones = set()
-        extra_frame_bounds: List[float] = []
-        arm_pose_bones = getattr(getattr(arm, "pose", None), "bones", None)
-        if arm_pose_bones is not None:
-            for bname in bone_id_by_name:
-                try:
-                    pb = arm_pose_bones[bname]
-                except (KeyError, AttributeError, TypeError):
-                    continue
-                for con in getattr(pb, "constraints", ()) or ():
-                    if not getattr(con, "mute", False) and float(getattr(con, "influence", 1.0) or 0.0) > 1e-6:
-                        extra_bones.add(bname)
-                        break
-        driver_bones = set()
-        for drv in (getattr(ad, "drivers", ()) or ()) if ad is not None else ():
-            m = _pose_dp_re.match(getattr(drv, "data_path", ""))
-            if m and m.group(1) in bone_id_by_name:
-                extra_bones.add(m.group(1))
-                driver_bones.add(m.group(1))
-        if driver_bones and not bone_frames and cand is active:
-            fs_d = float(getattr(scene, "frame_start", 1) or 1)
-            fe_d = float(getattr(scene, "frame_end", fs_d) or fs_d)
-            extra_frame_bounds.extend((fs_d, fe_d))
-        if ad is not None and cand is active and getattr(ad, "use_nla", False):
-            for track in getattr(ad, "nla_tracks", ()) or ():
-                if getattr(track, "mute", False):
-                    continue
-                for strip in getattr(track, "strips", ()) or ():
-                    if getattr(strip, "mute", False):
-                        continue
-                    s_act = getattr(strip, "action", None)
-                    if s_act is None:
-                        continue
-                    s_start = float(getattr(strip, "frame_start", 1.0))
-                    s_end = float(getattr(strip, "frame_end", s_start))
-                    for fc in _anim_fcurves(s_act, arm):
-                        m = _pose_dp_re.match(getattr(fc, "data_path", ""))
-                        if m and m.group(1) in bone_id_by_name:
-                            extra_bones.add(m.group(1))
-                            extra_frame_bounds.extend((s_start, s_end))
+        include_nla = cand is active
+        slot = getattr(ad, "action_slot", None)
+        extra_bones = anim_bake.discover_dependencies(
+            cand, arm, bone_id_by_name, include_nla=include_nla, slot=slot)
+        span = anim_bake.collect_active_frame_span(
+            cand, arm, scene, include_nla=include_nla,
+            slot=slot)
+        auto_channels = set()
+        affected_channels = {(name, channel) for name in extra_bones
+                             for channel in ("rotation", "position", "scale")}
+        loop = _cand_loop(cand)
+        end = _cand_end(cand)
+        strips = anim_bake.active_nla_strips(arm) if include_nla else []
+        layer_frames, dependency_jumps = anim_bake.nla_sample_markers(strips)
+        dependency_jumps.update(anim_bake.constant_boundaries(curves))
+        if strips and not getattr(cand, "use_frame_range", False) and _cand_frames(cand)[1] is None:
+            end = max(end, max(float(strip.frame_end) for strip in strips))
+        length = round(animation_length(end, fps), 4)
+        loop_end = end if loop == "loop" else None
+        dependency_frames = layer_frames | {
+            f for fc in curves for f, _, _ in anim_bake.key_points(fc)
+        }
+        if span:
+            for key in affected_channels | modifier_channels:
+                if key not in bone_frames and key not in modifier_channels:
+                    auto_channels.add(key)
+                bone_frames.setdefault(key, set()).update(span)
+                if key in affected_channels:
+                    bone_frames[key].update(dependency_jumps)
 
         # S2/S3：keyframe sidecar（post/expr）——BL 无法表达/不求值的 BB 内容
         sc = _al.kf_sidecar(cand)
@@ -1150,202 +1136,100 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         e_meta = meta.get(id(cand))
         extra = {k2: str(e_meta[k2]) for k2 in _al.ANIM_FIELDS
                  if e_meta is not None and e_meta.get(k2)}
-        has_any_driver_range = bool(extra_bones and (bone_frames or extra_frame_bounds))
-        if not bone_frames and not expr_bones and not has_any_driver_range:
+        if not bone_frames and not expr_bones:
             return None if not allow_empty else {
                 "id": _anim_id(cand),
                 "name": getattr(cand, "name", "animation"),
-                "length": _anim_length(cand),
-                "loop": _cand_loop(cand),
+                "length": length,
+                "loop": loop,
                 "fps": fps,
                 "bones": {},
                 **extra,
             }
 
-        # Per-segment baking: keep sparse keys for clean linear/step zero-rest XZY
-        # segments, while baking Bezier/quat/axis-angle/non-XZY/non-zero-rest/high-speed
-        # segments and preserving CONSTANT (step) transitions intact.
-        for key, fc_list in chan_fcs.items():
-            bname, chan = key
-            authored = sorted(bone_frames.get(key, set()))
-            if not authored:
-                continue
-            has_rest_rot = (
-                chan == "rotation"
-                and any(abs(float(r)) > 1e-4 for r in rest_rot.get(bname, (0.0, 0.0, 0.0)))
-            )
-            pb_rot_mode = "XZY"
-            if chan == "rotation" and arm_pose_bones is not None:
-                try:
-                    pb_rot_mode = str(getattr(arm_pose_bones[bname], "rotation_mode", "XZY") or "XZY")
-                except (KeyError, AttributeError, TypeError):
-                    pb_rot_mode = "XZY"
-            non_xzy_euler = (chan == "rotation" and pb_rot_mode != "XZY")
-
-            def _seg_info(f0: float, f1: float):
-                """Inspect all fcurves of this channel over [f0, f1]."""
-                interps = set()
-                has_non_euler = False
-                max_jump = 0.0
-                any_change = False
-                for prop_name, pts in fc_list:
-                    if prop_name in ("rotation_quaternion", "rotation_axis_angle"):
-                        has_non_euler = True
-                    # Find active keyframe at or immediately before f0, and value at f1.
-                    k0 = None
-                    k1 = None
-                    for pf, pv, pit in pts:
-                        if pf <= f0 + 1e-6:
-                            k0 = (pf, pv, pit)
-                        if abs(pf - f1) <= 1e-6:
-                            k1 = (pf, pv, pit)
-                    if k0 is not None:
-                        interps.add(k0[2])
-                    if k0 is not None and k1 is not None:
-                        dv = abs(k1[1] - k0[1])
-                        if dv > 1e-6:
-                            any_change = True
-                            if dv > max_jump:
-                                max_jump = dv
-                return interps, has_non_euler, max_jump, any_change
-
-            expanded = set(authored)
-            for idx, f0 in enumerate(authored):
-                if idx == len(authored) - 1:
-                    # Final keyframe: preserve CONSTANT if all fcurves at f0 are CONSTANT.
-                    end_interps = {
-                        pit for _p, pts in fc_list
-                        for pf, _pv, pit in pts if abs(pf - f0) <= 1e-6
-                    }
-                    interp_at[(*key, f0)] = (
-                        "CONSTANT" if end_interps == {"CONSTANT"} else "LINEAR"
-                    )
-                    continue
-                f1 = authored[idx + 1]
-                interps, has_non_euler, max_jump, any_change = _seg_info(f0, f1)
-                # Pure step segment across all axes: keep exact CONSTANT without baking!
-                if interps and interps == {"CONSTANT"}:
-                    interp_at[(*key, f0)] = "CONSTANT"
-                    continue
-                needs_bake = (
-                    has_non_euler
-                    or any(it not in ("LINEAR", "CONSTANT") for it in interps)
-                    or ("CONSTANT" in interps and len(interps) > 1)
-                    or (chan == "rotation" and any_change and (
-                        has_rest_rot or non_xzy_euler or max_jump > math.pi
-                    ))
-                )
-                if needs_bake:
-                    seg_frames = _expanded_bake_frames({f0, f1})
-                    # High-speed rotation (> 120 deg/frame): subdivide so unwrapping never aliases.
-                    span = max(f1 - f0, 1e-6)
-                    if chan == "rotation" and max_jump > (2.0 * math.pi / 3.0) * span:
-                        steps = max(2, math.ceil(max_jump / (math.pi / 2.0)))
-                        for s_i in range(1, steps):
-                            seg_frames.add(f0 + (f1 - f0) * (s_i / steps))
-                    expanded.update(seg_frames)
-                    for sf in seg_frames:
-                        if sf < f1 - 1e-9:
-                            interp_at[(*key, sf)] = "LINEAR"
-                else:
-                    interp_at[(*key, f0)] = "LINEAR"
-            bone_frames[key] = expanded
-
-        # Add frame coverage for constrained / driven / NLA bones so evaluated poses match 1:1.
-        auto_channels: set = set()
-        if extra_bones:
-            seed_frames = {f for fs in bone_frames.values() for f in fs}
-            seed_frames.update(extra_frame_bounds)
-            if seed_frames:
-                extra_span = _expanded_bake_frames(seed_frames)
-                for bname in extra_bones:
-                    for chan in ("rotation", "position", "scale"):
-                        key = (bname, chan)
-                        if key not in bone_frames:
-                            bone_frames[key] = set(extra_span)
-                            auto_channels.add(key)
-                        else:
-                            bone_frames[key].update(extra_span)
-                        for sf in extra_span:
-                            interp_at.setdefault((*key, sf), "LINEAR")
-
-        frames_all = sorted({f for fs in bone_frames.values() for f in fs})
-        per_bone: Dict[Tuple[str, str], Dict[float, List[float]]] = {}
+        pose_bones = getattr(getattr(arm, "pose", None), "bones", {})
+        rotation_modes = {name: getattr(pose_bones[name], "rotation_mode", "XZY")
+                          for name in bone_id_by_name if name in pose_bones}
         original_frame = getattr(scene, "frame_current", 1)
         original_subframe = getattr(scene, "frame_subframe", 0.0)
-        try:
-            for f in frames_all:
-                whole = math.floor(f)
-                if f == whole:
+        can_subframe = hasattr(scene, "frame_subframe")
+        frame_cache = {}
+        authored_euler = {
+            name for name, channel in bone_frames
+            if _b is not None and channel == "rotation"
+            and (name, channel) not in affected_channels | non_euler_channels
+            and rotation_modes.get(name) == "XZY"
+            and all(abs(v) <= 1e-4 for v in rest_rot.get(name, ()))
+        }
+
+        def evaluate(frame, key):
+            if frame not in frame_cache:
+                whole = math.floor(frame)
+                if frame == whole:
                     scene.frame_set(whole)
                 else:
-                    scene.frame_set(whole, subframe=f - whole)
-                try:
-                    import bpy
-                    vl = getattr(bpy.context, "view_layer", None)
-                    if vl is not None:
-                        vl.update()
-                except Exception:
-                    pass
-                pose_bones = _evaluated_pose_bones(arm)
-                if pose_bones is None:
-                    continue
-                for (bname, chan) in bone_frames:
-                    if f not in bone_frames[(bname, chan)]:
+                    scene.frame_set(whole, subframe=frame - whole)
+                if _b is not None:
+                    _b.context.view_layer.update()
+                values = {}
+                evaluated = _evaluated_pose_bones(arm)
+                for name, channel in bone_frames:
+                    if evaluated is None or name not in evaluated:
                         continue
-                    try:
-                        pb = pose_bones[bname]
-                    except (KeyError, AttributeError, TypeError):
-                        continue
-                    if chan == "rotation":
-                        val = _pose_rotation_delta(pb, rest_rot, bname)
-                    elif chan == "position":
-                        val = _pose_position_delta(pb, rest_pivot, bname,
-                                                   centered_grid)
+                    pb = evaluated[name]
+                    if channel == "rotation":
+                        value = _pose_rotation_delta(pb, rest_rot, name, preserve_undefined=True,
+                                                     managed=bone_id_by_name)
+                        if value is not None and name in authored_euler:
+                            value = _rotation_from_euler_xzy(pb.rotation_euler)
+                    elif channel == "position":
+                        value = _pose_position_delta(pb, rest_pivot, name, centered_grid,
+                                                     managed=bone_id_by_name)
                     else:
-                        val = _pose_scale_delta(pb)
-                    values = per_bone.setdefault((bname, chan), {})
-                    # Always unwrap consecutive rotation keyframes across ±180° boundary
-                    # so linear multi-step spins (e.g. 0 -> 120 -> 240 -> 360) never reverse!
-                    if chan == "rotation" and values:
-                        previous = next(reversed(values.values()))
-                        delta = rotation_delta_near(val, previous)
-                        val = [previous[i] + delta[i] for i in range(3)]
-                    values[f] = val
+                        value = _pose_scale_delta(pb, managed=bone_id_by_name)
+                    values[(name, channel)] = value
+                frame_cache[frame] = values
+            return frame_cache[frame][key]
+
+        per_bone = {}
+        try:
+            for key, frames in bone_frames.items():
+                bname, chan = key
+                if bname not in pose_bones:
+                    continue
+                baked = anim_bake.bake_channel(
+                    lambda frame: evaluate(frame, key), chan_fcs.get(key, ()), frames, chan,
+                    affected=key in affected_channels, modifiers=key in modifier_channels,
+                    rotation_mode=rotation_modes.get(bname, "XZY") if chan == "rotation" else "XZY",
+                    rest_rotation=rest_rot.get(bname, ()) if chan == "rotation" else (),
+                    non_euler=key in non_euler_channels, subframes=can_subframe,
+                    loop_end=loop_end if can_subframe else None,
+                    jump_frames=dependency_jumps if key in affected_channels else (),
+                    sample_frames=dependency_frames if key in affected_channels else (),
+                    linear_extrapolation=linear_extrapolation.get(key, ()),
+                    authored_euler=bname in authored_euler,
+                )
+                rest = [1.0] * 3 if chan == "scale" else [0.0] * 3
+                if key not in auto_channels or any(
+                    not _near_eq(value, rest, tol=1e-4)
+                    for incoming, post, _ in baked.values()
+                    for value in (incoming, post) if value is not None
+                ):
+                    per_bone[key] = baked
         finally:
             if original_subframe:
                 scene.frame_set(original_frame, subframe=original_subframe)
             else:
                 scene.frame_set(original_frame)
 
-        # Prune auto-sampled constraint/driver/NLA channels that stayed at rest on every frame.
-        for key in list(auto_channels):
-            bname, chan = key
-            vals_map = per_bone.get(key) or {}
-            if not vals_map:
-                bone_frames.pop(key, None)
-                continue
-            ref = [1.0, 1.0, 1.0] if chan == "scale" else [0.0, 0.0, 0.0]
-            if all(max(abs(v[i] - ref[i]) for i in range(3)) <= 1e-4 for v in vals_map.values()):
-                bone_frames.pop(key, None)
-                per_bone.pop(key, None)
-
         bones_out: Dict[str, Any] = {}
-        for bname in sorted({k[0] for k in bone_frames} | expr_bones):
+        for bname in sorted({k[0] for k in per_bone} | expr_bones):
             if bname not in bone_id_by_name:
                 continue
             chans: Dict[str, List[Any]] = {}
             for chan in ("rotation", "position", "scale"):
                 kfs: List[Any] = []
-                for f in sorted(bone_frames.get((bname, chan), set())):
-                    if (bname, chan) not in per_bone or \
-                            f not in per_bone[(bname, chan)]:
-                        continue
-                    interp = interp_at.get((bname, chan, f), "LINEAR")
-                    interp_out = ("step" if interp == "CONSTANT"
-                                  else "linear" if interp == "LINEAR"
-                                  else "catmullrom")
-                    val = per_bone[(bname, chan)][f]
+                for f, (val, post, interp_out) in per_bone.get((bname, chan), {}).items():
                     t = frame_to_time(f, fps)
                     kf_out: Dict[str, Any] = {
                         "time": round(t, 4),
@@ -1356,9 +1240,13 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                     # （用户改过 pre → 解除 post 对）
                     post_rec = (side_post.get(bname, {})
                                 .get(chan, {}).get(_al.kf_time_key(t)))
-                    if post_rec and _near_eq(val, post_rec.get("pre")):
+                    if post_rec and _near_eq(post if post is not None else val, post_rec.get("pre")):
+                        if post is not None:
+                            kf_out["value"] = [round(v, 4) for v in post]
                         kf_out["post"] = [round(v, 4) for v in
                                           post_rec.get("post") or []]
+                    elif post is not None:
+                        kf_out["post"] = [round(v, 4) for v in post]
                     kfs.append(kf_out)
                 # S3：表达式帧并入（原样字符串，不 round）——同通道按秒排序
                 for t_key, rec in (side_expr.get(bname, {})
@@ -1381,8 +1269,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         return {
             "id": _anim_id(cand),
             "name": getattr(cand, "name", "animation"),
-            "length": _anim_length(cand),
-            "loop": _cand_loop(cand),
+            "length": length,
+            "loop": loop,
             "fps": fps,
             "bones": bones_out,
             **extra,
@@ -1451,11 +1339,14 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
     # 只有明确 origin=bb 的空跳过(molang 保护)，缺失来源按 blender 带出；
     # legacy 同旧(_is_bb_origin 读 action 镜像)。
     orig = getattr(ad, "action", None)
+    use_nla = getattr(ad, "use_nla", None)
     out: list = []
     try:
         for (cand_e, cand) in pairs:
             if ad is not None:
                 _set_action_for_sampling(ad, cand)
+                if use_nla is not None:
+                    ad.use_nla = use_nla and cand is active
             if cand_e is not None:
                 allow_empty = ((managed_active and cand is active)
                                or cand_e.get("origin", "blender") != "bb")
@@ -1469,6 +1360,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
     finally:
         if ad is not None:
             ad.action = orig
+            if use_nla is not None:
+                ad.use_nla = use_nla
         restore_pose()
     _anim_last_binding, _anim_last_result = None, None
     return (out, ignored_mesh)
@@ -1952,7 +1845,7 @@ def _root_relative_transform(o: Any, arm: Any, centered_grid: bool,
 def serialize_mc_scene(scene: Any, scale: float = 16.0,
                        anim_dirty: bool = True,
                        return_ignored: bool = False,
-                       time_mode: Any = None) -> Any:
+                       time_mode: Any = None, *, arm: Any = None) -> Any:
     """mcblend 场景 → SyncPayload（从 Blender 当前状态反推 BB 值）。
 
     scene 兼容 dict 形式（{"objects": [...], "name": ...}，离线测试用）。
@@ -1969,7 +1862,8 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         empty = _empty_payload(scene, scale)
         return (empty, 0) if return_ignored else empty
     managed = [o for o in armatures if o.get("blockblend_bb_bones") is not None]
-    arm = _select_armature(scene, objects, armatures, managed)
+    if arm is None:
+        arm = _select_armature(scene, objects, armatures, managed)
     stored_bones = _as_dict(arm.get("blockblend_bb_bones")) or {}
     if managed:
         stored_bones = _sync_bone_identity(arm, stored_bones)
@@ -1987,18 +1881,19 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
     # 2026-08-21「所有 bone 到最顶层」）。与 cube.bone 同规则。
     for b in _bones_of(arm):
         sv = _as_dict(stored_bones.get(b.name))
-        if not sv:
+        if not sv or bone_id_by_name[b.name] == BB_ROOT:
             continue  # 用户自建骨骼（无存值）不参与同步
+        parent = anim_bake.synced_parent(b, bone_id_by_name)
         bones.append({
             "id": bone_id_by_name[b.name],
             "name": b.name,
             # parent 必须是 bone **id**（BB 端 resolveBone 按 id 解析）——
             # 用名字会让所有父引用 miss → 全挂到 outliner 根（用户实测
             # 2026-08-21「所有 bone 到最顶层」）。与 cube.bone 同规则。
-            "parent": (bone_id_by_name.get(b.parent.name, BB_ROOT)
-                       if b.parent else BB_ROOT),
+            "parent": bone_id_by_name[parent.name] if parent else BB_ROOT,
             "pivot": list(rest_pivot[b.name]),
             "rotation": list(rest_rot[b.name]),
+            "visibility": not getattr(b, "hide", False),
         })
 
     cubes: List[Dict[str, Any]] = []
@@ -2148,6 +2043,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
             "pivot": pivot,
             "rotation": rotation,
             "inflate": inflate,
+            **({"mirror": bool(sv["mirror"])} if "mirror" in sv else {}),
             "uv": uv,
             "texture": cube_tex,
             "texture_size": _mc_texture_size(o, sv.get("texture_size"), stored_tex=sv.get("texture")) or sv.get("texture_size"),
@@ -2156,7 +2052,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
 
     # 动画（阶段 3）：pose bone 通道 → keyframe delta（F3，2026-08-23）
     from . import molang_preview
-    with molang_preview.pause():
+    with molang_preview.pause(), molang_preview.authored_pose(scene, arm):
         animations, ignored_mesh = _serialize_pose_animations(
             scene, arm, scale, anim_dirty,
             bone_id_by_name, rest_rot, rest_pivot_local, centered_grid)
@@ -2175,13 +2071,16 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
     return payload
 
 
-def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str, Any]]:
+def serialize_pose_preview(scene: Any, scale: float = 16.0, *, scoped=False) -> Optional[Dict[str, Any]]:
     """当前帧 pose delta（BL Pose Mode 操作同步，2026-08-23）。
 
     所有已同步 bone 的当前 pose 相对 rest 的 delta（rotation/position/scale），
     **不依赖 action/keyframe**——不插帧的摆动也能同步（BB 端纯预览不落
     数据，见设计文档 D3 pose 预览）。返回 {frame, time, bones: {id: {...}}}；
     无 armature / 无已同步 bone 时返回 None。
+
+    scoped 模式为当前动画帧采集全量参考值（含零值和骨骼自身 basis）。
+    watcher 只把偏离参考值的骨骼变换送到协议层。
 
     time 按 mcblend frame_to_t（BL 当前帧驱动）：
     time = max(frame − 1, 0)/fps，BB 端把播放头设到此时间。
@@ -2234,14 +2133,20 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
     global _pose_last_sent
     bones_out: Dict[str, Any] = {}
     zero_out: Dict[str, Any] = {}
+    basis_out = {}
     for bname, bid in bone_id_by_name.items():
         try:
             pb = pose_bones[bname]
         except (KeyError, AttributeError):
             continue
-        rot = _pose_rotation_delta(pb, rest_rot, bname)
-        pos = _pose_position_delta(pb, rest_pivot_local, bname, centered_grid)
-        scl = _pose_scale_delta(pb)
+        if scoped:
+            basis = getattr(pb, "matrix_basis", None)
+            if basis is not None:
+                basis_out[bid] = tuple(float(axis) for row in basis for axis in row)
+        rot = _pose_rotation_delta(pb, rest_rot, bname, managed=bone_id_by_name)
+        pos = _pose_position_delta(pb, rest_pivot_local, bname, centered_grid,
+                                   managed=bone_id_by_name)
+        scl = _pose_scale_delta(pb, managed=bone_id_by_name)
         # **只发 delta 非 0 的 bone**（操作粒度，2026-08-23 用户决策）：
         # 只移动 arm 时子 bone delta=0 不进 payload → BB 端完全不碰子节点
         #（此前全量发送，BB 对 delta=0 的子也 set(fix+0)，覆盖子原有显示/动画
@@ -2249,7 +2154,7 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
         # 用 |v−1|。零判定用相对 rest 的 float32 噪声阈值（_pose_delta_zero）：
         # 静止 armature 的 evaluated pose 也有 ~1e-7 噪声，1e-9 会把噪声当
         # 「变化」→ 空场景每 50ms 发一次噪声 pose 预览 + 回声日志刷屏。
-        if _pose_delta_zero(rot, pos, scl,
+        if not scoped and _pose_delta_zero(rot, pos, scl,
                             rest_rot.get(bname, [0.0, 0.0, 0.0]),
                             rest_pivot_local.get(bname, [0.0, 0.0, 0.0])):
             # delta 全 0：上次发过该 bone → 发送归零（ESC/复位，2026-08-23
@@ -2266,18 +2171,19 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0) -> Optional[Dict[str
             "position": pos,
             "scale": scl,
         }
-    if not bones_out and not zero_out:
-        return None
-    nonzero = set(bones_out)
-    bones_out.update(zero_out)
-    # 跟踪集 = 当前**非 0** 的 bone（下次需要归零的对象）；发过归零的
-    # bone 已恢复 rest，不再记入——否则连续全 0 每 50ms 重复发归零。
-    _pose_last_sent = nonzero or None
-    frame = float(getattr(scene, "frame_current", 1) or 1)
+    if not scoped:
+        if not bones_out and not zero_out:
+            return None
+        nonzero = set(bones_out)
+        bones_out.update(zero_out)
+        _pose_last_sent = nonzero or None
+    frame = float(getattr(scene, "frame_current_final",
+                          getattr(scene, "frame_current", 1)))
     fps = effective_fps(scene)
     return {
         "frame": frame,
         "time": round(frame_to_time(frame, fps), 4),
         "armature": getattr(arm, "name", "?"),
         "bones": bones_out,
+        **({"basis": basis_out} if scoped else {}),
     }

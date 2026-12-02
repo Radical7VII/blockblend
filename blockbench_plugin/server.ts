@@ -1,5 +1,5 @@
 /// <reference types="blockbench-types" />
-import type { ControlResult, HealthResponse, PosePayload, SyncPayload, SyncResult } from './types.ts';
+import type { ControlResult, HealthResponse, ModePayload, PosePayload, SyncPayload, SyncResult, StateResponse, LiveEvent, TimelinePayload, SelectionPayload, CameraPayload } from './types.ts';
 
 interface NetServer {
   listen(port: number, host: string, cb?: () => void): void;
@@ -28,11 +28,16 @@ export interface SnapshotResult {
 }
 
 export interface ServerCallbacks {
+  onState?: () => StateResponse;
+  onEvents?: (since: number, timeoutMs: number, signal: AbortSignal) => Promise<{ seq: number; events: LiveEvent[]; session_id?: string; history_lost?: boolean }>;
+  onCamera?: (req: CameraPayload) => ControlResult;
+  onTimeline?: (req: TimelinePayload) => ControlResult;
+  onSelection?: (req: SelectionPayload) => ControlResult;
   onSync: (payload: SyncPayload) => SyncResult;
   onHealth: () => boolean | HealthResponse;
   onSnapshot: () => SnapshotResult;
   /** BL→BB 模式切换（2026-08-22）：'edit' | 'animate'；可选 target_project_id 校验。 */
-  onMode?: (mode: 'edit' | 'animate', targetProjectId?: string) => ControlResult;
+  onMode?: (mode: 'edit' | 'animate', targetProjectId?: string, activeAnimId?: string, time?: number) => ControlResult;
   /** BL Pose 预览（2026-08-23）：动画模式操作同步，纯预览不落 keyframe。 */
   onPose?: (pose: PosePayload) => ControlResult;
   /** BL 激活动画(id) → BB 设当前动画（2026-09-06，Animation.select()）；可选 target_project_id 校验。 */
@@ -70,6 +75,7 @@ export class BlockBlendServer {
   private server: NetServer | null = null;
   private net: NetModule;
   private cb: ServerCallbacks;
+  private polls = new Set<AbortController>();
   private sockets = new Set<NetSocket>();
   constructor(net: NetModule, cb: ServerCallbacks) { this.net = net; this.cb = cb; }
 
@@ -94,8 +100,11 @@ export class BlockBlendServer {
     const { promise, resolve } = Promise.withResolvers<void>();
     if (this.server) {
       // 主动关闭在途连接，否则 server.close() 会等待空闲
-      for (const s of [...this.sockets]) s.destroy();
-      this.server.close(() => resolve());
+      for (const poll of this.polls) poll.abort();
+      for (const s of this.sockets) s.destroy();
+      const server = this.server;
+      this.server = null;
+      server.close(() => resolve());
     } else {
       resolve();
     }
@@ -184,11 +193,79 @@ export class BlockBlendServer {
     socket.on('error', () => {});
   }
 
+  private async poll(socket: NetSocket, since: number, timeout: number, callback: NonNullable<ServerCallbacks['onEvents']>) {
+    const controller = new AbortController();
+    this.polls.add(controller);
+    const close = () => controller.abort();
+    socket.on('close', close);
+    socket.on('end', close);
+    try {
+      const result = await callback(since, timeout, controller.signal);
+      if (!controller.signal.aborted) socket.end(respond(OK, result), () => socket.destroy());
+    } catch (e) {
+      if (!controller.signal.aborted) socket.end(respond(ERR, { ok: false, error: String(e) }), () => socket.destroy());
+    } finally {
+      this.polls.delete(controller);
+    }
+  }
+
+  private control(path: string, body: string): string {
+    let req;
+    try { req = JSON.parse(body); }
+    catch { return respond(BAD, { ok: false, error: 'invalid JSON' }); }
+    if (!req || typeof req !== 'object' || Array.isArray(req)
+        || (req.target_project_id !== undefined && typeof req.target_project_id !== 'string')) {
+      return respond(BAD, { ok: false, error: 'invalid control payload' });
+    }
+    try {
+      let result: ControlResult | undefined;
+      if (path === '/timeline') {
+        if (!Number.isFinite(req.time) || (req.playing !== undefined && typeof req.playing !== 'boolean')) {
+          return respond(BAD, { ok: false, error: 'invalid timeline payload' });
+        }
+        result = this.cb.onTimeline?.(req);
+      } else if (path === '/camera') {
+        const vector = (v: unknown) => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+        if (!vector(req.position) || !vector(req.target) || typeof req.ortho !== 'boolean'
+            || (req.zoom !== undefined && (!Number.isFinite(req.zoom) || req.zoom <= 0))
+            || (req.fov !== undefined && (!Number.isFinite(req.fov) || req.fov <= 0 || req.fov >= 180))) {
+          return respond(BAD, { ok: false, error: 'invalid camera payload' });
+        }
+        result = this.cb.onCamera?.(req);
+      } else {
+        for (const ids of [req.bones, req.cubes, req.meshes]) {
+          if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => typeof id !== 'string'))) {
+            return respond(BAD, { ok: false, error: 'invalid selection payload' });
+          }
+        }
+        result = this.cb.onSelection?.(req);
+      }
+      return result ? respond(statusFor(result), stripInternalStatus(result))
+        : respond(NF, { ok: false, error: 'control not configured' });
+    } catch (e) {
+      return respond(ERR, { ok: false, error: String(e) });
+    }
+  }
+
   private route(socket: NetSocket, method: string, path: string, body: string) {
     let resp: string;
     const q = path.indexOf('?');
     const pathOnly = q === -1 ? path : path.slice(0, q);
-    if (method === 'GET' && pathOnly === '/health') {
+    if (method === 'GET' && pathOnly === '/events' && this.cb.onEvents) {
+      const params = new URLSearchParams(q < 0 ? '' : path.slice(q + 1));
+      const since = Number(params.get('since') ?? 0);
+      const timeout = Number(params.get('timeout') ?? 20000);
+      if (Number.isSafeInteger(since) && since >= 0 && Number.isFinite(timeout) && timeout >= 0) {
+        void this.poll(socket, since, Math.min(timeout, 20000), this.cb.onEvents);
+        return;
+      }
+      resp = respond(BAD, { ok: false, error: 'invalid event cursor or timeout' });
+    } else if (method === 'GET' && pathOnly === '/state' && this.cb.onState) {
+      try { resp = respond(OK, this.cb.onState()); }
+      catch (e) { resp = respond(ERR, { ok: false, error: String(e) }); }
+    } else if (method === 'POST' && (pathOnly === '/timeline' || pathOnly === '/selection' || pathOnly === '/camera')) {
+      resp = this.control(pathOnly, body);
+    } else if (method === 'GET' && pathOnly === '/health') {
       const h = this.cb.onHealth();
       resp = respond(OK, typeof h === 'boolean' ? { ok: h } : h);
     } else if (method === 'GET' && pathOnly === '/snapshot') {
@@ -216,7 +293,7 @@ export class BlockBlendServer {
       // BL→BB 模式切换（2026-08-22）：BL Pose Mode → animate，Object/其它 → edit。
       // 控制消息，不走 SyncPayload（协议不变，旧端不调用、旧插件返回 404）。
       try {
-        const req = JSON.parse(body) as { mode?: unknown; target_project_id?: unknown };
+        const req = JSON.parse(body) as Partial<Record<keyof ModePayload, unknown>>;
         const mode = req?.mode;
         const targetProjectId = typeof req?.target_project_id === 'string' && req.target_project_id
           ? req.target_project_id : undefined;
@@ -224,7 +301,11 @@ export class BlockBlendServer {
           if (!this.cb.onMode) {
             resp = respond(ERR, { ok: false, error: 'onMode not configured' });
           } else {
-            const r = this.cb.onMode(mode, targetProjectId);
+            const activeAnimId = typeof req.active_anim_id === 'string' ? req.active_anim_id : undefined;
+            const time = typeof req.time === 'number' && Number.isFinite(req.time) ? req.time : undefined;
+            const r = activeAnimId === undefined && time === undefined
+              ? this.cb.onMode(mode, targetProjectId)
+              : this.cb.onMode(mode, targetProjectId, activeAnimId, time);
             resp = respond(statusFor(r), stripInternalStatus(r));
           }
         } else {
@@ -261,8 +342,13 @@ export class BlockBlendServer {
       try {
         const pose = JSON.parse(body) as PosePayload;
         if (!pose || typeof pose !== 'object'
-            || typeof pose.time !== 'number' || !pose.bones
-            || typeof pose.bones !== 'object') {
+            || !Number.isFinite(pose.time) || !pose.bones
+            || typeof pose.bones !== 'object' || Array.isArray(pose.bones)
+            || (pose.clear !== undefined && typeof pose.clear !== 'boolean')
+            || (pose.target_project_id !== undefined && typeof pose.target_project_id !== 'string')
+            || (!pose.clear && Object.values(pose.bones).some((bone) =>
+              !bone || [bone.rotation, bone.position, bone.scale].some((vec) =>
+                !Array.isArray(vec) || vec.length !== 3 || !vec.every(Number.isFinite))))) {
           resp = respond(BAD, { ok: false, error: 'invalid pose payload' });
         } else if (!this.cb.onPose) {
           resp = respond(ERR, { ok: false, error: 'onPose not configured' });

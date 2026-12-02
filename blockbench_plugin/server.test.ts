@@ -116,13 +116,17 @@ test('正常端口：start() resolve；启动后的运行期 error 不得崩溃'
 });
 
 test('POST /mode 路由到 onMode，校验 mode 取值（2026-08-22）', async () => {
-  const received: string[] = [];
+  const received: unknown[][] = [];
+  const snapshot = {
+    active_animation_id: 'walk', playing_animation_ids: ['walk', 'overlay'],
+    timeline_time: .125, molang_variables: 'query.hat_scale = 0',
+  };
   const cb = {
     onSync: () => ({ ok: true, applied: { bones: 0, cubes: 0 } }),
     onHealth: () => true,
-    onSnapshot: () => ({ ok: true }),
-    onMode: (mode: 'edit' | 'animate') => {
-      received.push(mode);
+    onSnapshot: () => ({ ok: true, payload: snapshot }),
+    onMode: (...args: unknown[]) => {
+      received.push(args);
       return { ok: true };
     },
   } as unknown as Ctor[1];
@@ -137,7 +141,7 @@ test('POST /mode 路由到 onMode，校验 mode 取值（2026-08-22）', async (
     body,
   });
   try {
-    let r = await post(JSON.stringify({ mode: 'animate' }));
+    let r = await post(JSON.stringify({ mode: 'animate', target_project_id: 'project', active_anim_id: 'walk', time: 0 }));
     assert.equal(r.status, 200, 'animate 必须放行');
     r = await post(JSON.stringify({ mode: 'edit' }));
     assert.equal(r.status, 200, 'edit 必须放行');
@@ -145,7 +149,10 @@ test('POST /mode 路由到 onMode，校验 mode 取值（2026-08-22）', async (
     assert.equal(r.status, 400, '未知模式必须 400');
     r = await post(JSON.stringify({}));
     assert.equal(r.status, 400, '缺 mode 必须 400');
-    assert.deepEqual(received, ['animate', 'edit'], '只有合法模式到达 onMode');
+    assert.deepEqual(received, [['animate', 'project', 'walk', 0], ['edit', undefined]]);
+    r = await fetch(`${base}/snapshot`);
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), snapshot);
   } finally {
     await server.stop();
   }
@@ -252,6 +259,103 @@ test('P0 路由：/health 返回完整绑定信息，/sync /mode /anim-active �
     });
     assert.match(rawResp, /^HTTP\/1\.1 200 OK/);
     assert.match(rawResp, /"revision":8/);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('M4 state, controls and cancellable long polls share the sync port', { timeout: 3000 }, async () => {
+  const { EventHub } = await import('./events_hub.ts');
+  const hub = new EventHub();
+  const polls: AbortSignal[] = [];
+  const state = {
+    project_id: 'p', project_name: 'Model', session_id: 's', revision: 4, mode: 'animate',
+    active_animation_id: 'walk', playing_animation_ids: ['walk', 'overlay'],
+    timeline_time: 0.75, molang_variables: 'v.foo = 1', selection: { bones: ['bone'], cubes: [], meshes: [] },
+  };
+  const seen: unknown[] = [];
+  const server = new BlockBlendServer(netModule, {
+    ...callbacks,
+    onState: () => ({ ...state, event_seq: hub.seq }),
+    onEvents: (since, ms, signal) => {
+      polls.push(signal);
+      if (ms > 1000) assert.equal(ms, 20000);
+      return hub.poll(since, ms, signal);
+    },
+    onTimeline: (req) => { seen.push(req); return { ok: true }; },
+    onSelection: (req) => { seen.push(req); return { ok: true }; },
+  } as Ctor[1]);
+  await server.start(0);
+  const addr = (server as unknown as { server: net.Server }).server.address() as net.AddressInfo;
+  const url = `http://127.0.0.1:${addr.port}`;
+  const post = (path: string, payload: unknown) => fetch(url + path, {
+    method: 'POST', body: JSON.stringify(payload),
+  });
+  const waitFor = async (ready: () => boolean) => {
+    for (let i = 0; i < 100 && !ready(); i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.ok(ready());
+  };
+  try {
+    assert.deepEqual(await (await fetch(url + '/state')).json(), { ...state, event_seq: 0 });
+    hub.emit('mode_changed', { mode: 'animate' });
+    const first = await (await fetch(url + '/events?since=0&timeout=99999')).json();
+    assert.equal(first.seq, 1);
+    assert.deepEqual(first.events[0].payload, { mode: 'animate' });
+
+    let resolved = false;
+    const waiting = fetch(url + '/events?since=1&timeout=99999')
+      .then(async r => { resolved = true; return r.json(); });
+    await waitFor(() => polls.length === 2);
+    const timeline = { time: 0.25, playing: false, target_project_id: 'p' };
+    const selection = { bones: ['b'], cubes: ['c'], meshes: ['m'] };
+    assert.equal((await post('/timeline', timeline)).status, 200);
+    assert.equal((await post('/selection', selection)).status, 200);
+    assert.equal((await post('/timeline', { time: 'oops' })).status, 400);
+    assert.equal((await post('/selection', { bones: [7] })).status, 400);
+    assert.equal((await post('/sync', { protocol: 'blockblend', version: 3 })).status, 200);
+    assert.deepEqual(seen, [timeline, selection]);
+    assert.equal(resolved, false);
+    hub.emit('timeline_changed', { time: 1 });
+    assert.equal((await waiting).events[0].seq, 2);
+    assert.deepEqual(await (await fetch(url + '/events?since=2&timeout=5')).json(), { seq: 2, events: [] });
+
+    const controller = new AbortController();
+    const disconnect = assert.rejects(fetch(url + '/events?since=2&timeout=20000', {
+      signal: controller.signal,
+    }));
+    await waitFor(() => polls.length === 4);
+    controller.abort();
+    await disconnect;
+    await waitFor(() => polls[3].aborted);
+
+    const closing = assert.rejects(fetch(url + '/events?since=2&timeout=20000'));
+    await waitFor(() => polls.length === 5);
+    await server.stop();
+    await closing;
+    assert.ok(polls[4].aborted);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('POST /camera validates vectors and routes a project-scoped camera', async () => {
+  const received: unknown[] = [];
+  const server = new BlockBlendServer(netModule, {
+    ...callbacks,
+    onCamera(camera) { received.push(camera); return { ok: true }; },
+  });
+  await server.start(0);
+  const address = (server as unknown as { server: net.Server }).server.address() as net.AddressInfo;
+  const post = (body: object) => fetch(`http://127.0.0.1:${address.port}/camera`, {
+    method: 'POST', body: JSON.stringify(body),
+  });
+  const camera = { position: [1, 2, 3], target: [0, 0, 0], ortho: false,
+    fov: 45, zoom: 1, target_project_id: 'project' };
+  try {
+    assert.equal((await post(camera)).status, 200);
+    assert.equal((await post({ ...camera, position: [0, 0] })).status, 400);
+    assert.equal((await post({ ...camera, fov: 180 })).status, 400);
+    assert.deepEqual(received, [camera]);
   } finally {
     await server.stop();
   }

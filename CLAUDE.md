@@ -1,8 +1,8 @@
 # BlockBlend — Agent 工作须知
 
-Blender → Blockbench 编辑确认后同步几何与动画。Blender add-on（Python）+ Blockbench plugin（TypeScript），HTTP JSON 协议，端口 32456。
+Blender 与 Blockbench 在编辑确认后双向增量同步模型与动画。Blender add-on（Python）+ Blockbench plugin（TypeScript），HTTP JSON 协议，端口 32456。
 
-**同步架构（2026-08-18 决策 + 2026-09-03 调整）**：**核心 = BL→BB 编辑完成增量推送**（depsgraph 监听 → 防抖 → POST /sync 增量，含几何与动画关键帧，**插帧自动推**）+ **可见性同步（按 H 隐藏/显示自动同步，核心行为，用户 2026-09-03 澄清）** + **BB→BL 手动**（点「同步到 Blender」→ GET /snapshot 拉取）。**实验性实时附加项（2026-09-03，默认关）**：`blockblend_experimental_realtime` 偏好只门控**模式跟随**（Pose Mode ↔ BB 动画/编辑模式轮询 `_on_mode_poll`）；关闭时不自动跟随，核心增量推送与可见性同步不受影响。pose 预览/帧跟随已停用（`_send_pose_preview`/`_on_frame_change` 直接 return）。BB 端**不自动推回**（finished_edit/load_project/new_project 监听器已移除）；receiver.py 不启动。**冲突 = 后改者赢**，无检测/提示。**触发 = 操作完成**（GL 防抖默认 80ms；脚本直接改属性由 depsgraph/签名检测兜底；并非所有绘制数据都支持）。**改 `_realtime_enabled()` 语义/开关名时，必须同步 props 偏好、watcher 门控、ui 面板提示、README/CLAUDE.md 四处**。
+**同步架构（M5）**：所有联动复用 Blockbench 的 `:32456`。BL→BB 编辑确认后走 `POST /sync`。BB→BL 首次绑定走分块 `GET /snapshot`，之后在 `GET /events` 回放 `model_changed` / `texture_changed`，由 `live_apply.py` 按稳定 ID 原地更新托管 Armature、Mesh、Action 和打包图像。交互走 `/state`、`/events`、`/mode`、`/anim-active`、`/timeline`、`/selection` 和带作用域的 `/pose`。实验性视角联动使用 `/camera` 与 `camera_changed`。原生 Action Editor 与 Properties 提供动画和几何控件，`anim_bake.py` 负责智能局部烘焙。`receiver.py` 仅保留兼容代码。
 
 ## 2026-09-12 同步修正
 
@@ -68,8 +68,7 @@ Blender → Blockbench 编辑确认后同步几何与动画。Blender add-on（P
 - **`_has_action_change` 同时认 Action 事件和挂 action 的对象事件**（EMPTY/MESH/ARMATURE 带 `animation_data.action`）。实测 keyframe 编辑（API 路径）只发对象事件不发 Action，只认 Action 漏同步。不挂动画的事件是纯几何，动画一定没变。
 - **动画指纹懒算**：`_anim_dirty` 标记 + `_anim_binding`（action 头 + bone 通道集 + 播放范围/scale/fps），绑定结构没变直接复用 `_anim_last_result`（不遍历 fcurve）。保持「Action 事件 + 挂动画对象事件 + 绑定指纹」三重一致。无时间模式开关：keyframe 时间永远是秒。
 - **mcblend pose bone 动画反推（F3）**：rotation delta = `M_parent⁻¹ @ M_self`（pose 矩阵链）'XZY' → `rotation_delta_near`；position = 父空间位移；scale = `pb.scale` swap。**采样必须读 evaluated pose**（`id_eval_get` / `evaluated_get`，frame_set 后 `view_layer.update`）——未求值 `arm.pose` 是 rest，导出全帧 [0,0,0]。**fcurve 含 `rotation_quaternion` / `rotation_axis_angle`**（骨骼默认四元数，只认 `rotation_euler` 会丢掉旋转通道）。rest 用静态 matrix_local/head_local。
-- **动画播放钉 rest（2026-08-26）**：`render_frame` overlay 在 `Animator.preview` 之后把 bone mesh 写成 rest；`Canvas.updateAll` 在 preview 之后同样打回 rest。overlay 已停；几何没变时不 `updateAll`，动画模式再 `preview`。摆骨不发 `/pose`。按 I 用 fcurve 指纹 `/sync` 关键帧。
-- **pose 零值判定用相对 rest 的 1e-6 阈值**（float32 噪声 ~1e-7，1e-9 会把噪声当变化 → 空场景每 50ms 刷屏）。配套三层防刷屏：纯 pose 事件不进主同步 + 内容指纹幂等 + 同 fp 回声日志去重。
+- **Scoped Live Pose（M4）**：Blender 在当前帧的动画姿态基线上检测骨骼偏移，只发送脏骨骼。浮点比较使用 `1e-6` 相对阈值，并保留 fcurve 指纹检查区分摆骨与插帧。Blockbench 只在暂停的动画模式叠加这些骨骼。播放、编辑模式、同步提交和显式 clear 都清除预览。
 - **pose 发送走常驻 worker + 最新值合并（2026-08-23 BL 稳定性）**：原每发一线程（`threading.Thread`），高频拖骨 + BB 响应慢（POST 超时 3s）时线程无界堆积。现 `watcher._ensure_pose_worker/_queue_pose/_pose_worker_once`：单一 daemon 线程消费 `_pose_pending`（在途时**覆盖为最新**，pose 是状态流不是事件流，丢中间帧语义正确）；指纹去重仍在 timer 回调（`_last_pose_fp`），相同内容不入队。`stop()`/`unregister()` → `_stop_pose_worker()` 停线程 + 清 pending。
 - **BB 端动画快照读 `animator.rotation` 单数**（不是 `rotations`，否则 extractChannel(undefined) → rotation 通道恒空 → 拉取动画只剩 position/scale）。测试 mock 属性名必须对齐真实 Blockbench。
 - **增量同步不删动画**：旧 action 差集删除只在全量执行；增量删动画走 `payload.deleted`。否则一次几何增量清掉全部动画。
@@ -99,8 +98,8 @@ Blender → Blockbench 编辑确认后同步几何与动画。Blender add-on（P
 - **apply 作废在途发送/推送（双向 epoch）**：BL `_apply_epoch` / BB `applyEpoch` 递增；在途回调发现 epoch 变 → 丢弃基线前移。apply 作废时无新发送在途，必须仍清 `_sending`（漏清 → 后续发送被永久跳过）。
 - **发送链路**：同刻至多 1 个发送线程（`_sending` 去重）；`_outgoing_fp`/`_sent_fps` 统一在 `_start_send` 设置（入口漏设 → ack 基线错位回声）；`_send` 线程捕获上下文**必须经 `Thread(args=...)` 显式传入**（漏传 → 线程 TypeError、`_sending` 永久卡 True、同步静默死）；序列化失败保留 `_dirty` + 退避重试。client 超时 3s（BB apply 大 payload >1s）。
 - **`_sent_fps` 必须绑 scene_id**（场景切换后旧指纹表当 diff 基线 → 旧对象全进 deleted 误删）。scene_id 变化强制 `_sent_fps=None` 全量首推。
-- **BB→BL 方向不依赖 enabled 开关**：receiver 收到推送自动置 True（用 item 语法 `scene["blockblend_enabled"]=True` 写入，绕过回调 sync_now）。开关只控制 BL→BB（watcher）。
-- **回声终止**：BB apply 后重置 pushBaseline（不推自己 apply 结果）；BL `_last_acked_fp` 推送成功前移。
+- **BB→BL 事件**：仅在线且绑定的场景订阅当前工程。模型与纹理事件按序处理，交互状态可合并。完整导入用 snapshot 的事件游标接续；事件流缺口通过冲突提示要求重新拉取。
+- **回声终止**：两端在抑制外发的作用域应用远端编辑，合并应用前后变化对象的指纹，保留未发送的本地编辑。BL 同时刷新 visibility、对象集合、关键帧、动作范围与姿态基线；相机两端有 300ms 冷却。
 - **增量 v3**：`deleted` 字段存在 = 增量（只 upsert + 删 deleted，不做差集）；缺失 = 全量。BL 端首推/场景切换全量，否则增量。
 - **手动全量推送**（`blockblend.push`）：`watcher.sync_now(manual=True)` 全量整包 + 增量基线重置，**不依赖 enabled**。导入挂起中按钮取消（半成品覆盖 BB 比不推更糟）。
 - **模式跟随**：BL Pose Mode → BB 动画模式、回 Object → 编辑。常驻轮询（0.25s）`POST /mode`（fire-and-forget，失败只记日志不重试）。协议不变（非 SyncPayload，旧端 404/忽略）。
@@ -121,13 +120,13 @@ mcimport/coord 已同步，round-trip 恒等保持。
 ## 常用命令
 
 ```bash
-# Python 测试（当前 400 通过 / 3 跳过——importer 用例需 bpy，离线跳过）。
+# Python 测试（3 个需要 bpy 的 importer 用例在离线解释器中跳过）。
 # 需要 Python ≥ 3.10（代码用 `X | None` 语法；本机系统 python3.9 跑不了）。
 # 本机用 Blender 自带解释器（实测可用）：
-#   /Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13 -m pytest tests/
+#   /Applications/Blender.app/Contents/Resources/5.3/python/bin/python3.13 -m pytest tests/
 
-# TS 测试（97 个，无需 Blockbench；index.test 已改为验证「禁用自动推送」）
-cd blockbench_plugin && node --test --experimental-strip-types *.test.ts
+# TS 测试（无需启动 Blockbench）
+cd blockbench_plugin && node --test --experimental-strip-types *.test.ts && npx tsc --noEmit
 
 # 构建 Blockbench 插件 → dist/blockblend.js
 cd blockbench_plugin && node build.mjs
@@ -140,18 +139,33 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 ```
 
 需要 Python ≥ 3.10（`X | None` 语法）。macOS 无独立新版 Python 时用 Blender 自带解释器：
-`/Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13 -m pytest tests/`
+`/Applications/Blender.app/Contents/Resources/5.3/python/bin/python3.13 -m pytest tests/`
 
 ## 协议
 
 - `POST /sync` — BL→BB 快照（bones+cubes+animations）。**增量/全量 = `deleted` 字段**：存在 = 增量（只 upsert + 删 deleted，不做差集）；缺失 = 全量
-- `POST /sync-reverse` — BB→BL（2026-08-18 起不可达，receiver 不启动，代码保留潜在复用）
 - `GET /snapshot` — BB 全量快照（手动拉取）；`?domains=model` 兼容旧客户端
 - `POST /mode` — 模式切换控制消息：body `{"mode": "edit"|"animate"}`
-- `POST /pose` — 动画模式操作同步：body `{"frame", "time", "bones": {id: {rotation, position, scale}}}`（BL 帧驱动）
+- `GET /state` — 工程绑定与实时交互状态，含 `event_seq`
+- `GET /events?since=<seq>&timeout=<ms>` — 同端口长轮询，等待上限 20 秒
+- `POST /anim-active`、`POST /timeline`、`POST /selection` — 活动动画、时间轴、选区
+- `POST /camera` — 主 3D 视口观察点、目标、投影与缩放参数
+- `POST /pose` — 当前帧脏骨骼预览，`clear: true` 清除预览
 - `GET /health` — 健康检查
-- 端口：BB server 32456（可配）；BL receiver 32457（固定）
+- 所有现役路由复用 BB server 32456（可配）
 - schema：`protocol/schema.json`
+
+## 同步开关
+
+| 作用域 | 属性与默认值 |
+| --- | --- |
+| Preferences | `blockblend_live_pose=True` 实时摆骨预览，`blockblend_sync_selection=True` 双向选区联动，`blockblend_auto_pose_position=True` 自动切换 REST/POSE |
+| Preferences 默认值，Scene 可覆盖 | `blockblend_bb_auto_sync=True` BB→BL 原地热同步，`blockblend_sync_camera=False` 视角同步（实验） |
+| Preferences | `blockblend_port=32456`，`blockblend_debounce_ms=80`，`blockblend_scale=16.0`，`blockblend_debug=True`，`blockblend_max_cubes=0`（不限） |
+| Scene | `blockblend_enabled=False` 联网同步总开关，首拉成功后自动开启，`blockblend_replace_on_pull=False` 保留先前导入的模型 |
+| Scene | `blockblend_active_armature` 可显式选定托管模型，留空时使用当前活动对象或首个托管模型 |
+
+N 面板提供热同步、视角、摆骨与选区开关。Paint Mode 完成编辑会发送变化的 PNG；Blender 原地重载同名打包图像并重绘视口。相机坐标以现役模型的 BB 内部坐标为准，包含非居中 X/Z 偏移；以约 25Hz 采样主视口，Blender 场景相机视图保持独立。
 
 ## 深入文档
 
@@ -172,11 +186,11 @@ node --experimental-strip-types blockbench_plugin/e2e_harness.mjs
 
 ## 已完成范围
 
-一期：BL→BB 实时几何同步。二期：Empty 动画同步。三期：反向同步（拉取合并）。四期：双向同步 v2（2026-08-18 起调整为单向实时 + 手动反向）。
+一期：BL→BB 实时几何同步。二期：Empty 动画同步。三期：反向同步（拉取合并）。四期：单端口实时交互与原生动画工作流。M5：BB→BL 模型与 PNG 原地热更新、实验性视角联动。
 原生功能迁移（UV/inflate/可见性）与导入分块的验证记录见 README「验证状态」对应日期段。
 未做：mesh 岛分解、冲突提示、NLA 多轨道、多会话。
 
 
 ### Blender 原生 Action 工作流
 
-`animlib.reconcile_native_actions` 在 serialize_mc 的动作库读取前跟随原生新建/复制/改名；必须先解析已登记 ID 的所有者，再为激活的副本分配新 ID（Blender copy 会连同自定义属性复制）。名称从真实 Action 回写 entry，不能让旧 entry 名称重新覆盖用户改名。空模型导入也建立空注册表，首个原生空 Action 可直接登记。轮询签名包含 armature 当前 Action 绑定，沿确认门控请求同步。解除关联不是删除；显式同步动画删除入口在更多操作。面板不再重复提供新建/复制/改名按钮；动画区使用原生 UIList，单击切换、双击 Action 名称原地改名，名称直接绑定 Action.name，沿原生改名同步链路处理。
+`animlib.reconcile_native_actions` 跟随原生新建、复制、改名、循环和显式动作范围。先解析注册表中的 ID 所有者，再给当前副本分配新 ID。托管 Action 使用 Fake User 保存，原生解除关联保留动画，彻底删除数据块才清理已绑定的注册表条目。Action Editor 的 Action 侧栏提供动画设置和 Molang，Graph Editor 的 BlockBlend 侧栏提供关键帧 Molang。3D 视口保留同步状态、当前动画摘要和建块工具。方块外扩、UV 镜像及骨骼组可见性从原生 Properties 编辑。
