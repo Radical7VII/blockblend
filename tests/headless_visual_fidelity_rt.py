@@ -193,15 +193,22 @@ bpy.context.view_layer.update()
 bl_c1 = sorted(tuple(c1.matrix_world @ v.co) for v in c1.data.vertices)
 assert_verts_close(bl_c1, eval_bb_world_cube_verts(sm.serialize_mc_scene(scene))["c1"], "1C negative scale")
 
-# 1D: Mirrored negative-size cube has outward normals and intact UVs
+# 1D: Mirrored negative-size cube has outward normals AND exact Blockbench setShape(from, to) UVs
 scene = reset_scene()
 p_mir = {
     "protocol": "blockblend", "version": 3, "scene_id": "t-mir", "scale": 16,
     "bones": [{"id": "bb_root", "name": "bb_root", "parent": None, "pivot": [0, 0, 0], "rotation": [0, 0, 0]},
               {"id": "b1", "name": "Root", "parent": "bb_root", "pivot": [0, 0, 0], "rotation": [0, 0, 0]}],
-    "cubes": [{"id": "c_mir", "name": "MirCube", "bone": "b1", "origin": [4, 0, 0], "size": [-4, 4, 4],
-               "pivot": [0, 0, 0], "rotation": [0, 0, 0], "texture_size": [16, 16], "mirror": False,
-               "uv": {s: {"uv": [0, 0, 4, 4], "rotation": 0} for s in ("north", "south", "east", "west", "up", "down")}}],
+    "cubes": [{"id": "c_mir", "name": "MirCube", "bone": "b1", "origin": [5, 0, 0], "size": [-5, 7, 5],
+               "pivot": [0, 0, 0], "rotation": [0, 0, 0], "texture_size": [32, 32], "mirror": False,
+               "uv": {
+                   "north": {"uv": [0, 0, 8, 8], "rotation": 0},
+                   "south": {"uv": [8, 0, 16, 8], "rotation": 90},
+                   "east":  {"uv": [16, 0, 24, 8], "rotation": 0},
+                   "west":  {"uv": [24, 0, 32, 8], "rotation": 0},
+                   "up":    {"uv": [0, 8, 8, 16], "rotation": 0},
+                   "down":  {"uv": [8, 8, 16, 16], "rotation": 0},
+               }}],
     "animations": [],
 }
 job = jsonimport.GeometryImport(scene, payload_to_geometry(p_mir))
@@ -210,12 +217,41 @@ while not job.done:
 c_mir = next(o for o in scene.objects if o.type == "MESH")
 center = sum((v.co for v in c_mir.data.vertices), Vector()) / 8.0
 assert sum(1 for p in c_mir.data.polygons if (p.center - center).dot(p.normal) < 0) == 0, "1D mirrored normals outward"
+# Verify every corner UV in Blender matches Blockbench BoxGeometry.setShape(from=[5,0,0], to=[0,7,5]):
+# from.x=5 is at max_x (bit_0=0), to.x=0 is at min_x (bit_0=1); east<->west swap physical sides.
+uv_mir_layer = c_mir.data.uv_layers.active.data
+mir_uv_map = coord.face_corner_uv_map()
+for poly in c_mir.data.polygons:
+    geom_side = coord.face_from_local_normal(poly.normal)
+    # X-mirrored cube swaps east <-> west physical sides in Blockbench
+    bb_side = {"east": "west", "west": "east"}.get(geom_side, geom_side)
+    spec = p_mir["cubes"][0]["uv"][bb_side]
+    u0, v0, u1, v1 = spec["uv"]
+    rot = spec["rotation"] // 90
+    for vi, li in zip(poly.vertices, poly.loop_indices):
+        v_bl = c_mir.matrix_world @ c_mir.data.vertices[vi].co
+        v_bb = (-v_bl.x * 16.0, v_bl.z * 16.0, v_bl.y * 16.0)
+        # Logical bits in setShape(from=[5,0,0], to=[0,7,5]): bit0=0 at x=5, bit0=1 at x=0
+        bits = (1 if v_bb[0] < 2.5 else 0, 1 if v_bb[1] > 3.5 else 0, 1 if v_bb[2] > 2.5 else 0)
+        wu, wv = mir_uv_map[bb_side][bits]
+        for _ in range(rot % 4):
+            wu, wv = wv, 1 - wu
+        want_u = u0 if wu == 0 else u1
+        want_v = v0 if wv == 0 else v1
+        got_u = uv_mir_layer[li].uv[0] * 32.0
+        got_v = (1.0 - uv_mir_layer[li].uv[1]) * 32.0
+        assert abs(got_u - want_u) < 1e-3 and abs(got_v - want_v) < 1e-3, (
+            f"1D mirrored UV mismatch geom={geom_side} bb={bb_side} bits={bits}: got={(got_u, got_v)} want={(want_u, want_v)}"
+        )
 out_mir = sm.serialize_mc_scene(scene)
 assert_verts_close(
     sorted(tuple(c_mir.matrix_world @ v.co) for v in c_mir.data.vertices),
     eval_bb_world_cube_verts(out_mir)["c_mir"], "1D mirrored verts",
 )
-assert out_mir["cubes"][0]["uv"]["up"]["rotation"] == 0
+for side, want in p_mir["cubes"][0]["uv"].items():
+    assert out_mir["cubes"][0]["uv"][side] == {"uv": [float(x) for x in want["uv"]], "rotation": want["rotation"]}, (
+        side, out_mir["cubes"][0]["uv"][side], want
+    )
 
 # 1F: New Blender primitive cube parented to managed bone exports as Cube (not Mesh)
 scene = reset_scene()

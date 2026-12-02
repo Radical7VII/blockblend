@@ -104,17 +104,27 @@ def _bb_default_uv_for(size: Collection[float], mirror: bool = False) -> Dict[st
 
 
 def _apply_bb_cube_uv(mesh: Any, uv: Dict[str, Any], layer: Any,
-                      tex_w: float, tex_h: float) -> None:
-    """Write exact Blockbench CubeFace.UVToLocal UVs (incl. rotation & negative rect)
-    onto a canonical ±0.5 cube mesh."""
+                      tex_w: float, tex_h: float,
+                      size_sign: Tuple[int, int, int] = (1, 1, 1)) -> None:
+    """Write exact Blockbench CubeFace.UVToLocal UVs (incl. rotation, negative rect,
+    and negative-size mirrored cubes) onto a canonical ±0.5 cube mesh.
+
+    When ``size[i] < 0`` in Blockbench, ``BoxGeometry.setShape(from, to)`` places
+    ``from[i]`` at the max coordinate and ``to[i]`` at the min coordinate, swapping
+    opposing faces along axis ``i`` and flipping logical corner bit ``i``.
+    """
     from . import coord
     if tex_w <= 0.0 or tex_h <= 0.0:
         return
+    sx, sy, sz = (int(size_sign[0]), int(size_sign[1]), int(size_sign[2]))
     table = coord.face_corner_uv_map()
     uv_data = layer.data
     verts = mesh.vertices
     for poly in mesh.polygons:
-        side = coord.face_from_local_normal(poly.normal)
+        n = poly.normal
+        # Map BB axis signs (sx, sy, sz) to BL local axes (BL X=BB X, BL Y=BB Z, BL Z=BB Y)
+        n_adj = (float(n[0]) * sx, float(n[1]) * sz, float(n[2]) * sy)
+        side = coord.face_from_local_normal(n_adj)
         face_data = uv.get(side)
         if not isinstance(face_data, dict):
             for li in poly.loop_indices:
@@ -128,10 +138,11 @@ def _apply_bb_cube_uv(mesh: Any, uv: Dict[str, Any], layer: Any,
         side_table = table[side]
         for vi, li in zip(poly.vertices, poly.loop_indices):
             co = verts[vi].co
-            # BL -> BB: (-x, z, y)
-            bits = (1 if -float(co[0]) > 0.0 else 0,
-                    1 if float(co[2]) > 0.0 else 0,
-                    1 if float(co[1]) > 0.0 else 0)
+            # BL -> BB: (-x, z, y); flip logical bit where size[i] < 0 (from > to)
+            v_bb = (-float(co[0]), float(co[2]), float(co[1]))
+            bits = (1 if v_bb[0] * sx > 0.0 else 0,
+                    1 if v_bb[1] * sy > 0.0 else 0,
+                    1 if v_bb[2] * sz > 0.0 else 0)
             u_idx, v_idx = coord.rot_uv_corner(side_table[bits], rot)
             u = u0 if u_idx == 0 else u1
             v = v0 if v_idx == 0 else v1
@@ -1088,13 +1099,14 @@ class GeometryImport:
             except (TypeError, ValueError):
                 pass
         use_bb_uv = (self.uv_space == "blockbench")
+        size_sign = tuple(-1 if float(s) < 0.0 else 1 for s in size)
         cp = None
         if use_bb_uv:
             if isinstance(uv, dict) and uv:
-                _apply_bb_cube_uv(mesh, uv, layer, cube_tw, cube_th)
+                _apply_bb_cube_uv(mesh, uv, layer, cube_tw, cube_th, size_sign=size_sign)
             else:
                 _apply_bb_cube_uv(mesh, _bb_default_uv_for(size, mirror),
-                                  layer, cube_tw, cube_th)
+                                  layer, cube_tw, cube_th, size_sign=size_sign)
         else:
             from .mcimport import CubePolygons, _set_uv, default_uv_for
             cp = CubePolygons.build(obj, mirror)
@@ -1183,8 +1195,13 @@ class GeometryImport:
                             (cpoly.side for cpoly in cp))
                     else:
                         from . import coord as _coord
+                        sx_s, sy_s, sz_s = size_sign
                         side_polys = (
-                            (_coord.face_from_local_normal(poly.normal), poly)
+                            (_coord.face_from_local_normal((
+                                float(poly.normal[0]) * sx_s,
+                                float(poly.normal[1]) * sz_s,
+                                float(poly.normal[2]) * sy_s,
+                            )), poly)
                             for poly in mesh.polygons)
                     for side, poly in side_polys:
                         face_data = uv.get(side) or {}

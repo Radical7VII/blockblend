@@ -1630,11 +1630,13 @@ def _solve_mc_face_uv(values: List[tuple], width: float, height: float):
 
 
 def _bb_cube_uv(obj: Any, tex_size: Any, scl: Tuple[float, float, float] = (1.0, 1.0, 1.0),
-                stored_tex: Any = None):
+                stored_tex: Any = None,
+                size_sign: Tuple[int, int, int] = (1, 1, 1)):
     """Extract 6-face Blockbench UVs using exact CubeFace.UVToLocal inverse (coord.solve_face_uv).
 
     Handles all 6 faces (exact up/down orientation), rotations 0/90/180/270,
-    negative/mirrored UV rects, negative object scale, and per-face materials.
+    negative/mirrored UV rects, negative-size mirrored cubes (size[i] < 0),
+    negative object scale, and per-face materials.
     """
     try:
         from . import coord as _coord
@@ -1650,8 +1652,9 @@ def _bb_cube_uv(obj: Any, tex_size: Any, scl: Tuple[float, float, float] = (1.0,
         material_key = tuple(getattr(m, "name", "") for m in (materials or ()))
         mat_idx_key = tuple(int(getattr(p, "material_index", 0) or 0) for p in polys)
         scl_signs = tuple(-1 if float(s) < 0.0 else 1 for s in scl)
+        sz_signs = tuple(-1 if int(s) < 0 else 1 for s in size_sign)
         cache_key = ("bb", id(mesh), int(size[0]), int(size[1]),
-                     material_key, mat_idx_key, scl_signs)
+                     material_key, mat_idx_key, scl_signs, sz_signs)
         if cache_key in _mc_uv_cache:
             return _mc_uv_cache[cache_key]
         layer = getattr(getattr(mesh, "uv_layers", None), "active", None)
@@ -1668,24 +1671,23 @@ def _bb_cube_uv(obj: Any, tex_size: Any, scl: Tuple[float, float, float] = (1.0,
                 _mc_uv_cache[cache_key] = None
                 return None
         sx, sy, sz = (float(x) for x in scl)
-        det_sign = -1.0 if (sx * sy * sz) < 0.0 else 1.0
         bb_co = [_coord.to_bb_vec((float(v.co[0]) * sx, float(v.co[1]) * sy, float(v.co[2]) * sz))
                  for v in verts]
         mins = [min(c[i] for c in bb_co) for i in range(3)]
         maxs = [max(c[i] for c in bb_co) for i in range(3)]
         w, h = float(size[0]), float(size[1])
+        # Combine BL object scale signs with BB size_sign (BL X=BB X, BL Y=BB Z, BL Z=BB Y)
+        eff_bl_signs = (
+            scl_signs[0] * sz_signs[0],
+            scl_signs[1] * sz_signs[2],
+            scl_signs[2] * sz_signs[1],
+        )
         result: Dict[str, Any] = {}
         for poly in polys:
             n = poly.normal
-            # Cofactor normal direction under diagonal scale (sx, sy, sz): sign(n_i * s_i * det_sign)?
-            # Actually for outward normal transformed by S: n' ∝ (n_x/sx, n_y/sy, n_z/sz) * det_sign
-            # Wait: scaling by (-1,-1,-1) reflects positions AND flips orientation, keeping outward normal
-            # opposite in local coords: n'_i has sign of n_i * sign(s_i) * (-1 if det<0 else 1) → wait:
-            # if S = diag(-1,-1,-1), box corner (+x) moves to (-x), so outward normal (+1,0,0) becomes (-1,0,0)!
-            # That's simply n_i * sign(s_i)! Check S=diag(-1,1,1): (+x) moves to (-x), outward normal (+1,0,0) -> (-1,0,0) = n_x*sign(sx)!
-            n_scaled = (float(n[0]) * scl_signs[0],
-                        float(n[1]) * scl_signs[1],
-                        float(n[2]) * scl_signs[2])
+            n_scaled = (float(n[0]) * eff_bl_signs[0],
+                        float(n[1]) * eff_bl_signs[1],
+                        float(n[2]) * eff_bl_signs[2])
             side = _coord.face_from_local_normal(n_scaled)
             loops = list(getattr(poly, "loop_indices", ()) or ())
             pverts = list(getattr(poly, "vertices", ()) or ())
@@ -1698,10 +1700,14 @@ def _bb_cube_uv(obj: Any, tex_size: Any, scl: Tuple[float, float, float] = (1.0,
                     _mc_uv_cache[cache_key] = None
                     return None
                 c = bb_co[vi]
-                bits = tuple(
+                g_bits = (
                     1 if (maxs[i] - mins[i]) > 1e-9 and abs(c[i] - maxs[i]) < abs(c[i] - mins[i])
                     else 0
                     for i in range(3)
+                )
+                bits = tuple(
+                    (1 - gb) if sz_signs[i] < 0 else gb
+                    for i, gb in enumerate(g_bits)
                 )
                 uv_pt = getattr(data[li], "uv", None)
                 if uv_pt is None:
@@ -2095,7 +2101,8 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         # 无法严格识别时回退导入存值，避免 UV 编辑异常把 Blockbench 面数据清空。
         if sv.get("uv_convention") == "blockbench":
             current_uv = _bb_cube_uv(
-                o, sv.get("texture_size"), scl=scl, stored_tex=sv.get("texture"))
+                o, sv.get("texture_size"), scl=scl, stored_tex=sv.get("texture"),
+                size_sign=tuple(size_sign))
         else:
             current_uv = _mc_cube_uv(
                 o, sv.get("texture_size"), bool(sv.get("mirror", False)),
