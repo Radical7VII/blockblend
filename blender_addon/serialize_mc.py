@@ -80,8 +80,13 @@ def _sync_bone_identity(arm, stored):
 def _dedupe_cube_identity(objects, arm):
     seen = set()
     for o in objects:
-        if getattr(o, "type", None) != 'MESH' or getattr(o, "parent", None) != arm:
+        if getattr(o, "type", None) != 'MESH':
             continue
+        parent = getattr(o, "parent", None)
+        if parent is not arm and parent is not None:
+            continue
+        if not hasattr(o, "__setitem__"):
+            continue  # read-only/offline fixtures
         metadata = _as_dict(o.get("blockblend_bb"))
         if not metadata:
             continue
@@ -196,6 +201,129 @@ def _size_origin_from_verts(verts: List[Any], scale: Any,
     return size, origin
 
 
+def bone_tail_offset(arm: Any, bone_name: str) -> float:
+    """Actual Blender BONE-parent tail offset for ``bone_name``.
+
+    Blender attaches BONE-parented children at ``T(0, bone.length, 0)`` along
+    the bone's local Y axis unless ``bone.use_relative_parent`` is enabled
+    (offset 0). Falls back to ``BONE_TAIL_LENGTH`` for offline fakes or
+    unknown bones.
+    """
+    if not bone_name or arm is None:
+        return BONE_TAIL_LENGTH
+    try:
+        bones = _bones_of(arm)
+    except Exception:
+        return BONE_TAIL_LENGTH
+    target = None
+    if hasattr(bones, "get"):
+        try:
+            target = bones.get(bone_name)
+        except Exception:
+            target = None
+    if target is None:
+        for b in bones or ():
+            if getattr(b, "name", None) == bone_name:
+                target = b
+                break
+    if target is None:
+        return BONE_TAIL_LENGTH
+    if bool(getattr(target, "use_relative_parent", False)):
+        return 0.0
+    length = getattr(target, "length", None)
+    if length is not None:
+        try:
+            val = float(length)
+            if math.isfinite(val):
+                return val
+        except (TypeError, ValueError):
+            pass
+    head = getattr(target, "head_local", None)
+    if head is None:
+        head = getattr(target, "head", None)
+    tail = getattr(target, "tail_local", None)
+    if tail is None:
+        tail = getattr(target, "tail", None)
+    if head is not None and tail is not None:
+        try:
+            dx = float(tail[0]) - float(head[0])
+            dy = float(tail[1]) - float(head[1])
+            dz = float(tail[2]) - float(head[2])
+            return math.sqrt(dx * dx + dy * dy + dz * dz)
+        except Exception:
+            pass
+    return BONE_TAIL_LENGTH
+
+
+def get_cube_inflate(obj: Any) -> float:
+    """Read cube inflate from active mcblend metadata, falling back to legacy prop."""
+    if obj is None:
+        return 0.0
+    try:
+        raw = obj.get("blockblend_bb") if hasattr(obj, "get") else None
+    except Exception:
+        raw = None
+    sv = _as_dict(raw) if raw is not None else None
+    if isinstance(sv, dict) and sv.get("inflate") is not None:
+        try:
+            return float(sv["inflate"])
+        except (TypeError, ValueError):
+            pass
+    try:
+        return float(obj["blockblend_inflate"])
+    except Exception:
+        try:
+            return float(obj.get("blockblend_inflate", 0.0))
+        except Exception:
+            return 0.0
+
+
+def set_cube_inflate(obj: Any, value: float) -> bool:
+    """Update cube inflate metadata and adjust cube vertices so Blender matches BB 1:1."""
+    if obj is None:
+        return False
+    new_val = float(value)
+    old_val = get_cube_inflate(obj)
+    delta = new_val - old_val
+    try:
+        raw = obj.get("blockblend_bb") if hasattr(obj, "get") else None
+    except Exception:
+        raw = None
+    sv = _as_dict(raw) if raw is not None else None
+    if isinstance(sv, dict):
+        updated = dict(sv)
+        updated["inflate"] = new_val
+        obj["blockblend_bb"] = updated
+    else:
+        obj["blockblend_inflate"] = new_val
+    if abs(delta) > 1e-9:
+        data = getattr(obj, "data", None)
+        verts = getattr(data, "vertices", None)
+        if verts is not None and len(verts) == 8:
+            coords = [tuple(float(c) for c in v.co) for v in verts]
+            mins = [min(p[ax] for p in coords) for ax in range(3)]
+            maxs = [max(p[ax] for p in coords) for ax in range(3)]
+            center = [(mins[ax] + maxs[ax]) / 2.0 for ax in range(3)]
+            shift = delta / 16.0
+            bit_masks = (4, 2, 1)
+            for vi, (v, co) in enumerate(zip(verts, coords)):
+                new_co = []
+                for ax in range(3):
+                    if maxs[ax] - mins[ax] > 1e-9:
+                        sign = 1.0 if co[ax] >= center[ax] else -1.0
+                    else:
+                        sign = 1.0 if (vi & bit_masks[ax]) else -1.0
+                    new_co.append(co[ax] + shift * sign)
+                v.co = tuple(new_co)
+            if hasattr(data, "update"):
+                try:
+                    data.update()
+                except Exception:
+                    pass
+    clear_size_cache()
+    return True
+
+
 def _bones_of(arm: Any):
     """bone 数据源：Edit Mode 用 edit_bones（未提交编辑），否则 data bones。
 
@@ -267,7 +395,7 @@ def _rest_cache_key_of(arm: Any, stored_bones: Dict[str, Any],
         except Exception:
             return None
 
-    parts: List[tuple] = [("g", centered_grid)]
+    parts: List[tuple] = [("g", id(arm), centered_grid)]
     for b in _bones_of(arm):
         sv = stored_bones.get(getattr(b, "name", ""))
         m = getattr(b, "matrix_local", None)
@@ -276,6 +404,11 @@ def _rest_cache_key_of(arm: Any, stored_bones: Dict[str, Any],
         h = getattr(b, "head_local", None)
         if h is None:
             h = getattr(b, "head", None)
+        blen = getattr(b, "length", None)
+        try:
+            blen_r = round(float(blen), 6) if blen is not None else None
+        except (TypeError, ValueError):
+            blen_r = None
         parts.append((
             getattr(b, "name", ""),
             getattr(getattr(b, "parent", None), "name", None),
@@ -285,6 +418,7 @@ def _rest_cache_key_of(arm: Any, stored_bones: Dict[str, Any],
             tuple(float(x) for x in (sv.get("rotation") or [0.0, 0.0, 0.0]))
             if sv else None,
             _flat_mat(m), _flat_seq(h),
+            blen_r, bool(getattr(b, "use_relative_parent", False)),
         ))
     return tuple(parts)
 
@@ -595,13 +729,27 @@ def _pose_rotation_delta(pb: Any, rest_rot: Dict[str, List[float]],
     """pose bone 当前帧 → BB 内部 rotation delta（相对 rest，度）。"""
     m_self = getattr(pb, "matrix", None)
     if m_self is None:
-        return list(rest_rot.get(bname, [0.0, 0.0, 0.0]))
+        return [0.0, 0.0, 0.0]
     parent = getattr(pb, "parent", None)
     m_parent = getattr(parent, "matrix", None) if parent is not None else None
-    rel = m_self if m_parent is None else (_mat_inv(m_parent) @ m_self)
+    if m_parent is None:
+        rel = m_self
+    else:
+        inv = _mat_inv(m_parent)
+        if inv is None:
+            # Parent bone has singular (e.g. 0-scale) matrix: preserve rest orientation.
+            return [0.0, 0.0, 0.0]
+        rel = inv @ m_self
+    # Degenerate zero-scale self matrix has undefined orientation → delta 0.
+    try:
+        arr = np.asarray(rel, dtype=float)[:3, :3]
+        if float(np.max(np.abs(arr))) < 1e-9:
+            return [0.0, 0.0, 0.0]
+    except Exception:
+        pass
     e = _mat_to_euler_xzy(rel)
     if e is None:
-        return list(rest_rot.get(bname, [0.0, 0.0, 0.0]))
+        return [0.0, 0.0, 0.0]
     deg = _rotation_from_euler_xzy(e)
     return rotation_delta_near(deg, rest_rot.get(bname, [0.0, 0.0, 0.0]))
 
@@ -639,6 +787,21 @@ def _pose_position_delta(pb: Any, rest_pivot_local: Dict[str, List[float]],
 
 def _pose_scale_delta(pb: Any) -> List[float]:
     """pose bone scale → BB 内部 scale keyframe（相对 rest=1，swap 内部序）。"""
+    m_self = getattr(pb, "matrix", None)
+    if m_self is not None and hasattr(m_self, "to_scale"):
+        try:
+            parent = getattr(pb, "parent", None)
+            m_parent = getattr(parent, "matrix", None) if parent is not None else None
+            if m_parent is None:
+                rel = m_self
+            else:
+                inv = _mat_inv(m_parent)
+                rel = (inv @ m_self) if inv is not None else None
+            if rel is not None and hasattr(rel, "to_scale"):
+                s = tuple(float(x) for x in rel.to_scale())
+                return [s[0], s[2], s[1]]
+        except Exception:
+            pass
     s = tuple(float(x) for x in getattr(pb, "scale", (1.0, 1.0, 1.0)))
     return [s[0], s[2], s[1]]
 
@@ -911,7 +1074,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
     def sample_one(cand: Any, allow_empty: bool):
         bone_frames: Dict[Tuple[str, str], set] = {}
         interp_at: Dict[Tuple[str, str, float], str] = {}
-        baked = set()
+        # Collect per-(bname, chan) fcurve metadata for per-segment baking.
+        chan_fcs: Dict[Tuple[str, str], List[Tuple[str, List[Tuple[float, float, str]]]]] = {}
         for fc in _anim_fcurves(cand, arm):
             m = _pose_dp_re.match(getattr(fc, "data_path", ""))
             if not m:
@@ -919,20 +1083,62 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             bname = m.group(1)
             if bname not in bone_id_by_name:
                 continue  # 用户自建/未同步 bone 的通道不参与
-            chan = _pose_channel_map[m.group(2)]
-            points = list(getattr(fc, "keyframe_points", []))
-            if (m.group(2) in ('rotation_quaternion', 'rotation_axis_angle')
-                    or any(getattr(k, 'interpolation', 'LINEAR') not in ('LINEAR', 'CONSTANT')
-                           for k in points)
-                    or (chan == 'rotation' and any(
-                        abs(float(b.co[1]) - float(a.co[1])) > math.pi
-                        for a, b in zip(points, points[1:])))):
-                baked.add((bname, chan))
-            for kp in points:
-                f = float(kp.co[0])
+            prop_name = m.group(2)
+            chan = _pose_channel_map[prop_name]
+            points = sorted(
+                ((float(kp.co[0]), float(kp.co[1]),
+                  getattr(kp, "interpolation", "LINEAR"))
+                 for kp in getattr(fc, "keyframe_points", [])),
+                key=lambda item: item[0],
+            )
+            if not points:
+                continue
+            chan_fcs.setdefault((bname, chan), []).append((prop_name, points))
+            for f, _v, _it in points:
                 bone_frames.setdefault((bname, chan), set()).add(f)
-                interp_at[(bname, chan, f)] = getattr(kp, "interpolation",
-                                                      "LINEAR")
+
+        # Detect bones driven by active constraints, drivers, or (on active action) NLA tracks.
+        extra_bones = set()
+        extra_frame_bounds: List[float] = []
+        arm_pose_bones = getattr(getattr(arm, "pose", None), "bones", None)
+        if arm_pose_bones is not None:
+            for bname in bone_id_by_name:
+                try:
+                    pb = arm_pose_bones[bname]
+                except (KeyError, AttributeError, TypeError):
+                    continue
+                for con in getattr(pb, "constraints", ()) or ():
+                    if not getattr(con, "mute", False) and float(getattr(con, "influence", 1.0) or 0.0) > 1e-6:
+                        extra_bones.add(bname)
+                        break
+        driver_bones = set()
+        for drv in (getattr(ad, "drivers", ()) or ()) if ad is not None else ():
+            m = _pose_dp_re.match(getattr(drv, "data_path", ""))
+            if m and m.group(1) in bone_id_by_name:
+                extra_bones.add(m.group(1))
+                driver_bones.add(m.group(1))
+        if driver_bones and not bone_frames and cand is active:
+            fs_d = float(getattr(scene, "frame_start", 1) or 1)
+            fe_d = float(getattr(scene, "frame_end", fs_d) or fs_d)
+            extra_frame_bounds.extend((fs_d, fe_d))
+        if ad is not None and cand is active and getattr(ad, "use_nla", False):
+            for track in getattr(ad, "nla_tracks", ()) or ():
+                if getattr(track, "mute", False):
+                    continue
+                for strip in getattr(track, "strips", ()) or ():
+                    if getattr(strip, "mute", False):
+                        continue
+                    s_act = getattr(strip, "action", None)
+                    if s_act is None:
+                        continue
+                    s_start = float(getattr(strip, "frame_start", 1.0))
+                    s_end = float(getattr(strip, "frame_end", s_start))
+                    for fc in _anim_fcurves(s_act, arm):
+                        m = _pose_dp_re.match(getattr(fc, "data_path", ""))
+                        if m and m.group(1) in bone_id_by_name:
+                            extra_bones.add(m.group(1))
+                            extra_frame_bounds.extend((s_start, s_end))
+
         # S2/S3：keyframe sidecar（post/expr）——BL 无法表达/不求值的 BB 内容
         sc = _al.kf_sidecar(cand)
         side_post = (sc or {}).get("post") or {}
@@ -945,7 +1151,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         e_meta = meta.get(id(cand))
         extra = {k2: str(e_meta[k2]) for k2 in _al.ANIM_FIELDS
                  if e_meta is not None and e_meta.get(k2)}
-        if not bone_frames and not expr_bones:
+        has_any_driver_range = bool(extra_bones and (bone_frames or extra_frame_bounds))
+        if not bone_frames and not expr_bones and not has_any_driver_range:
             return None if not allow_empty else {
                 "id": _anim_id(cand),
                 "name": getattr(cand, "name", "animation"),
@@ -955,18 +1162,114 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 "bones": {},
                 **extra,
             }
-        # BB cannot represent Blender Bezier handles or quaternion interpolation.
-        # Bake those channels at scene-frame resolution, preserving subframe keys.
-        for key in baked:
-            frames = bone_frames.get(key)
-            if frames:
-                frames = _expanded_bake_frames(frames)
-                # 采样循环既用 frames_all 枚举候选帧，又用
-                # bone_frames[key] 判断该通道是否在该帧取值；必须回写扩展后
-                # 的集合，否则 Bezier/四元数所谓“烘焙”实际上仍只采样原始键。
-                bone_frames[key] = frames
-                for f in frames:
-                    interp_at[(*key, f)] = 'LINEAR'
+
+        # Per-segment baking: keep sparse keys for clean linear/step zero-rest XZY
+        # segments, while baking Bezier/quat/axis-angle/non-XZY/non-zero-rest/high-speed
+        # segments and preserving CONSTANT (step) transitions intact.
+        for key, fc_list in chan_fcs.items():
+            bname, chan = key
+            authored = sorted(bone_frames.get(key, set()))
+            if not authored:
+                continue
+            has_rest_rot = (
+                chan == "rotation"
+                and any(abs(float(r)) > 1e-4 for r in rest_rot.get(bname, (0.0, 0.0, 0.0)))
+            )
+            pb_rot_mode = "XZY"
+            if chan == "rotation" and arm_pose_bones is not None:
+                try:
+                    pb_rot_mode = str(getattr(arm_pose_bones[bname], "rotation_mode", "XZY") or "XZY")
+                except (KeyError, AttributeError, TypeError):
+                    pb_rot_mode = "XZY"
+            non_xzy_euler = (chan == "rotation" and pb_rot_mode != "XZY")
+
+            def _seg_info(f0: float, f1: float):
+                """Inspect all fcurves of this channel over [f0, f1]."""
+                interps = set()
+                has_non_euler = False
+                max_jump = 0.0
+                any_change = False
+                for prop_name, pts in fc_list:
+                    if prop_name in ("rotation_quaternion", "rotation_axis_angle"):
+                        has_non_euler = True
+                    # Find active keyframe at or immediately before f0, and value at f1.
+                    k0 = None
+                    k1 = None
+                    for pf, pv, pit in pts:
+                        if pf <= f0 + 1e-6:
+                            k0 = (pf, pv, pit)
+                        if abs(pf - f1) <= 1e-6:
+                            k1 = (pf, pv, pit)
+                    if k0 is not None:
+                        interps.add(k0[2])
+                    if k0 is not None and k1 is not None:
+                        dv = abs(k1[1] - k0[1])
+                        if dv > 1e-6:
+                            any_change = True
+                            if dv > max_jump:
+                                max_jump = dv
+                return interps, has_non_euler, max_jump, any_change
+
+            expanded = set(authored)
+            for idx, f0 in enumerate(authored):
+                if idx == len(authored) - 1:
+                    # Final keyframe: preserve CONSTANT if all fcurves at f0 are CONSTANT.
+                    end_interps = {
+                        pit for _p, pts in fc_list
+                        for pf, _pv, pit in pts if abs(pf - f0) <= 1e-6
+                    }
+                    interp_at[(*key, f0)] = (
+                        "CONSTANT" if end_interps == {"CONSTANT"} else "LINEAR"
+                    )
+                    continue
+                f1 = authored[idx + 1]
+                interps, has_non_euler, max_jump, any_change = _seg_info(f0, f1)
+                # Pure step segment across all axes: keep exact CONSTANT without baking!
+                if interps and interps == {"CONSTANT"}:
+                    interp_at[(*key, f0)] = "CONSTANT"
+                    continue
+                needs_bake = (
+                    has_non_euler
+                    or any(it not in ("LINEAR", "CONSTANT") for it in interps)
+                    or ("CONSTANT" in interps and len(interps) > 1)
+                    or (chan == "rotation" and any_change and (
+                        has_rest_rot or non_xzy_euler or max_jump > math.pi
+                    ))
+                )
+                if needs_bake:
+                    seg_frames = _expanded_bake_frames({f0, f1})
+                    # High-speed rotation (> 120 deg/frame): subdivide so unwrapping never aliases.
+                    span = max(f1 - f0, 1e-6)
+                    if chan == "rotation" and max_jump > (2.0 * math.pi / 3.0) * span:
+                        steps = max(2, math.ceil(max_jump / (math.pi / 2.0)))
+                        for s_i in range(1, steps):
+                            seg_frames.add(f0 + (f1 - f0) * (s_i / steps))
+                    expanded.update(seg_frames)
+                    for sf in seg_frames:
+                        if sf < f1 - 1e-9:
+                            interp_at[(*key, sf)] = "LINEAR"
+                else:
+                    interp_at[(*key, f0)] = "LINEAR"
+            bone_frames[key] = expanded
+
+        # Add frame coverage for constrained / driven / NLA bones so evaluated poses match 1:1.
+        auto_channels: set = set()
+        if extra_bones:
+            seed_frames = {f for fs in bone_frames.values() for f in fs}
+            seed_frames.update(extra_frame_bounds)
+            if seed_frames:
+                extra_span = _expanded_bake_frames(seed_frames)
+                for bname in extra_bones:
+                    for chan in ("rotation", "position", "scale"):
+                        key = (bname, chan)
+                        if key not in bone_frames:
+                            bone_frames[key] = set(extra_span)
+                            auto_channels.add(key)
+                        else:
+                            bone_frames[key].update(extra_span)
+                        for sf in extra_span:
+                            interp_at.setdefault((*key, sf), "LINEAR")
+
         frames_all = sorted({f for fs in bone_frames.values() for f in fs})
         per_bone: Dict[Tuple[str, str], Dict[float, List[float]]] = {}
         original_frame = getattr(scene, "frame_current", 1)
@@ -1003,7 +1306,9 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                     else:
                         val = _pose_scale_delta(pb)
                     values = per_bone.setdefault((bname, chan), {})
-                    if chan == 'rotation' and (bname, chan) in baked and values:
+                    # Always unwrap consecutive rotation keyframes across ±180° boundary
+                    # so linear multi-step spins (e.g. 0 -> 120 -> 240 -> 360) never reverse!
+                    if chan == "rotation" and values:
                         previous = next(reversed(values.values()))
                         delta = rotation_delta_near(val, previous)
                         val = [previous[i] + delta[i] for i in range(3)]
@@ -1013,6 +1318,19 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 scene.frame_set(original_frame, subframe=original_subframe)
             else:
                 scene.frame_set(original_frame)
+
+        # Prune auto-sampled constraint/driver/NLA channels that stayed at rest on every frame.
+        for key in list(auto_channels):
+            bname, chan = key
+            vals_map = per_bone.get(key) or {}
+            if not vals_map:
+                bone_frames.pop(key, None)
+                continue
+            ref = [1.0, 1.0, 1.0] if chan == "scale" else [0.0, 0.0, 0.0]
+            if all(max(abs(v[i] - ref[i]) for i in range(3)) <= 1e-4 for v in vals_map.values()):
+                bone_frames.pop(key, None)
+                per_bone.pop(key, None)
+
         bones_out: Dict[str, Any] = {}
         for bname in sorted({k[0] for k in bone_frames} | expr_bones):
             if bname not in bone_id_by_name:
@@ -1059,6 +1377,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 kfs.sort(key=lambda kf: kf["time"])
                 chans[chan] = kfs
             bones_out[bone_id_by_name[bname]] = chans
+        if not bones_out and not allow_empty:
+            return None
         return {
             "id": _anim_id(cand),
             "name": getattr(cand, "name", "animation"),
@@ -1187,6 +1507,8 @@ def _apply_rig_transform(payload, arm, centered_grid):
         cube['origin'] = point(cube['origin'])
         cube['size'] = [v*factor for v in cube['size']]
         cube['inflate'] *= factor
+        if cube.get('bone') in (None, BB_ROOT):
+            cube['bone'] = rid
     for mesh in payload.get('meshes', []):
         mesh['pivot'] = point(mesh['pivot'])
         mesh['vertices'] = {
@@ -1234,23 +1556,27 @@ def _select_armature(scene: Any, objects: Any, armatures: List[Any],
     return armatures[0]
 
 
-def _mc_texture_size(obj: Any, stored: Any = None):
-    """返回 mcblend cube UV 反推使用的像素尺寸。
+def _mc_texture_size(obj: Any, stored: Any = None, stored_tex: Any = None):
+    """返回 mcblend cube UV 反推使用的像素/UV 空间尺寸。
 
-    导入对象会在 ``blockblend_bb.texture_size`` 保存原始尺寸；若用户在
-    Blender 中换了材质图像，则优先使用当前 Image Texture 的尺寸。没有
-    可靠分母时返回 None，调用方必须保留 Blockbench 原有 UV。
+    优先保留导入时记录的 UV 空间尺寸（``blockblend_bb.texture_size``，对 HD/flipbook
+    贴图至关重要——其 UV 空间 ≠ 图像像素尺寸）。仅当无存值或用户更换了材质时
+    才从当前 Image Texture 节点尺寸读取。
     """
-    candidates = []
-    if stored is not None:
-        candidates.append(stored)
     mesh = getattr(obj, "data", None)
-    for mat in getattr(mesh, "materials", None) or []:
+    mats = list(getattr(mesh, "materials", None) or ())
+    active_mat_name = getattr(mats[0], "name", None) if mats else None
+    mat_swapped = bool(stored_tex and active_mat_name and active_mat_name != stored_tex)
+    img_sizes = []
+    for mat in mats:
         tree = getattr(mat, "node_tree", None)
-        for node in getattr(tree, "nodes", None) or []:
+        for node in getattr(tree, "nodes", None) or ():
             size = getattr(getattr(node, "image", None), "size", None)
             if size is not None:
-                candidates.insert(0, size)
+                img_sizes.append(size)
+    candidates = (img_sizes + ([stored] if stored is not None else [])) if mat_swapped else (
+        ([stored] if stored is not None else []) + img_sizes
+    )
     for size in candidates:
         try:
             w, h = int(size[0]), int(size[1])
@@ -1265,8 +1591,8 @@ def _solve_mc_face_uv(values: List[tuple], width: float, height: float):
     """逆 ``mcimport._set_uv``：四个 cp.order 角点 → BB UV 矩形。
 
     ``_set_uv`` 的逻辑顺序是 left-down, right-down, right-up, left-up。
-    通过四个旋转候选反解矩形和 face.rotation；不满足矩形约束时返回
-    None，避免把任意扭曲 UV 近似成错误的 cube UV。
+    通过四个旋转候选反解矩形和 face.rotation；支持负向 UV 矩形（box_uv
+    up/down 与镜像面），仅拒绝零面积或非轴对齐矩形。
     """
     if len(values) != 4 or width <= 0 or height <= 0:
         return None
@@ -1292,7 +1618,7 @@ def _solve_mc_face_uv(values: List[tuple], width: float, height: float):
                 sum(edges[2]) / len(edges[2]),
                 sum(edges[1]) / len(edges[1]),
                 sum(edges[3]) / len(edges[3])]
-        if rect[2] - rect[0] <= 1e-6 or rect[3] - rect[1] <= 1e-6:
+        if abs(rect[2] - rect[0]) <= 1e-6 or abs(rect[3] - rect[1]) <= 1e-6:
             continue
         matches.append((rect, quarter * 90))
     if not matches:
@@ -1306,22 +1632,124 @@ def _solve_mc_face_uv(values: List[tuple], width: float, height: float):
     return {"uv": [float(x) for x in rect], "rotation": rotation}
 
 
-def _mc_cube_uv(obj: Any, tex_size: Any, mirror: bool = False):
-    """从 mcblend 导入的严格 cube 当前 UV 层反推六面 BB UV。
+def _bb_cube_uv(obj: Any, tex_size: Any, scl: Tuple[float, float, float] = (1.0, 1.0, 1.0),
+                stored_tex: Any = None):
+    """Extract 6-face Blockbench UVs using exact CubeFace.UVToLocal inverse (coord.solve_face_uv).
 
-    该路径与 ``jsonimport._do_cube`` 配对：两者都通过
-    ``mcimport.CubePolygons`` 识别面的 cp.order，因此不依赖 Blender 固定
-    面序。非严格盒子、缺 UV 层、缺纹理尺寸或任一面无法反解时返回 None，
-    其含义是“不要碰 Blockbench 现有面数据”。
+    Handles all 6 faces (exact up/down orientation), rotations 0/90/180/270,
+    negative/mirrored UV rects, negative object scale, and per-face materials.
     """
     try:
-        size = _mc_texture_size(obj, tex_size)
+        from . import coord as _coord
+        size = _mc_texture_size(obj, tex_size, stored_tex=stored_tex)
+        if size is None:
+            return None
+        mesh = getattr(obj, "data", None)
+        polys = getattr(mesh, "polygons", None)
+        verts = getattr(mesh, "vertices", None)
+        if not polys or not verts or len(polys) != 6:
+            return None
+        materials = getattr(mesh, "materials", None)
+        material_key = tuple(getattr(m, "name", "") for m in (materials or ()))
+        mat_idx_key = tuple(int(getattr(p, "material_index", 0) or 0) for p in polys)
+        scl_signs = tuple(-1 if float(s) < 0.0 else 1 for s in scl)
+        cache_key = ("bb", id(mesh), int(size[0]), int(size[1]),
+                     material_key, mat_idx_key, scl_signs)
+        if cache_key in _mc_uv_cache:
+            return _mc_uv_cache[cache_key]
+        layer = getattr(getattr(mesh, "uv_layers", None), "active", None)
+        data = getattr(layer, "data", None) if layer is not None else None
+        if not data:
+            _mc_uv_cache[cache_key] = None
+            return None
+        for poly in polys:
+            n = getattr(poly, "normal", None)
+            if n is None or len(getattr(poly, "vertices", ())) != 4:
+                _mc_uv_cache[cache_key] = None
+                return None
+            if max(abs(float(n[0])), abs(float(n[1])), abs(float(n[2]))) < 1.0 - 1e-4:
+                _mc_uv_cache[cache_key] = None
+                return None
+        sx, sy, sz = (float(x) for x in scl)
+        det_sign = -1.0 if (sx * sy * sz) < 0.0 else 1.0
+        bb_co = [_coord.to_bb_vec((float(v.co[0]) * sx, float(v.co[1]) * sy, float(v.co[2]) * sz))
+                 for v in verts]
+        mins = [min(c[i] for c in bb_co) for i in range(3)]
+        maxs = [max(c[i] for c in bb_co) for i in range(3)]
+        w, h = float(size[0]), float(size[1])
+        result: Dict[str, Any] = {}
+        for poly in polys:
+            n = poly.normal
+            # Cofactor normal direction under diagonal scale (sx, sy, sz): sign(n_i * s_i * det_sign)?
+            # Actually for outward normal transformed by S: n' ∝ (n_x/sx, n_y/sy, n_z/sz) * det_sign
+            # Wait: scaling by (-1,-1,-1) reflects positions AND flips orientation, keeping outward normal
+            # opposite in local coords: n'_i has sign of n_i * sign(s_i) * (-1 if det<0 else 1) → wait:
+            # if S = diag(-1,-1,-1), box corner (+x) moves to (-x), so outward normal (+1,0,0) becomes (-1,0,0)!
+            # That's simply n_i * sign(s_i)! Check S=diag(-1,1,1): (+x) moves to (-x), outward normal (+1,0,0) -> (-1,0,0) = n_x*sign(sx)!
+            n_scaled = (float(n[0]) * scl_signs[0],
+                        float(n[1]) * scl_signs[1],
+                        float(n[2]) * scl_signs[2])
+            side = _coord.face_from_local_normal(n_scaled)
+            loops = list(getattr(poly, "loop_indices", ()) or ())
+            pverts = list(getattr(poly, "vertices", ()) or ())
+            if len(loops) != 4 or len(pverts) != 4:
+                _mc_uv_cache[cache_key] = None
+                return None
+            corners = []
+            for li, vi in zip(loops, pverts):
+                if vi >= len(bb_co) or li >= len(data):
+                    _mc_uv_cache[cache_key] = None
+                    return None
+                c = bb_co[vi]
+                bits = tuple(
+                    1 if (maxs[i] - mins[i]) > 1e-9 and abs(c[i] - maxs[i]) < abs(c[i] - mins[i])
+                    else 0
+                    for i in range(3)
+                )
+                uv_pt = getattr(data[li], "uv", None)
+                if uv_pt is None:
+                    _mc_uv_cache[cache_key] = None
+                    return None
+                corners.append((bits, _coord.bl_uv_to_bb(uv_pt[0], uv_pt[1], w, h)))
+            rect, rot = _coord.solve_face_uv(side, corners)
+            if abs(rect[2] - rect[0]) <= 1e-6 and abs(rect[3] - rect[1]) <= 1e-6:
+                continue  # zero-area / disabled face
+            face_out: Dict[str, Any] = {
+                "uv": [round(float(x), 6) for x in rect],
+                "rotation": int(rot),
+            }
+            if materials is not None and len(materials) > 1:
+                try:
+                    material = materials[poly.material_index]
+                    texture_name = getattr(material, "name", None)
+                    if texture_name:
+                        face_out["texture"] = str(texture_name)
+                except (IndexError, AttributeError, TypeError):
+                    pass
+            result[side] = face_out
+        out = result or None
+        _mc_uv_cache[cache_key] = out
+        return out
+    except Exception:
+        return None
+
+
+def _mc_cube_uv(obj: Any, tex_size: Any, mirror: bool = False, stored_tex: Any = None):
+    """从 mcblend 导入的严格 cube 当前 UV 层反推六面 BB UV。
+
+    该路径与 ``jsonimport._do_cube`` 的原版 mcblend 路径配对。
+    非严格盒子、缺 UV 层、缺纹理尺寸或任一面无法反解时返回 None。
+    """
+    try:
+        size = _mc_texture_size(obj, tex_size, stored_tex=stored_tex)
         if size is None:
             return None
         mesh = getattr(obj, "data", None)
         materials = getattr(mesh, "materials", None)
         material_key = tuple(getattr(m, "name", "") for m in (materials or ()))
-        cache_key = (id(mesh), int(size[0]), int(size[1]), bool(mirror), material_key)
+        polys_raw = getattr(mesh, "polygons", None) or ()
+        mat_idx_key = tuple(int(getattr(p, "material_index", 0) or 0) for p in polys_raw)
+        cache_key = (id(mesh), int(size[0]), int(size[1]), bool(mirror), material_key, mat_idx_key)
         if cache_key in _mc_uv_cache:
             return _mc_uv_cache[cache_key]
         layer = getattr(getattr(getattr(obj, "data", None), "uv_layers", None),
@@ -1359,8 +1787,6 @@ def _mc_cube_uv(obj: Any, tex_size: Any, mirror: bool = False):
                 _mc_uv_cache[cache_key] = None
                 return None
             materials = getattr(mesh, "materials", None)
-            # 单材质 cube 无法表达面级纹理；省略 texture 字段可让 BB 保留
-            # 原有 per-face 贴图。多个材质槽时才把当前 polygon 的材质名带回。
             if materials is not None and len(materials) > 1:
                 try:
                     material = materials[poly.material_index]
@@ -1374,8 +1800,150 @@ def _mc_cube_uv(obj: Any, tex_size: Any, mirror: bool = False):
         _mc_uv_cache[cache_key] = result
         return result
     except Exception:
-        # UV 编辑不应阻塞几何同步；安全回退为 uv=null（applier 保留 BB 面）。
         return None
+
+
+def _is_strict_box_mesh(obj: Any) -> bool:
+    """True if ``obj.data`` is an axis-aligned 6-quad-face box (8 verts, 6 orthogonal faces)."""
+    mesh = getattr(obj, "data", None)
+    if mesh is None:
+        return False
+    verts = getattr(mesh, "vertices", None)
+    polys = getattr(mesh, "polygons", None)
+    if verts is None or polys is None or len(verts) != 8 or len(polys) != 6:
+        return False
+    seen_dirs = set()
+    for poly in polys:
+        if len(getattr(poly, "vertices", ())) != 4:
+            return False
+        n = getattr(poly, "normal", None)
+        if n is None:
+            return False
+        na = [abs(float(n[0])), abs(float(n[1])), abs(float(n[2]))]
+        ax = max(range(3), key=lambda i: na[i])
+        if na[ax] < 1.0 - 1e-4:
+            return False
+        seen_dirs.add((ax, 1 if float(n[ax]) > 0.0 else -1))
+    return len(seen_dirs) == 6
+
+
+def _is_identity_rot3(m: Any, tol: float = 1e-6) -> bool:
+    try:
+        for i in range(3):
+            for j in range(3):
+                if abs(float(m[i][j]) - (1.0 if i == j else 0.0)) > tol:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _bone_relative_transform(o: Any, arm: Any, parent_name: str,
+                             rest_pivot: Dict[str, List[float]],
+                             centered_grid: bool,
+                             fallback_rot: List[float]):
+    """Compute exact (pivot, rotation, scale) of a BONE-parented object relative to bone head.
+
+    Blender evaluates ``M_world(o) = M_arm @ M_bone @ T_tail @ M_parent_inverse @ M_basis``.
+    Using ``M_rel = T_tail @ M_parent_inverse @ M_basis`` and ``decompose()`` handles:
+    - arbitrary bone lengths & ``use_relative_parent``
+    - arbitrary ``matrix_parent_inverse`` (e.g. ``Ctrl+P -> Bone`` Keep Transform)
+    - arbitrary ``rotation_mode`` (XYZ/XZY/QUATERNION/AXIS_ANGLE)
+    - negative and non-uniform object scales without reflection rotation corruption.
+    """
+    tail_len = bone_tail_offset(arm, parent_name)
+    m_pi = getattr(o, "matrix_parent_inverse", None)
+    m_basis = getattr(o, "matrix_basis", None)
+    if m_pi is not None and m_basis is not None and parent_name in rest_pivot:
+        if hasattr(m_basis, "decompose") and hasattr(m_pi, "__matmul__"):
+            try:
+                from mathutils import Matrix
+                t_tail = Matrix.Translation((0.0, tail_len, 0.0))
+                m_rel = t_tail @ m_pi @ m_basis
+                loc_rel, quat_rel, scl_rel = m_rel.decompose()
+                offset = _pivot_from_bl(loc_rel, True)
+                pivot = [rest_pivot[parent_name][i] + offset[i] for i in range(3)]
+                scl = (float(scl_rel[0]), float(scl_rel[1]), float(scl_rel[2]))
+                compat = None
+                if (getattr(o, "rotation_mode", None) == "XZY"
+                        and _is_identity_rot3(m_pi)
+                        and all(s > 0.0 for s in scl)):
+                    compat = getattr(o, "rotation_euler", None)
+                e = quat_rel.to_euler("XZY", compat) if compat is not None else quat_rel.to_euler("XZY")
+                rotation = _rotation_from_euler_xzy(e)
+                return pivot, rotation, scl
+            except Exception:
+                pass
+        else:
+            try:
+                t_tail = np.eye(4, dtype=float)
+                t_tail[1, 3] = tail_len
+                m_rel = t_tail @ np.asarray(m_pi, dtype=float) @ np.asarray(m_basis, dtype=float)
+                loc_rel = (float(m_rel[0, 3]), float(m_rel[1, 3]), float(m_rel[2, 3]))
+                offset = _pivot_from_bl(loc_rel, True)
+                pivot = [rest_pivot[parent_name][i] + offset[i] for i in range(3)]
+                R = m_rel[:3, :3].copy()
+                col_norms = [float(np.linalg.norm(R[:, i])) for i in range(3)]
+                det_sign = -1.0 if float(np.linalg.det(R)) < 0.0 else 1.0
+                scl = tuple(c * det_sign for c in col_norms)
+                for i in range(3):
+                    if abs(scl[i]) > 1e-12:
+                        R[:, i] /= scl[i]
+                e = _mat_to_euler_xzy(R)
+                rotation = _rotation_from_euler_xzy(e) if e is not None else list(fallback_rot)
+                return pivot, rotation, scl
+            except Exception:
+                pass
+
+    # Fallback path (offline fakes without matrix_basis or missing rest_pivot)
+    loc = tuple(float(x) for x in o.location)
+    pivot = _pivot_from_bl((loc[0], loc[1] + tail_len, loc[2]), centered_grid)
+    if m_pi is not None and parent_name in rest_pivot:
+        local = (loc[0], loc[1], loc[2], 1.0)
+        rel_p = [sum(float(m_pi[i][j]) * local[j] for j in range(4)) for i in range(3)]
+        rel_p[1] += tail_len
+        offset = _pivot_from_bl(rel_p, True)
+        pivot = [rest_pivot[parent_name][i] + offset[i] for i in range(3)]
+    scl = tuple(float(x) for x in (getattr(o, "scale", None) or (1.0, 1.0, 1.0)))
+    rotation = list(fallback_rot)
+    if getattr(o, "rotation_mode", None) == "XZY":
+        try:
+            rotation = _rotation_from_euler_xzy(o.rotation_euler)
+        except Exception:
+            pass
+    elif m_basis is not None:
+        e = _mat_to_euler_xzy(m_basis)
+        if e is not None:
+            rotation = _rotation_from_euler_xzy(e)
+    return pivot, rotation, scl
+
+
+def _root_relative_transform(o: Any, arm: Any, centered_grid: bool,
+                             fallback_rot: List[float]):
+    """Compute (pivot, rotation, scale) for a managed mesh parented to root/armature object."""
+    m_obj = getattr(o, "matrix_world", None)
+    m_arm = getattr(arm, "matrix_world", None)
+    if m_obj is not None and hasattr(m_obj, "decompose"):
+        try:
+            inv_arm = _mat_inv(m_arm) if m_arm is not None else None
+            m_rel = (inv_arm @ m_obj) if inv_arm is not None else m_obj
+            loc_rel, quat_rel, scl_rel = m_rel.decompose()
+            pivot = _pivot_from_bl(loc_rel, centered_grid)
+            rotation = _rotation_from_euler_xzy(quat_rel.to_euler("XZY"))
+            scl = (float(scl_rel[0]), float(scl_rel[1]), float(scl_rel[2]))
+            return pivot, rotation, scl
+        except Exception:
+            pass
+    loc = tuple(float(x) for x in getattr(o, "location", (0.0, 0.0, 0.0)))
+    pivot = _pivot_from_bl(loc, centered_grid)
+    scl = tuple(float(x) for x in (getattr(o, "scale", None) or (1.0, 1.0, 1.0)))
+    rotation = list(fallback_rot)
+    if getattr(o, "rotation_mode", None) == "XZY":
+        try:
+            rotation = _rotation_from_euler_xzy(o.rotation_euler)
+        except Exception:
+            pass
+    return pivot, rotation, scl
 
 
 def serialize_mc_scene(scene: Any, scale: float = 16.0,
@@ -1435,87 +2003,68 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
     for o in objects:
         if getattr(o, "type", None) != 'MESH':
             continue
-        if getattr(o, "parent_type", None) != 'BONE':
-            continue
-        if getattr(o, "parent", arm) is not arm:
-            continue  # do not attach another rig's cubes to this rig
+        parent_obj = getattr(o, "parent", arm)
+        parent_type = getattr(o, "parent_type", None)
         sv = _as_dict(o.get("blockblend_bb"))
+        is_bone_child = (parent_type == 'BONE' and parent_obj is arm)
+        # Managed cube/mesh unparented (Alt+P) or parented to arm as OBJECT -> move cleanly to bb_root.
+        is_root_managed = (
+            bool(sv) and (
+                parent_obj is None
+                or (parent_obj is arm and parent_type != 'BONE')
+            )
+        )
+        if not is_bone_child and not is_root_managed:
+            continue
         if not sv:
-            # 绑定到已管理 armature 骨骼的新 Blender 网格是 poly mesh，不再
-            # 悄悄跳过。已导入 cube 始终有 metadata，仍走原来的 box 路径。
+            # 绑定到已管理 armature 骨骼的新 Blender 网格：严格轴对齐 6 面盒子识别为
+            # cube（基岩版无需 MesHY 即可同步），其余自由拓扑识别为 poly mesh。
             if not managed:
                 continue
-            sv = {"type": "mesh", "id": "m" + uuid.uuid4().hex,
-                  "texture_size": [16, 16]}
+            if _is_strict_box_mesh(o):
+                sv = {
+                    "id": "c" + uuid.uuid4().hex,
+                    "origin": [0.0, 0.0, 0.0],
+                    "size": [1.0, 1.0, 1.0],
+                    "pivot": [0.0, 0.0, 0.0],
+                    "rotation": [0.0, 0.0, 0.0],
+                    "inflate": 0.0,
+                    "uv_convention": "blockbench",
+                }
+            else:
+                sv = {"type": "mesh", "id": "m" + uuid.uuid4().hex,
+                      "texture_size": [16, 16]}
             o["blockblend_bb"] = sv
         if getattr(o, "mode", None) == 'EDIT':
             # The edit BMesh is not written to Mesh.vertices until explicitly flushed.
             o.update_from_editmode()
             clear_size_cache()
+        parent_name = getattr(o, "parent_bone", "") if is_bone_child else ""
+        bone_ref = bone_id_by_name.get(parent_name, BB_ROOT) if is_bone_child else BB_ROOT
+        fallback_rot = [float(x) for x in (sv.get("rotation") or [0.0, 0.0, 0.0])]
+        if is_bone_child:
+            pivot, rotation, scl = _bone_relative_transform(
+                o, arm, parent_name, rest_pivot, centered_grid, fallback_rot)
+        else:
+            pivot, rotation, scl = _root_relative_transform(
+                o, arm, centered_grid, fallback_rot)
         if sv.get("type") == "mesh":
-            loc = tuple(float(x) for x in o.location)
-            pivot = _pivot_from_bl(
-                (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2]), centered_grid)
-            parent_name = getattr(o, "parent_bone", "")
-            inverse = getattr(o, "matrix_parent_inverse", None)
-            if inverse is not None and parent_name in rest_pivot:
-                local = (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2], 1.0)
-                relative = [sum(float(inverse[i][j]) * local[j]
-                                for j in range(4)) for i in range(3)]
-                offset = _pivot_from_bl(relative, True)
-                pivot = [rest_pivot[parent_name][i] + offset[i]
-                         for i in range(3)]
-            rotation = [0.0, 0.0, 0.0]
-            if getattr(o, "rotation_mode", None) == "XZY":
-                rotation = _rotation_from_euler_xzy(o.rotation_euler)
-            elif getattr(o, "matrix_basis", None) is not None:
-                euler = _mat_to_euler_xzy(o.matrix_basis)
-                if euler is not None:
-                    rotation = _rotation_from_euler_xzy(euler)
             from .polymesh import blender_to_element
             element = blender_to_element(
-                o, sv, pivot, rotation,
-                bone_id_by_name.get(o.parent_bone or "", BB_ROOT))
+                o, sv, pivot, rotation, bone_ref, scale_override=scl)
             element["id"] = sv.get("id") or _stable_id(o.name, "m")
             element["visibility"] = _cube_visible(o)
             meshes.append(element)
             continue
-        # 编辑检测：pivot 从 obj.location 反推（BONE 空间，相对 bone head）。
-        # jsonimport 的 keep-transform + 校正（_P_CORRECT 直接改 BONE 空间
-        # location 减 0.3，2026-08-23 起；旧实现世界平移 head−tail 在带 X/Z
-        # 旋转父下有 R 依赖误差 → 肩膀偏移）会在 location 残留 −tail
-        # （bone-local Y 分量，恒 −BONE_TAIL_LENGTH，与骨旋转轴无关，
-        # 2026-08-22/08-23 真实 Blender 实测）。不补回的话推回 BB 的
-        # pivot/origin 整体偏移 −0.3×16 = −4.8px（BB Z），cube 在 BB 里
-        # 错位——拉取进 Blender 视觉正常（world 被校正回正确位），只有
-        # BL→BB 反推暴露。与 jsonimport.BONE_TAIL_LENGTH 同源。
-        loc = tuple(float(x) for x in o.location)
-        pivot = _pivot_from_bl(
-            (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2]), centered_grid)
-        parent_name = getattr(o, "parent_bone", "")
-        inverse = getattr(o, "matrix_parent_inverse", None)
-        if inverse is not None and parent_name in rest_pivot:
-            local = (loc[0], loc[1] + BONE_TAIL_LENGTH, loc[2], 1.0)
-            relative = [sum(float(inverse[i][j]) * local[j] for j in range(4))
-                        for i in range(3)]
-            offset = _pivot_from_bl(relative, True)
-            pivot = [rest_pivot[parent_name][i] + offset[i] for i in range(3)]
         size_sign = [1 if float(x) >= 0 else -1
                      for x in (sv.get("size") or [0.0, 0.0, 0.0])]
-        inflate = float(sv.get("inflate") or 0.0)
+        inflate = get_cube_inflate(o)
         size = [float(x) for x in (sv.get("size") or [0.0, 0.0, 0.0])]
         origin = [float(x) for x in (sv.get("origin") or [0.0, 0.0, 0.0])]
-        # size/center 缓存（2026-08-23 BL 稳定性）：verts 导入后静态，命中
-        # **直接跳过 8 verts 读取 + numpy min/max**。key = data id + name +
-        # scale + sign + inflate（不含 verts 内容——读 verts 吃掉收益）；
-        # 顶点内容编辑由 watcher 在 MESH depsgraph 事件时 clear_size_cache
-        # 兜底（与 UV 缓存同契约）。center 与 pivot 解耦（c_model = origin −
-        # pivot + size/2 消去 pivot），location 变化只重算 origin。
         key = None
         try:
             data = o.data
             if data is not None and hasattr(data, "vertices"):
-                scl = tuple(getattr(o, "scale", None) or (1.0, 1.0, 1.0))
                 key = _size_cache_key(o, data, scl, size_sign, inflate)
         except Exception:
             data = None
@@ -1542,30 +2091,33 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
                         _size_cache[key] = (size, c_model)
                 except Exception:
                     pass
-        # 编辑检测：rotation 从 obj.rotation_euler（jsonimport 已设 'XZY'）
-        rotation = [float(x) for x in (sv.get("rotation") or [0.0, 0.0, 0.0])]
-        if getattr(o, "rotation_mode", None) == "XZY":
-            try:
-                rotation = _rotation_from_euler_xzy(o.rotation_euler)
-            except Exception:
-                pass
-        elif getattr(o, "matrix_basis", None) is not None:
-            euler = _mat_to_euler_xzy(o.matrix_basis)
-            if euler is not None:
-                rotation = _rotation_from_euler_xzy(euler)
         uv: Optional[Dict[str, Any]] = None
         raw_uv = sv.get("uv")
         raw_faces = sv.get("uv_faces")
-        # Mcblend cube：优先从当前 Blender UV 层反推。无法严格识别时
-        # 回退导入存值，避免 UV 编辑异常把 Blockbench 面数据清空。
-        current_uv = _mc_cube_uv(
-            o, sv.get("texture_size"), bool(sv.get("mirror", False)))
+        # 优先从当前 Blender UV 层反推（BB 约定走 _bb_cube_uv，原版 mcblend 走 _mc_cube_uv）。
+        # 无法严格识别时回退导入存值，避免 UV 编辑异常把 Blockbench 面数据清空。
+        if sv.get("uv_convention") == "blockbench":
+            current_uv = _bb_cube_uv(
+                o, sv.get("texture_size"), scl=scl, stored_tex=sv.get("texture"))
+        else:
+            current_uv = _mc_cube_uv(
+                o, sv.get("texture_size"), bool(sv.get("mirror", False)),
+                stored_tex=sv.get("texture"))
         if current_uv is not None:
-            # 导入时被禁用的面不在 uv_faces 中；保留其禁用状态，即使
-            # Blender 的 UV 层仍然为它们保留了默认四边形。
             if isinstance(raw_faces, dict):
-                uv = {side: face for side, face in current_uv.items()
-                      if side in raw_faces}
+                uv = {}
+                for side, orig_face in raw_faces.items():
+                    if isinstance(orig_face, dict) and orig_face.get("enabled") is False:
+                        # Preserve explicit disabled metadata if caller provided it.
+                        uv[side] = dict(orig_face)
+                        continue
+                    face = current_uv.get(side)
+                    if face is None:
+                        continue
+                    merged = dict(face)
+                    if isinstance(orig_face, dict) and "enabled" in orig_face:
+                        merged["enabled"] = bool(orig_face["enabled"])
+                    uv[side] = merged
             else:
                 uv = current_uv
         elif isinstance(raw_faces, dict):
@@ -1574,18 +2126,27 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
             uv = {}
             for side, rect in raw_uv.items():
                 uv[side] = {"uv": [float(x) for x in rect], "rotation": 0}
+        cube_tex = sv.get("texture")
+        try:
+            mats = getattr(data, "materials", None) if data is not None else None
+            if mats and len(mats) > 0:
+                mname = getattr(mats[0], "name", None)
+                if mname:
+                    cube_tex = str(mname)
+        except Exception:
+            pass
         cubes.append({
             "id": sv.get("id") or _stable_id(o.name, "c"),
             "name": o.name,
-            "bone": bone_id_by_name.get(o.parent_bone or "", BB_ROOT),
+            "bone": bone_ref,
             "origin": origin,
             "size": size,
             "pivot": pivot,
             "rotation": rotation,
             "inflate": inflate,
             "uv": uv,
-            "texture": sv.get("texture"),
-            "texture_size": sv.get("texture_size"),
+            "texture": cube_tex,
+            "texture_size": _mc_texture_size(o, sv.get("texture_size"), stored_tex=sv.get("texture")) or sv.get("texture_size"),
             "visibility": _cube_visible(o),
         })
 

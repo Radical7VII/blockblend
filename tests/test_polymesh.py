@@ -144,3 +144,29 @@ def test_poly_mesh_uv_change_and_delete_are_incremental():
     deleted, _ = to_incremental({**payload, "meshes": []}, baseline)
     assert deleted["deleted"] == ["m"]
     assert deleted["version"] == 4
+
+
+def test_blender_to_element_negative_scale_preserves_outward_winding_and_cleans_metadata():
+    vertices = [SimpleNamespace(co=(0, 0, 0)),
+                SimpleNamespace(co=(-0.25, 0, 0)),
+                SimpleNamespace(co=(0, 0, 0.25))]
+    polys = [SimpleNamespace(vertices=(0, 1, 2), loop_indices=(0, 1, 2), material_index=0)]
+    uv = [(0.0, 1.0), (0.5, 1.0), (0.0, 0.5)]
+    layer = SimpleNamespace(data=[SimpleNamespace(uv=v) for v in uv])
+    obj = SimpleNamespace(
+        name="mirrored", scale=(-1, 1, 1),
+        data=SimpleNamespace(vertices=vertices, polygons=polys,
+                             materials=[], uv_layers=SimpleNamespace(active=layer)))
+    stored = {
+        "id": "m_neg", "vertex_keys": ["a", "b", "c"],
+        "face_keys": ["f0"], "face_textures": [""],
+        "seams": {"a_b": "join", "a_ghost": "divide"},
+        "texture_size": [16, 16],
+    }
+    el = blender_to_element(obj, stored, [0, 0, 0], [0, 0, 0], "b1")
+    # Negative scale reversed winding to keep outward +Z normal in BB
+    assert el["faces"]["f0"]["vertices"] == ["c", "b", "a"]
+    # Empty string face texture normalized to None (never invalid "")
+    assert el["faces"]["f0"]["texture"] is None
+    # Dangling seam referencing deleted vertex pruned
+    assert el["seams"] == {"a_b": "join"}

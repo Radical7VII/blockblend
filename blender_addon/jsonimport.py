@@ -71,6 +71,73 @@ def _mc_set_size_positions(size: Collection[float],
     return [tuple(float(x) for x in (pos_delta * np.array(s))) for s in signs]
 
 
+def _mc_set_size_positions_outward(size: Collection[float],
+                                   inflate: float = 0.0) -> List[Tuple[float, float, float]]:
+    """Like _mc_set_size_positions, keeping positive half-extents so negative-size
+    mirrored cubes never invert polygon winding / normals in Blender."""
+    half = np.array(size, dtype=float)[[0, 2, 1]] / 2.0
+    pos_delta = np.abs(half + float(inflate)) / MINECRAFT_SCALE_FACTOR
+    signs = ((-1, -1, -1), (-1, -1, 1), (-1, 1, -1), (-1, 1, 1),
+             (1, -1, -1), (1, -1, 1), (1, 1, -1), (1, 1, 1))
+    return [tuple(float(x) for x in (pos_delta * np.array(s))) for s in signs]
+
+
+def _bb_default_uv_for(size: Collection[float], mirror: bool = False) -> Dict[str, Any]:
+    """Blockbench exact box_uv layout (04-uv.md §6.1) in CubeFace.UVToLocal convention."""
+    s0 = int(abs(float(size[0])))
+    s1 = int(abs(float(size[1])))
+    s2 = int(abs(float(size[2])))
+    faces = {
+        "east":  {"uv": [0.0, float(s2)],               "uv_size": [float(s2), float(s1)]},
+        "north": {"uv": [float(s2), float(s2)],         "uv_size": [float(s0), float(s1)]},
+        "west":  {"uv": [float(s2 + s0), float(s2)],    "uv_size": [float(s2), float(s1)]},
+        "south": {"uv": [float(2 * s2 + s0), float(s2)], "uv_size": [float(s0), float(s1)]},
+        "up":    {"uv": [float(s2 + s0), float(s2)],    "uv_size": [float(-s0), float(-s2)]},
+        "down":  {"uv": [float(s2 + 2 * s0), 0.0],      "uv_size": [float(-s0), float(s2)]},
+    }
+    if mirror:
+        for f in faces.values():
+            f["uv"][0] += f["uv_size"][0]
+            f["uv_size"][0] = -f["uv_size"][0]
+        faces["east"], faces["west"] = faces["west"], faces["east"]
+    return faces
+
+
+def _apply_bb_cube_uv(mesh: Any, uv: Dict[str, Any], layer: Any,
+                      tex_w: float, tex_h: float) -> None:
+    """Write exact Blockbench CubeFace.UVToLocal UVs (incl. rotation & negative rect)
+    onto a canonical ±0.5 cube mesh."""
+    from . import coord
+    if tex_w <= 0.0 or tex_h <= 0.0:
+        return
+    table = coord.face_corner_uv_map()
+    uv_data = layer.data
+    verts = mesh.vertices
+    for poly in mesh.polygons:
+        side = coord.face_from_local_normal(poly.normal)
+        face_data = uv.get(side)
+        if not isinstance(face_data, dict):
+            for li in poly.loop_indices:
+                uv_data[li].uv = (0.0, 1.0)
+            continue
+        f_uv = face_data.get("uv") or [0.0, 0.0]
+        f_sz = face_data.get("uv_size") or [0.0, 0.0]
+        u0, v0 = float(f_uv[0]), float(f_uv[1])
+        u1, v1 = u0 + float(f_sz[0]), v0 + float(f_sz[1])
+        rot = int(face_data.get("rotation") or 0) // 90
+        side_table = table[side]
+        for vi, li in zip(poly.vertices, poly.loop_indices):
+            co = verts[vi].co
+            # BL -> BB: (-x, z, y)
+            bits = (1 if -float(co[0]) > 0.0 else 0,
+                    1 if float(co[2]) > 0.0 else 0,
+                    1 if float(co[1]) > 0.0 else 0)
+            u_idx, v_idx = coord.rot_uv_corner(side_table[bits], rot)
+            u = u0 if u_idx == 0 else u1
+            v = v0 if v_idx == 0 else v1
+            uv_data[li].uv = (u / tex_w, 1.0 - v / tex_h)
+
+
 def _mc_translate_delta(origin: Collection[float], size: Collection[float],
                         pivot: Collection[float]) -> Tuple[float, float, float]:
     """box 顶点整体平移量（mcblend _mc_translate 原版，**不翻 X**）：
@@ -142,6 +209,7 @@ def _plan_import(geometry: Dict[str, Any], with_armature: bool = True,
     """
     geo = _geometry(geometry)
     centered_grid = bool(geo.get("_blockblend_centered_grid", True))
+    uv_space = geo.get("_blockblend_uv_space")
     desc = geo.get("description") or {}
     try:
         tex_w = int(desc.get("texture_width") or 16)
@@ -194,6 +262,7 @@ def _plan_import(geometry: Dict[str, Any], with_armature: bool = True,
                          and b["parent"] in bone_names],
         "keep_transform": list(range(len(cubes))) if with_armature else [],
         "centered_grid": centered_grid,
+        "uv_space": uv_space,
         "stats": {"bones": len(parsed_bones),
                   "cubes": sum(c.get("_blockblend_mesh") is None for _, c in cubes),
                   **({"meshes": sum(c.get("_blockblend_mesh") is not None
@@ -354,6 +423,7 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
             # 默认 QUATERNION，写 rotation_euler fcurve 必须切欧拉模式才生效。
             pb.rotation_mode = 'XZY'
         interp_by_frame: Dict[float, str] = {}
+        prev_rot_euler = None
         for k in keys:
             expr = k.get("expr")
             if expr is not None:
@@ -395,11 +465,20 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
                 local_rest = (parent.matrix_local.inverted() @ rest
                               if parent is not None else rest)
                 rest_rotation = local_rest.to_3x3().normalized()
+                is_ident = all(
+                    abs(rest_rotation[i][j] - (1.0 if i == j else 0.0)) < 1e-6
+                    for i in range(3) for j in range(3))
                 if channel == "rotation":
-                    rest_euler = rest_rotation.to_euler('XZY')
-                    target = Euler(tuple(rest_euler[i] + val[i] for i in range(3)), 'XZY')
-                    val = (rest_rotation.inverted() @ target.to_matrix()).to_euler('XZY', Euler(val, 'XZY'))
-                else:
+                    if is_ident:
+                        # Zero-rest bone: preserve exact multi-turn Euler angles directly.
+                        prev_rot_euler = Euler(val, 'XZY')
+                    else:
+                        rest_euler = rest_rotation.to_euler('XZY')
+                        target = Euler(tuple(rest_euler[i] + val[i] for i in range(3)), 'XZY')
+                        compat = prev_rot_euler if prev_rot_euler is not None else Euler(val, 'XZY')
+                        val = (rest_rotation.inverted() @ target.to_matrix()).to_euler('XZY', compat)
+                        prev_rot_euler = val.copy()
+                elif not is_ident:
                     val = rest_rotation.inverted() @ Vector(val)
             if channel == "rotation":
                 pb.rotation_euler = val
@@ -546,6 +625,7 @@ class GeometryImport:
         self.plan = plan
         self.with_armature = with_armature
         self.centered_grid = plan["centered_grid"]
+        self.uv_space = plan.get("uv_space")
         self.scene = scene
         self.stats = dict(plan["stats"])
         self.tex_w, self.tex_h = plan["tex_w"], plan["tex_h"]
@@ -735,6 +815,9 @@ class GeometryImport:
                            for bid in (a.get("bones") or {}).keys()]
         elif p == self._P_FINISH:
             self._finish_animations()
+            # Flush _P_CORRECT location adjustments so matrix_world is fresh immediately.
+            if self.with_armature:
+                bpy.context.view_layer.update()
             for obj, _bname, _rotation in self.cube_objs:
                 if not obj.get("blockblend_bb", {}).get("visibility", True):
                     obj.hide_set(True)
@@ -980,6 +1063,10 @@ class GeometryImport:
 
         mesh = bpy.data.meshes.new(cname)
         mesh.from_pydata(list(_CUBE_VERTS), [], list(_CUBE_FACES))
+        try:
+            mesh.update()
+        except Exception:
+            pass
         obj = bpy.data.objects.new(cname, mesh)
         self.scene.collection.objects.link(obj)
         self._created.append(obj)
@@ -989,23 +1076,43 @@ class GeometryImport:
         # 否则 rotate 按默认 'XYZ' 存分量、反推错轴。
         obj.rotation_mode = 'XZY'
 
-        # UV（变换前，bound_box 需要原始 cube）
-        from .mcimport import CubePolygons, _set_uv, default_uv_for
+        # UV（变换前，bound_box / 法线需要原始 ±0.5 cube）
         layer = mesh.uv_layers.new()
-        cp = CubePolygons.build(obj, mirror)
-        uv_size = (int(size[0]), int(size[1]), int(size[2]))
-        if isinstance(uv, dict) and uv:
-            # mcblend _set_uv 需要完整六面（KeyError 若缺面）；缺失面
-            #（Blockbench enabled=false / 未展开）用默认 box UV 补全
-            full = dict(default_uv_for(uv_size, mirror))
-            full.update(uv)
-            _set_uv(self._uv_converter_for(), cp, full, layer)
+        cube_ts = c.get("_blockblend_texture_size")
+        cube_tw, cube_th = float(self.tex_w), float(self.tex_h)
+        if isinstance(cube_ts, (list, tuple)) and len(cube_ts) >= 2:
+            try:
+                tw, th = float(cube_ts[0]), float(cube_ts[1])
+                if tw > 0 and th > 0:
+                    cube_tw, cube_th = tw, th
+            except (TypeError, ValueError):
+                pass
+        use_bb_uv = (self.uv_space == "blockbench")
+        cp = None
+        if use_bb_uv:
+            if isinstance(uv, dict) and uv:
+                _apply_bb_cube_uv(mesh, uv, layer, cube_tw, cube_th)
+            else:
+                _apply_bb_cube_uv(mesh, _bb_default_uv_for(size, mirror),
+                                  layer, cube_tw, cube_th)
         else:
-            _set_uv(self._uv_converter_for(), cp,
-                    default_uv_for(uv_size, mirror), layer)
+            from .mcimport import CubePolygons, _set_uv, default_uv_for
+            cp = CubePolygons.build(obj, mirror)
+            uv_size = (int(abs(size[0])), int(abs(size[1])), int(abs(size[2])))
+            conv = self._uv_converter_for(cube_tw, cube_th)
+            if isinstance(uv, dict) and uv:
+                full = dict(default_uv_for(uv_size, mirror))
+                full.update(uv)
+                _set_uv(conv, cp, full, layer)
+            else:
+                _set_uv(conv, cp, default_uv_for(uv_size, mirror), layer)
 
         # 几何：set_size → pivot(location) → translate(verts)
-        positions = _mc_set_size_positions(size, inflate)
+        # Keep outward vertex order for negative-size mirrored cubes so Blender normals stay outward.
+        if any(float(s) < 0.0 for s in size):
+            positions = _mc_set_size_positions_outward(size, inflate)
+        else:
+            positions = _mc_set_size_positions(size, inflate)
         for vi, p in enumerate(positions):
             mesh.vertices[vi].co = p
         obj.location = _mc_vec(pivot)
@@ -1029,7 +1136,7 @@ class GeometryImport:
             from .loader import _flip_origin, _flip_pivot, _flip_rotation
             self._flip_origin, self._flip_pivot, self._flip_rotation = \
                 _flip_origin, _flip_pivot, _flip_rotation
-        obj["blockblend_bb"] = {
+        bb_meta: Dict[str, Any] = {
             "id": c.get("id"),
             "origin": self._flip_origin(origin, size),
             "size": list(size),
@@ -1037,7 +1144,7 @@ class GeometryImport:
             "rotation": self._flip_rotation(rotation),
             "inflate": inflate,
             # 保留 Minecraft mirror 语义，正向 UV 反推时需要与导入时使用
-            # 同一套 CubePolygons 循环序；不把它烘焙丢失。
+            # 同一套循环序；不把它烘焙丢失。
             "mirror": mirror,
             "uv": bb_uv,
             "texture_size": c.get("_blockblend_texture_size") or ([self.tex_w, self.tex_h] if bb_uv else None),
@@ -1045,17 +1152,21 @@ class GeometryImport:
             "visibility": c.get("_blockblend_visibility", True),
             "texture": tex,
         }
+        if use_bb_uv:
+            bb_meta["uv_convention"] = "blockbench"
+        obj["blockblend_bb"] = bb_meta
         # 材质：有纹理名的 cube 建标准节点树（Image Texture 空节点 +
         # Closest，连 Principled Base Color）。用户拖入图像后保持 Closest
         # ——不需要面板「材质采样 Closest」按钮补设（2026-08-21 决策）。
-        if tex:
+        face_tex_names = (
+            [str(f.get("texture")) for f in uv.values() if f.get("texture")]
+            if isinstance(uv, dict) else []
+        )
+        if tex or face_tex_names:
             try:
                 from .importer import _ensure_material_nodes
                 mats = bpy.data.materials
-                names = [tex]
-                if isinstance(uv, dict):
-                    names.extend(str(f.get("texture")) for f in uv.values()
-                                 if f.get("texture"))
+                names = ([tex] if tex else []) + face_tex_names
                 for name in dict.fromkeys(names):
                     mat = mats.get(name) or mats.new(name)
                     if obj.data.materials.get(name) is None:
@@ -1065,16 +1176,24 @@ class GeometryImport:
                 # 单材质 cube 仍保留 Blockbench 原有 per-face 纹理，避免
                 # 一次普通 Blender 几何编辑抹掉 BB 专属面贴图。
                 if len(obj.data.materials) > 1 and isinstance(uv, dict):
-                    for side, cube_polygon in zip(
-                            ("east", "north", "west", "south", "up", "down"), cp):
+                    mat_list = list(obj.data.materials)
+                    if cp is not None:
+                        side_polys = zip(
+                            ("east", "north", "west", "south", "up", "down"),
+                            (cpoly.side for cpoly in cp))
+                    else:
+                        from . import coord as _coord
+                        side_polys = (
+                            (_coord.face_from_local_normal(poly.normal), poly)
+                            for poly in mesh.polygons)
+                    for side, poly in side_polys:
                         face_data = uv.get(side) or {}
                         face_name = face_data.get("texture")
                         if not face_name:
                             continue
                         mat = obj.data.materials.get(str(face_name))
                         if mat is not None:
-                            cube_polygon.side.material_index = list(
-                                obj.data.materials).index(mat)
+                            poly.material_index = mat_list.index(mat)
             except Exception:
                 pass  # 离线/异常环境（fake bpy）不崩，纹理名已在存值
         self.cube_objs.append((obj, bname, rotation))
@@ -1127,26 +1246,47 @@ class GeometryImport:
             "texture_size": [tex_w, tex_h],
         }
         textures = self.plan.get("textures") or []
-        if textures:
-            name = textures[0].get("name")
-            if name:
-                try:
-                    from .importer import _ensure_material_nodes
+        face_tex_names = [str(faces[k].get("texture")) for k in face_keys
+                          if faces[k].get("texture")]
+        mat_names = list(dict.fromkeys(face_tex_names))
+        if not mat_names and textures and textures[0].get("name"):
+            mat_names = [str(textures[0]["name"])]
+        if mat_names:
+            try:
+                from .importer import _ensure_material_nodes
+                for name in mat_names:
                     mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
-                    mesh.materials.append(mat)
+                    if mesh.materials.get(name) is None:
+                        mesh.materials.append(mat)
                     _ensure_material_nodes(mat, name)
-                except Exception:
-                    pass
+                if len(mesh.materials) > 1:
+                    mat_list = list(mesh.materials)
+                    for poly, fkey in zip(mesh.polygons, face_keys):
+                        ft = faces[fkey].get("texture")
+                        if ft:
+                            mat = mesh.materials.get(str(ft))
+                            if mat is not None:
+                                poly.material_index = mat_list.index(mat)
+            except Exception:
+                pass
         self.cube_objs.append((obj, bname, c.get("rotation") or [0, 0, 0]))
 
-    def _uv_converter_for(self):
-        """UV 坐标转换器（懒建：mcimport 惰性 import）。"""
-        if self._uv_converter is None:
-            from .mcimport import CoordinatesConverter
-            self._uv_converter = CoordinatesConverter(
-                np.array([[0, self.tex_w], [0, self.tex_h]]),
-                np.array([[0, 1], [1, 0]]))
-        return self._uv_converter
+    def _uv_converter_for(self, tex_w: Optional[float] = None,
+                          tex_h: Optional[float] = None):
+        """UV 坐标转换器（懒建：mcimport 惰性 import；支持每 cube 独立尺寸）。"""
+        w = float(tex_w if tex_w is not None else self.tex_w)
+        h = float(tex_h if tex_h is not None else self.tex_h)
+        if w == float(self.tex_w) and h == float(self.tex_h):
+            if self._uv_converter is None:
+                from .mcimport import CoordinatesConverter
+                self._uv_converter = CoordinatesConverter(
+                    np.array([[0, w], [0, h]]),
+                    np.array([[0, 1], [1, 0]]))
+            return self._uv_converter
+        from .mcimport import CoordinatesConverter
+        return CoordinatesConverter(
+            np.array([[0, w], [0, h]]),
+            np.array([[0, 1], [1, 0]]))
 
 
 # ── 同步包装（测试/旧调用方；modal 算子用 GeometryImport 分块）──────

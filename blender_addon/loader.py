@@ -104,11 +104,15 @@ def _element_to_cube(el: Dict[str, Any], centered: bool = True) -> Dict[str, Any
         if face and face.get("enabled", True):
             fuv = face.get("uv")
             if isinstance(fuv, (list, tuple)) and len(fuv) >= 4:
-                uv[d] = {
+                entry: Dict[str, Any] = {
                     "uv": [float(fuv[0]), float(fuv[1])],
                     "uv_size": [float(fuv[2]) - float(fuv[0]),
                                 float(fuv[3]) - float(fuv[1])],
                 }
+                rot = int(face.get("rotation") or 0) % 360
+                if rot:
+                    entry["rotation"] = rot
+                uv[d] = entry
     return {
         "name": str(el.get("name") or ""),
         # origin/pivot 转 bedrock 约定（X 翻号，模拟 compileCube 导出）
@@ -217,6 +221,7 @@ def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
         },
         # 私有标记：与 payload_to_geometry 同构（jsonimport → armature 记录）
         "_blockblend_centered_grid": centered,
+        "_blockblend_uv_space": "blockbench",
         "bones": bones,
     }
 
@@ -309,6 +314,8 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(raw_uv, dict) and raw_uv:
             uv = {}
             for side, f in raw_uv.items():
+                if not isinstance(f, dict) or f.get("enabled") is False:
+                    continue
                 u = f.get("uv") or [0.0, 0.0, 0.0, 0.0]
                 try:
                     u0, v0, u1, v1 = (float(x) for x in u)
@@ -316,8 +323,17 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
                     continue
                 if u1 - u0 == 0.0 and v1 - v0 == 0.0:
                     continue  # autouv 元素：jsonimport 用默认 box UV 兜底
-                uv[side] = {"uv": [u0, v0], "uv_size": [u1 - u0, v1 - v0],
-                            "texture": f.get("texture")}
+                entry: Dict[str, Any] = {
+                    "uv": [u0, v0],
+                    "uv_size": [u1 - u0, v1 - v0],
+                }
+                rot = int(f.get("rotation") or 0) % 360
+                if rot:
+                    entry["rotation"] = rot
+                ftex = f.get("texture")
+                if ftex:
+                    entry["texture"] = ftex
+                uv[side] = entry
         origin = [float(x) for x in (c.get("origin") or [0.0, 0.0, 0.0])]
         size = [float(x) for x in (c.get("size") or [0.0, 0.0, 0.0])]
         c_pivot = c.get("pivot") or [0.0, 0.0, 0.0]
@@ -369,6 +385,7 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
         # 私有标记：jsonimport 据此在 armature 记录源工程坐标系（serialize_mc
         # 反推对称 +8）。只影响同步/导入路径，mcblend 结构不解析它。
         "_blockblend_centered_grid": centered,
+        "_blockblend_uv_space": "blockbench",
         "bones": out_bones,
     }]}
 

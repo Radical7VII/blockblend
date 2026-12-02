@@ -7,7 +7,7 @@ pad triangles to four. Its UVs are optionally normalized and use bottom-left V.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 
 def bedrock_to_element(poly: Dict[str, Any], tex_w: float, tex_h: float,
@@ -41,8 +41,34 @@ def bedrock_to_element(poly: Dict[str, Any], tex_w: float, tex_h: float,
             "faces": faces, "visibility": True}
 
 
+def _mesh_texture_size(obj: Any, stored: Dict[str, Any]) -> Tuple[float, float]:
+    """Resolve poly-mesh UV space size: stored texture_size first, then material image."""
+    ts = stored.get("texture_size")
+    if isinstance(ts, (list, tuple)) and len(ts) >= 2:
+        try:
+            w, h = float(ts[0]), float(ts[1])
+            if w > 0 and h > 0:
+                return w, h
+        except (TypeError, ValueError):
+            pass
+    data = getattr(obj, "data", None)
+    for mat in getattr(data, "materials", None) or ():
+        tree = getattr(mat, "node_tree", None)
+        for node in getattr(tree, "nodes", None) or ():
+            size = getattr(getattr(node, "image", None), "size", None)
+            if size is not None:
+                try:
+                    w, h = float(size[0]), float(size[1])
+                    if w > 0 and h > 0:
+                        return w, h
+                except (TypeError, ValueError, IndexError):
+                    continue
+    return 16.0, 16.0
+
+
 def blender_to_element(obj: Any, stored: Dict[str, Any], pivot: List[float],
-                       rotation: List[float], bone_id: str) -> Dict[str, Any]:
+                       rotation: List[float], bone_id: str,
+                       scale_override: Any = None) -> Dict[str, Any]:
     """Read the current Blender geometry and per-loop UV (not imported sidecar)."""
     data = obj.data
     old_vkeys = list(stored.get("vertex_keys") or [])
@@ -50,7 +76,9 @@ def blender_to_element(obj: Any, stored: Dict[str, Any], pivot: List[float],
     old_textures = list(stored.get("face_textures") or [])
     vkeys = old_vkeys if len(old_vkeys) == len(data.vertices) else [
         f"v{i}" for i in range(len(data.vertices))]
-    sx, sy, sz = (float(v) for v in obj.scale)
+    scl_src = scale_override if scale_override is not None else obj.scale
+    sx, sy, sz = (float(v) for v in scl_src)
+    det_neg = (sx * sy * sz) < 0.0
     vertices = {
         vkeys[i]: [-float(v.co[0]) * sx * 16.0,
                    float(v.co[2]) * sz * 16.0,
@@ -58,21 +86,45 @@ def blender_to_element(obj: Any, stored: Dict[str, Any], pivot: List[float],
         for i, v in enumerate(data.vertices)
     }
     layer = getattr(getattr(data, "uv_layers", None), "active", None)
-    width, height = (float(x) for x in
-                     (stored.get("texture_size") or [16, 16]))
+    width, height = _mesh_texture_size(obj, stored)
+    materials = list(getattr(data, "materials", None) or ())
+    topo_same = len(old_fkeys) == len(data.polygons)
     faces = {}
     for fi, poly in enumerate(data.polygons):
         ids = list(poly.vertices)
         loops = list(poly.loop_indices)
+        # Negative determinant scale mirrors coordinates; reverse winding to keep outward normals.
+        if det_neg:
+            ids = list(reversed(ids))
+            loops = list(reversed(loops))
         # Bedrock polys 是三/四边；ngon 按扇形三角剖分，保留每角 UV。
         parts = [(ids, loops)] if len(ids) <= 4 else [
             ([ids[0], ids[j], ids[j + 1]],
              [loops[0], loops[j], loops[j + 1]])
             for j in range(1, len(ids) - 1)]
+        face_tex = None
+        if len(materials) > 1:
+            try:
+                mat = materials[poly.material_index]
+                mname = getattr(mat, "name", None)
+                if mname:
+                    face_tex = str(mname)
+            except (IndexError, AttributeError, TypeError):
+                pass
+        if face_tex is None and topo_same and fi < len(old_textures):
+            raw_t = old_textures[fi]
+            face_tex = str(raw_t) if raw_t else None
+        elif face_tex is None and len(materials) == 1:
+            raw_t = old_textures[fi] if (topo_same and fi < len(old_textures)) else None
+            if raw_t:
+                face_tex = str(raw_t)
+            else:
+                mname = getattr(materials[0], "name", None)
+                face_tex = str(mname) if (mname and not old_textures) else None
         for pi, (part_ids, part_loops) in enumerate(parts):
             if len(part_ids) < 3:
                 continue
-            key = (old_fkeys[fi] if fi < len(old_fkeys) and pi == 0
+            key = (old_fkeys[fi] if topo_same and fi < len(old_fkeys) and pi == 0
                    else f"f{fi}_{pi}")
             uv = {}
             for vi, li in zip(part_ids, part_loops):
@@ -81,12 +133,20 @@ def blender_to_element(obj: Any, stored: Dict[str, Any], pivot: List[float],
                                  (1.0 - float(coord[1])) * height]
             faces[key] = {
                 "vertices": [vkeys[i] for i in part_ids], "uv": uv,
-                "texture": old_textures[fi] if fi < len(old_textures) else None,
+                "texture": face_tex,
             }
+    vkey_set = set(vkeys)
+    raw_seams = stored.get("seams") or {}
+    seams = {
+        k: v for k, v in raw_seams.items()
+        if isinstance(k, str) and (
+            "_" not in k or all(part in vkey_set for part in k.split("_", 1))
+        )
+    }
     return {"id": stored.get("id"), "name": obj.name, "bone": bone_id,
             "pivot": pivot, "rotation": rotation, "vertices": vertices,
             "faces": faces, "texture_size": [width, height],
-            "seams": dict(stored.get("seams") or {}),
+            "seams": seams,
             "shading": stored.get("shading") or "flat",
             "visibility": not (obj.hide_get() if hasattr(obj, "hide_get") else False)}
 

@@ -1312,3 +1312,119 @@ def test_serialize_mc_anim_loop_priority():
     assert _anim_loop(_FakeAction("D", [], use_cyclic=True)) == "loop"
     assert _anim_loop(_FakeAction("E", [], use_cyclic=False)) == "once"
     assert _anim_loop(_FakeAction("F", [])) == "once"
+
+
+def test_bone_tail_offset_uses_length_and_relative_parent():
+    from types import SimpleNamespace
+    from blender_addon.serialize_mc import bone_tail_offset, BONE_TAIL_LENGTH
+
+    b_norm = SimpleNamespace(name="Norm", length=1.25, use_relative_parent=False)
+    b_rel = SimpleNamespace(name="Rel", length=1.25, use_relative_parent=True)
+    b_ht = SimpleNamespace(name="HT", head=(0, 0, 0), tail=(0, 0.75, 0), use_relative_parent=False)
+    arm = SimpleNamespace(data=SimpleNamespace(bones=[b_norm, b_rel, b_ht]))
+    assert abs(bone_tail_offset(arm, "Norm") - 1.25) < 1e-6
+    assert bone_tail_offset(arm, "Rel") == 0.0
+    assert abs(bone_tail_offset(arm, "HT") - 0.75) < 1e-6
+    assert abs(bone_tail_offset(arm, "Missing") - BONE_TAIL_LENGTH) < 1e-6
+
+
+def test_get_set_cube_inflate_updates_metadata_and_vertices():
+    from types import SimpleNamespace
+    from blender_addon.serialize_mc import get_cube_inflate, set_cube_inflate
+
+    class _Vert:
+        def __init__(self, co):
+            self.co = tuple(co)
+
+    class _FakeMeshObj:
+        def __init__(self):
+            self._props = {"blockblend_bb": {"id": "c1", "inflate": 0.0}}
+            verts = [_Vert((x, y, z)) for x in (-0.25, 0.25) for y in (-0.25, 0.25) for z in (-0.25, 0.25)]
+            self.data = SimpleNamespace(vertices=verts, update=lambda: None)
+
+        def get(self, k, d=None):
+            return self._props.get(k, d)
+
+        def __getitem__(self, k):
+            return self._props[k]
+
+        def __setitem__(self, k, v):
+            self._props[k] = v
+
+    obj = _FakeMeshObj()
+    assert get_cube_inflate(obj) == 0.0
+    assert set_cube_inflate(obj, 1.0) is True
+    assert get_cube_inflate(obj) == 1.0
+    xs = sorted({round(v.co[0], 6) for v in obj.data.vertices})
+    assert xs == [-0.3125, 0.3125], xs
+    assert set_cube_inflate(obj, 0.0) is True
+    xs2 = sorted({round(v.co[0], 6) for v in obj.data.vertices})
+    assert xs2 == [-0.25, 0.25], xs2
+
+
+def test_solve_mc_face_uv_accepts_negative_uv_size():
+    from blender_addon.serialize_mc import _solve_mc_face_uv
+
+    # Blockbench box_uv down face: u0=12, v0=0, u1=8, v1=4 (negative u_size = -4)
+    # _set_uv logical order: left_down(u0,v1), right_down(u1,v1), right_up(u1,v0), left_up(u0,v0)
+    w, h = 64.0, 64.0
+    vals = [
+        (12.0 / w, 1.0 - 4.0 / h),
+        (8.0 / w, 1.0 - 4.0 / h),
+        (8.0 / w, 1.0 - 0.0 / h),
+        (12.0 / w, 1.0 - 0.0 / h),
+    ]
+    res = _solve_mc_face_uv(vals, w, h)
+    assert res is not None, "Negative uv_size (box_uv/mirrored face) must not return None"
+    assert res["uv"] == [12.0, 0.0, 8.0, 4.0]
+    assert res["rotation"] == 0
+
+
+def test_mc_texture_size_prefers_stored_uv_space_unless_material_swapped():
+    from types import SimpleNamespace
+    from blender_addon.serialize_mc import _mc_texture_size
+
+    img_node = SimpleNamespace(image=SimpleNamespace(size=(64, 64)))
+    mat = SimpleNamespace(name="skin", node_tree=SimpleNamespace(nodes=[img_node]))
+    obj = SimpleNamespace(data=SimpleNamespace(materials=[mat]))
+    # Same material name: preserve UV-space stored size [16, 16] (HD texture / flipbook)
+    assert _mc_texture_size(obj, stored=[16, 16], stored_tex="skin") == [16, 16]
+    # Swapped material name: pick new material image size [64, 64]
+    assert _mc_texture_size(obj, stored=[16, 16], stored_tex="old_skin") == [64, 64]
+    # Missing stored size: fall back to image size
+    assert _mc_texture_size(obj, stored=None, stored_tex=None) == [64, 64]
+
+
+def test_pose_rotation_delta_guards_zero_scale_parent():
+    from types import SimpleNamespace
+    from blender_addon.serialize_mc import _pose_rotation_delta
+
+    zero_parent = SimpleNamespace(matrix=np.zeros((4, 4)), parent=None)
+    child = SimpleNamespace(matrix=np.eye(4), parent=zero_parent)
+    assert _pose_rotation_delta(child, {"Child": [10.0, 20.0, 30.0]}, "Child") == [0.0, 0.0, 0.0]
+
+
+def test_apply_rig_transform_reparents_bb_root_cubes():
+    from types import SimpleNamespace
+    from blender_addon.serialize_mc import _apply_rig_transform, BB_ROOT
+
+    class _FakeQuat:
+        angle = 0.5
+        def to_euler(self, _order):
+            return (0.0, 0.0, 0.5)
+
+    class _FakeMat:
+        def decompose(self):
+            return (0.2, 0.0, 0.0), _FakeQuat(), (1.0, 1.0, 1.0)
+
+    arm = SimpleNamespace(name="Arm", matrix_world=_FakeMat(),
+                          get=lambda k, d=None: "rig_1" if k == "blockblend_rig_id" else d)
+    payload = {
+        "bones": [{"id": BB_ROOT, "name": BB_ROOT, "parent": None, "pivot": [0, 0, 0], "rotation": [0, 0, 0]}],
+        "cubes": [{"id": "c_root", "name": "RootCube", "bone": BB_ROOT,
+                   "origin": [0, 0, 0], "size": [4, 4, 4], "pivot": [0, 0, 0],
+                   "rotation": [0, 0, 0], "inflate": 0.0}],
+        "meshes": [], "animations": [],
+    }
+    _apply_rig_transform(payload, arm, True)
+    assert payload["cubes"][0]["bone"] == "rig_1"
