@@ -211,6 +211,10 @@ def _mcblend_arm(scene):
     active = getattr(bpy.context, "active_object", None)
     if active in managed:
         return active
+    if getattr(active, "type", None) == 'EMPTY' and active.parent in managed:
+        from . import exporter_hitbox as hb
+        if hb.is_marker(active):
+            return active.parent
     if managed:
         return managed[0]
     return None
@@ -409,6 +413,11 @@ class BlockBlendPanel(bpy.types.Panel):
         row = layout.row(align=True)
         row.operator("blockblend.snap_grid", text="吸附像素网格", icon='SNAP_GRID')
         row.operator("blockblend.add_locator", text="新建挂点", icon='EMPTY_AXIS')
+        _draw_marker_buttons(layout.row(align=True))
+        if getattr(obj, "type", None) == 'EMPTY':
+            from . import exporter_hitbox as hb
+            if hb.is_marker(obj):
+                _draw_marker(layout.box(), obj)
         box = layout.box()
         box.label(text="导出", icon='EXPORT')
         box.prop(scene, "blockblend_identifier", placeholder=f"geometry.{arm.name}")
@@ -419,6 +428,8 @@ class BlockBlendPanel(bpy.types.Panel):
         box.prop(scene, "blockblend_numeric")
         if not scene.blockblend_numeric:
             box.label(text="保留 Molang Sidecar")
+        box.prop(arm, "blockblend_hitbox_fps")
+        box.prop(arm, "blockblend_hitbox_dir", placeholder="默认与动画同目录")
         for kind, label in _EXPORT_KINDS:
             row = box.row(align=True)
             row.operator("blockblend.export_asset", text=label).kind = kind
@@ -1359,7 +1370,8 @@ def _selected_model_bone(context, arm, bones):
         return active if getattr(active, "select", False) else None
     if arm.mode == 'POSE':
         pose_bone = getattr(context, "active_pose_bone", None)
-        if pose_bone is not None:
+        if pose_bone is not None and (getattr(pose_bone, "select", False)
+                                      or getattr(bones.get(pose_bone.name), "select", False)):
             return bones.get(pose_bone.name)
     if active is not None and (getattr(active, "select", False)
                                or getattr(arm.pose.bones.get(active.name), "select", False)):
@@ -1602,8 +1614,128 @@ class BlockBlendAddLocator(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _draw_marker_buttons(layout):
+    layout.operator("blockblend.add_marker", text="新建判定框", icon='CUBE').kind = 'hitbox'
+    layout.operator("blockblend.add_marker", text="新建刀光轨", icon='EMPTY_AXIS').kind = 'trail'
+
+
+def _draw_marker(box, obj):
+    from . import animlib
+    trail = obj["blockblend_type"] == "trail"
+    label = "刀光轨" if trail else "攻击判定框"
+    active = bool(obj["blockblend_active"])
+    box.label(text=f"{label} · {'生效' if active else '未生效'}",
+              icon='CHECKBOX_HLT' if active else 'CHECKBOX_DEHLT')
+    box.prop(obj, '["blockblend_active"]', text="生效")
+    row = box.row(align=True)
+    row.operator("blockblend.key_marker", text="插帧开启", icon='KEY_HLT').active = True
+    row.operator("blockblend.key_marker", text="插帧关闭", icon='KEY_DEHLT').active = False
+    arm = obj.parent
+    aid = obj.get("blockblend_action_id")
+    current = animlib.current_action(arm)
+    if aid:
+        entry = animlib.entry_for_id(arm, aid)
+        scope = entry["name"] if entry else "动作已丢失"
+    else:
+        scope = "全部动作"
+    box.label(text=f"适用：{scope}", icon='ACTION')
+    row = box.row(align=True)
+    bind = row.row(align=True)
+    bind.enabled = current is not None
+    bind.operator("blockblend.bind_marker", text="绑定当前动作").all_actions = False
+    row.operator("blockblend.bind_marker", text="全部动作").all_actions = True
+    if trail:
+        box.prop(obj, "blockblend_trail_axis")
+    box.prop(obj, '["blockblend_hit_group"]', text="判定组", placeholder="默认使用动画名")
+    box.prop(obj, '["blockblend_damage_mult"]', text="伤害倍率")
+    box.prop(obj, '["blockblend_impact_mult"]', text="冲击倍率")
+    box.prop(obj, '["blockblend_stop_ticks"]', text="停顿 Tick")
+    box.prop(obj, '["blockblend_vfx_tag"]', text="特效标签")
+
+
+class BlockBlendAddMarker(bpy.types.Operator):
+    bl_idname = "blockblend.add_marker"
+    bl_label = "新建攻击判定框 / 刀光轨"
+    bl_description = "在选中骨骼或骨架根下创建标记，并切换到对象模式编辑"
+    bl_options = {'REGISTER', 'UNDO'}
+    kind: bpy.props.EnumProperty(name="类型", items=(
+        ('hitbox', "攻击判定框", ""), ('trail', "刀光轨", "")))
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode in {'OBJECT', 'POSE', 'EDIT_ARMATURE'} and _mcblend_arm(context.scene) is not None
+
+    def execute(self, context):
+        from . import animlib, exporter_hitbox as hb, serialize_mc
+        arm = _mcblend_arm(context.scene)
+        obj = context.object
+        if context.mode != 'OBJECT' and obj != arm:
+            self.report({'ERROR'}, "请先将选中骨架设为活动模型")
+            return {'CANCELLED'}
+        # Commit edit bones before parenting. EditBone references expire on mode change.
+        selected = _selected_model_bone(context, arm, serialize_mc._bones_of(arm))
+        bone = selected.name if selected is not None else None
+        if obj is not None and obj.parent == arm and obj.parent_type == 'BONE' and hb.is_marker(obj):
+            bone = obj.parent_bone
+        try:
+            if context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            marker = hb.create_marker(arm, self.kind, bone=bone, action=animlib.current_action(arm))
+        except (ValueError, KeyError, RuntimeError) as exc:
+            self.report({'ERROR'}, f"新建标记失败：{exc}")
+            return {'CANCELLED'}
+        for old in context.selected_objects:
+            old.select_set(False)
+        marker.select_set(True)
+        context.view_layer.objects.active = marker
+        return {'FINISHED'}
+
+
+class _MarkerOperator:
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        from . import exporter_hitbox as hb
+        return context.object is not None and hb.is_marker(context.object)
+
+
+class BlockBlendKeyMarker(_MarkerOperator, bpy.types.Operator):
+    bl_idname = "blockblend.key_marker"
+    bl_label = "在当前帧设置标记生效状态"
+    active: bpy.props.BoolProperty(name="生效", default=True)
+
+    def execute(self, context):
+        from . import exporter_hitbox as hb
+        scene = context.scene
+        try:
+            hb.key_active(context.object, scene.frame_current + scene.frame_subframe, self.active)
+        except (ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, f"插帧失败：{exc}")
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class BlockBlendBindMarker(_MarkerOperator, bpy.types.Operator):
+    bl_idname = "blockblend.bind_marker"
+    bl_label = "设置标记适用动作"
+    all_actions: bpy.props.BoolProperty(name="全部动作")
+
+    def execute(self, context):
+        from . import animlib
+        obj = context.object
+        aid = "" if self.all_actions else animlib.active_id(obj.parent)
+        if aid is None:
+            self.report({'ERROR'}, "请先在所属骨架上选择动作")
+            return {'CANCELLED'}
+        obj["blockblend_action_id"] = aid
+        return {'FINISHED'}
+
+
+_PAIRED_EXPORTS = ('current', 'group', 'batch')
 _EXPORT_KINDS = (('geo', '模型 .geo.json'), ('current', '当前动作 .animation.json'),
                  ('group', '当前分组 .animation.json'), ('batch', '按分组批量导出'),
+                 ('hitbox', '当前动作 .hitbox.json'),
                  ('bbmodel', '完整工程 .bbmodel'), ('png', '贴图 PNG'))
 
 
@@ -1619,8 +1751,14 @@ class BlockBlendExport(bpy.types.Operator):
     def draw(self, context):
         if self.kind == 'group':
             self.layout.prop(self, 'group')
-        if self.kind in ('group', 'current', 'batch'):
+        if self.kind in _PAIRED_EXPORTS:
             self.layout.prop(context.scene, 'blockblend_numeric')
+        if self.kind in _PAIRED_EXPORTS or self.kind == 'hitbox':
+            arm = _mcblend_arm(context.scene)
+            if arm is not None:
+                self.layout.prop(arm, 'blockblend_hitbox_fps')
+                if self.kind in _PAIRED_EXPORTS:
+                    self.layout.prop(arm, 'blockblend_hitbox_dir', placeholder="默认与动画同目录")
 
     def invoke(self, context, event):
         from . import asset_io, animlib
@@ -1635,7 +1773,7 @@ class BlockBlendExport(bpy.types.Operator):
         if self.kind == 'group':
             self.group = action.blockblend_export_group if action else 'default'
         if self.kind in asset_io.SUFFIXES:
-            stem = self.group or (action.name if self.kind == 'current' and action else arm.name)
+            stem = self.group or (action.name if self.kind in ('current', 'hitbox') and action else arm.name)
             self.filepath = previous or bpy.path.clean_name(stem) + asset_io.SUFFIXES[self.kind]
         else:
             self.directory = previous or ""
@@ -1658,10 +1796,15 @@ class BlockBlendExport(bpy.types.Operator):
         if suffix and not path.lower().endswith(suffix):
             path += suffix
         bounds = (*scene.blockblend_bounds, scene.blockblend_offset) if scene.blockblend_manual_bounds else None
+        directory = arm.blockblend_hitbox_dir if self.kind in _PAIRED_EXPORTS else ""
+        group = None
+        if self.kind == 'group':
+            group = arm.get("blockblend_last_group") if self.repeat_last else self.group
         try:
             files = asset_io.export(scene, arm, self.kind, bpy.path.abspath(path),
-                                    group=arm.get("blockblend_last_group") if self.repeat_last else self.group,
-                                    numeric=scene.blockblend_numeric,
+                                    group=group, numeric=scene.blockblend_numeric,
+                                    fps=arm.blockblend_hitbox_fps,
+                                    hitbox_dir=bpy.path.abspath(directory) if directory else None,
                                     identifier=scene.blockblend_identifier, bounds=bounds)
         except (OSError, ValueError, KeyError, RuntimeError) as exc:
             self.report({'ERROR'}, f"导出失败: {exc}")
@@ -1669,7 +1812,8 @@ class BlockBlendExport(bpy.types.Operator):
         arm[key] = path
         if self.kind == 'group' and not self.repeat_last:
             arm["blockblend_last_group"] = self.group
-        self.report({'INFO'}, f"已导出 {len(files)} 个文件：{path}")
+        if files:
+            self.report({'INFO'}, f"已导出 {len(files)} 个文件：{path}")
         return {'FINISHED'}
 
 
@@ -1678,6 +1822,7 @@ _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendPullOperator, BlockBlendPushOperator,
             BlockBlendImportJsonOperator, BlockBlendExportGeometryOperator,
             BlockBlendImportAnimation, BlockBlendAddLocator, BlockBlendExport,
+            BlockBlendAddMarker, BlockBlendKeyMarker, BlockBlendBindMarker,
             BlockBlendSnapOperator,
             BlockBlendInflateOperator,
             BlockBlendAnimUseOperator, BlockBlendAnimLoopOperator,
@@ -1708,11 +1853,20 @@ def menu_func_add_cube(self, context):
         self.layout.operator("blockblend.add_cube", text="BlockBlend 方块", icon='MESH_CUBE')
 
 
+def menu_func_add_marker(self, context):
+    if _mcblend_arm(context.scene) is not None:
+        self.layout.separator()
+        _draw_marker_buttons(self.layout)
+
+
 _UI_CALLBACKS = (
     ("TOPBAR_MT_file_import", menu_func_import),
     ("TOPBAR_MT_file_export", menu_func_export),
     ("DOPESHEET_HT_header", draw_action_header),
     ("VIEW3D_MT_mesh_add", menu_func_add_cube),
+    ("VIEW3D_MT_add", menu_func_add_marker),
+    ("VIEW3D_MT_pose", menu_func_add_marker),
+    ("VIEW3D_MT_edit_armature", menu_func_add_marker),
 )
 
 

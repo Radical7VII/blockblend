@@ -911,6 +911,21 @@ def test_depsgraph_update_still_marks_dirty(fake_bpy):
     assert watcher._timer_callback in registered, "depsgraph 变更仍要调度防抖"
 
 
+def test_restricted_startup_restores_offline_state_after_file_load(fake_bpy):
+    """常规启动注册时 _RestrictContext 尚无 scene；读档后仍应暂停联网。"""
+    from blender_addon import watcher
+    fake_bpy.app.handlers.load_post = []
+    with mock.patch.object(watcher, "bpy", fake_bpy):
+        try:
+            with mock.patch.object(fake_bpy, "context", object()):
+                watcher.register()
+            fake_bpy.app.handlers.load_post[0](None)
+            assert fake_bpy.context.scene.blockblend_enabled is False
+            assert fake_bpy.context.scene.blockblend_last_error == ""
+        finally:
+            watcher.unregister()
+
+
 def test_register_unregister_manage_vis_poll(fake_bpy):
     """register 启动可见性轮询、unregister 停止（生命周期对称，防泄漏）。"""
     from blender_addon import watcher

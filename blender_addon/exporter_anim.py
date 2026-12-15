@@ -221,7 +221,7 @@ def animation_file(payload, animations, numeric=True, variables=None):
     return {'format_version': '1.8.0', 'animations': result}
 
 
-def export(payload, path, groups, *, current=None, group=None, batch=False, numeric=True, variables=None):
+def grouped(payload, path, groups, *, current=None, group=None, batch=False, suffix=SUFFIX):
     sets = {}
     for anim in payload['animations']:
         name = groups.get(anim['id']) or 'default'
@@ -229,10 +229,23 @@ def export(payload, path, groups, *, current=None, group=None, batch=False, nume
             continue
         if batch and (name in ('.', '..') or any(c in name for c in '/\\:*?"<>|')):
             raise ValueError(f'无效的导出分组名: {name}')
-        target = Path(path) / (name + SUFFIX) if batch else Path(path)
+        target = Path(path) / (name + suffix) if batch else Path(path)
         sets.setdefault(target, []).append(anim)
     if not sets:
         raise ValueError('未找到当前动作或指定分组')
+    return sets
+
+
+def export(payload, path, groups, *, current=None, group=None, batch=False, numeric=True,
+           variables=None, sidecar=None):
+    sets = grouped(payload, path, groups, current=current, group=group, batch=batch)
+    files = []
     for target, animations in sets.items():
-        write_json(target, animation_file(payload, animations, numeric, variables))
-    return list(sets)
+        content = animation_file(payload, animations, numeric, variables)
+        extra = sidecar(target, animations) if sidecar else None
+        write_json(target, content)
+        files.append(target)
+        if extra:
+            write_json(*extra)
+            files.append(extra[0])
+    return files

@@ -188,6 +188,17 @@ def _set_mesh_shading(obj, value):
         request_sync(bpy.context.scene)
 
 
+_TRAIL_AXES = ("AUTO", "X", "Y", "Z")
+
+
+def _get_trail_axis(obj):
+    return _TRAIL_AXES.index(obj.get("trail_axis", "AUTO"))
+
+
+def _set_trail_axis(obj, value):
+    obj["trail_axis"] = _TRAIL_AXES[value]
+
+
 def _set_bone_hidden(bone, value):
     from .serialize_mc import sync_group_visibility
     bone.hide = value
@@ -256,6 +267,17 @@ def register():
     bpy.types.Action.blockblend_export_group = bpy.props.StringProperty(
         name="导出分组", get=lambda a: a.get("export_group", "default"),
         set=lambda a, v: a.__setitem__("export_group", v.strip() or "default"))
+    bpy.types.Object.blockblend_hitbox_dir = bpy.props.StringProperty(
+        name="配对目录", subtype='DIR_PATH', options=set(),
+        description="导出动画时将配对的 .hitbox.json 写入此目录；留空时与动画同目录")
+    bpy.types.Object.blockblend_hitbox_fps = bpy.props.IntProperty(
+        name="判定采样 (Hz)", default=30, min=1, options=set(),
+        description="判定框和刀光轨每秒采样次数，不改变场景帧率")
+    bpy.types.Object.blockblend_trail_axis = bpy.props.EnumProperty(
+        name="刀光轴", options=set(),
+        items=tuple((axis, "自动（最长轴）" if i == 0 else axis, "", i)
+                    for i, axis in enumerate(_TRAIL_AXES)),
+        get=_get_trail_axis, set=_set_trail_axis)
     bpy.types.Object.blockblend_cube_inflate = bpy.props.FloatProperty(
         name="外扩 (px)", soft_min=-16.0, soft_max=16.0,
         get=_get_inflate, set=_set_inflate)
@@ -355,6 +377,9 @@ def unregister():
         if hasattr(bpy.types.Scene, prop):
             delattr(bpy.types.Scene, prop)
     for owner, name in ((bpy.types.Object, "blockblend_id"),
+                        (bpy.types.Object, "blockblend_hitbox_dir"),
+                        (bpy.types.Object, "blockblend_hitbox_fps"),
+                        (bpy.types.Object, "blockblend_trail_axis"),
                         (bpy.types.Object, "blockblend_cube_inflate"),
                         (bpy.types.Object, "blockblend_cube_mirror"),
                         (bpy.types.Object, "blockblend_mesh_shading"),

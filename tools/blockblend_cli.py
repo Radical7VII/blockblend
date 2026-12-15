@@ -16,7 +16,7 @@ from blender_addon import animlib, asset_io, exporter_anim, exporter_geo, jsonim
 def arguments(argv):
     parser = argparse.ArgumentParser(prog='blockblend')
     commands = parser.add_subparsers(dest='command', required=True)
-    for command in ('import-geo', 'import-anim', 'export-geo', 'export-anim', 'export-bbmodel',
+    for command in ('import-geo', 'import-anim', 'export-geo', 'export-anim', 'export-hitbox', 'export-bbmodel',
                     'export-png', 'roundtrip-check'):
         sub = commands.add_parser(command)
         if command in ('import-geo', 'roundtrip-check'):
@@ -28,10 +28,17 @@ def arguments(argv):
             sub.add_argument('animations', type=Path, nargs='+' if command == 'import-anim' else '*')
         if command != 'roundtrip-check':
             sub.add_argument('-o', '--output', type=Path, required=True)
-        if command == 'export-anim':
+        if command in ('export-anim', 'export-hitbox'):
             mode = sub.add_mutually_exclusive_group()
             mode.add_argument('--group')
             mode.add_argument('--batch', action='store_true')
+            sub.add_argument('--fps', type=int, default=30, help='Hitbox ticks per second')
+            sub.add_argument('--scale', type=float, default=1.0, help='Hitbox model scale')
+        if command == 'export-anim':
+            sidecar = sub.add_mutually_exclusive_group()
+            sidecar.add_argument('--with-hitbox', dest='with_hitbox', action='store_true', default=True)
+            sidecar.add_argument('--no-hitbox', dest='with_hitbox', action='store_false')
+            sub.add_argument('--hitbox-dir', type=Path)
             sub.add_argument('--keep-molang', action='store_true')
         if command in ('export-geo', 'export-bbmodel'):
             sub.add_argument('--identifier', default='')
@@ -199,6 +206,10 @@ def main(args):
         print('EXPORTED', asset_io.export(scene, arm, kind, args.output,
                                          identifier=getattr(args, 'identifier', ''),
                                          group=getattr(args, 'group', None),
+                                         with_hitbox=getattr(args, 'with_hitbox', True),
+                                         hitbox_dir=getattr(args, 'hitbox_dir', None),
+                                         batch=getattr(args, 'batch', False),
+                                         fps=getattr(args, 'fps', 30), scale=getattr(args, 'scale', 1.0),
                                          numeric=not getattr(args, 'keep_molang', False)))
 
 

@@ -16,6 +16,10 @@ N 面板主流程是离线导入模型、追加 Action、原生建模与挂点�
 
 **挂点**：骨骼下 blockblend_type=locator 的 Empty。协议沿用单端口，locators 随所属 bone 参与增量指纹和 model_changed 原地回放；缺字段保留、空数组清除。
 
+**Hitbox / Trail**：`exporter_hitbox.create_marker` 创建 `blockblend_type=hitbox|trail` 的 CUBE Empty，挂骨架或骨骼（局部位置从骨头起点算，补偿实际骨尾，清父逆矩阵）。`blockblend_action_id` 空串通用，否则匹配托管 Action ID；`blockblend_active` 是可插帧的布尔自定义属性，Empty 自己的 Action 不登记入骨架动作库。两类对象都不是 locator，不得进入 BL→BB、geo、bbmodel 或标准动画。
+
+`asset_io.export` 动画按同一次分组选择自动配对 `.hitbox.json`，独立命令 `export-hitbox`。1.0 契约见 README：`fps=30`、`units=blocks`、`scale_applied=1.0`，`animations[动作全名].frames[str(tick)]` 只含激活的 `hitboxes` / `trails`，空组不写。按 `1 + tick * effective_fps / fps` 取求值子帧，恢复 Action、slot、NLA、姿态、REST/POSE 与时间。`arm_world⁻¹ @ marker_world` 转文件 `[x,z,y]`，不翻 X、不再除 16；OBB 半长与右手单位轴成对重排，负缩放不能颠倒刀光局部负端 base / 正端 tip 的定义。非 factory 启动检查用 `blender -b --python-exit-code 1 -P tests/blender_startup.py`。
+
 ## 硬边界（违反就是 bug）
 
 ### 线程与生命周期

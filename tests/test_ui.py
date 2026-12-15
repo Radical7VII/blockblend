@@ -414,11 +414,49 @@ def test_native_properties_panels_poll_and_draw(ui):
     layout.prop.assert_called_once_with(cube, "blockblend_mesh_shading")
 
 
+def test_deselected_pose_bone_is_not_a_marker_parent(ui):
+    ctx, _ = _native_context()
+    arm = ctx.object
+    arm.mode = 'POSE'
+    pose = ctx.active_pose_bone = types.SimpleNamespace(name="body", select=False)
+    arm.pose = types.SimpleNamespace(bones={"body": pose})
+    bone = types.SimpleNamespace(name="body")
+    bones = types.SimpleNamespace(active=bone, get={"body": bone}.get)
+    assert ui._selected_model_bone(ctx, arm, bones) is None
+    pose.select = True
+    assert ui._selected_model_bone(ctx, arm, bones) is bone
+
+
+def test_marker_binding_uses_parent_action_and_preserves_scope_without_action(ui):
+    context, action = _native_context()
+    arm = context.object
+    marker = context.object = _CubeObj("Trail")
+    marker.type = 'EMPTY'
+    marker.parent = arm
+    marker["blockblend_type"] = "trail"
+    marker["blockblend_action_id"] = ""
+    op = ui.BlockBlendBindMarker()
+    op.report = mock.Mock()
+    op.all_actions = False
+    assert op.execute(context) == {'FINISHED'}
+    action.name = "Renamed"
+    assert marker["blockblend_action_id"] == "walk"
+    arm.animation_data.action = None
+    assert op.execute(context) == {'CANCELLED'}
+    assert marker["blockblend_action_id"] == "walk"
+    op.all_actions = True
+    assert op.execute(context) == {'FINISHED'}
+    assert marker["blockblend_action_id"] == ""
+
+
 def test_native_ui_callbacks_pair_on_unregister(ui):
     with mock.patch.multiple(ui.bpy.types, create=True,
                              TOPBAR_MT_file_export=mock.MagicMock(),
                              DOPESHEET_HT_header=mock.MagicMock(),
-                             VIEW3D_MT_mesh_add=mock.MagicMock()):
+                             VIEW3D_MT_mesh_add=mock.MagicMock(),
+                             VIEW3D_MT_add=mock.MagicMock(),
+                             VIEW3D_MT_pose=mock.MagicMock(),
+                             VIEW3D_MT_edit_armature=mock.MagicMock()):
         ui.register()
         ui.unregister()
         for name, callback in ui._UI_CALLBACKS[1:]:

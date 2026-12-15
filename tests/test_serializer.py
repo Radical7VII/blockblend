@@ -817,6 +817,24 @@ def test_shared_action_merges_into_one_animation():
     assert "uA" in bones and "uB" in bones
 
 
+@pytest.mark.parametrize("kind", ["hitbox", "trail"])
+def test_marker_is_transparent_to_legacy_hierarchy_and_animation(kind):
+    origin = FakeMatrix((0.0, 0.0, 0.0))
+    bone = FakeObj("Arm", "arm", 'EMPTY', origin)
+    bone.animation_data = FakeAnimationData(_one_keyframe_action("Walk"))
+    marker = FakeObj("Helper", "", 'EMPTY', origin, parent=bone)
+    marker["blockblend_type"] = kind
+    marker.animation_data = FakeAnimationData(_one_keyframe_action("HelperAction"))
+    cube = FakeObj("Cube", "cube", 'MESH', origin, parent=marker)
+    payload = serialize_scene(FakeScene([bone, marker, cube]))
+    assert [b["id"] for b in payload["bones"]] == ["bb_root", "arm"]
+    assert payload["cubes"][0]["bone"] == "arm"
+    assert [a["name"] for a in payload["animations"]] == ["Walk"]
+    assert set(payload["animations"][0]["bones"]) == {"arm"}
+    assert not marker.blockblend_id
+    assert not _ser._action_id_or_none(marker.animation_data.action)
+
+
 def test_mesh_action_ignored_with_count():
     """mesh 有 action → 忽略,不计入 animations,返回提示计数。"""
     m = FakeObj("M", "uM", 'MESH', FakeMatrix((0.0, 0.0, 0.0)))

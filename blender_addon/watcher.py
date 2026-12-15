@@ -2251,7 +2251,7 @@ def register():
     _start_vis_poll()
     _start_mode_poll()
     _start_frame_poll()
-    update_live_subscription(bpy.context.scene)
+    update_live_subscription(getattr(bpy.context, "scene", None))
 
 
 def unregister():

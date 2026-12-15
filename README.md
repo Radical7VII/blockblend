@@ -75,9 +75,34 @@ BlockBlend 让你在 **Blender** 中独立制作并导出基岩版模型、动�
 |---|---|
 | `.geo.json` 1.12.0 | 默认 `geometry.<骨架名>`，可改标识符；默认按旋转、外扩后的方块和网格包围盒计算可见范围，也可手填宽、高、中心偏移。未修改的盒式 UV 保留偏移，修改后按面输出。 |
 | `.animation.json` 1.8.0 | 当前 Action、指定分组，或按组批量输出到目录（每组一个文件）。纯数值模式保留静态轨，沿用智能烘焙处理复杂曲线；跳变前最多提前 0.0001 秒追加前值。要精确保留 `pre/post`、表达式和动画级 Molang 字段，取消勾选纯数值。表达式求值需要 Node.js，结果依赖预览变量，并非游戏运行时状态。 |
+| `.hitbox.json` 1.0 | 随动画自动配对，或只导出当前动作的判定框与刀光轨。只写有生效标记的动作与 tick。 |
 | `.bbmodel` 5.0 / PNG | 工程含骨架、挂点、动作和内嵌贴图；也可把引用的图像单独导出到资源包贴图目录。 |
 
 跨型号共用的动画可能引用当前模型没有的骨骼。这些轨道保存在 Action 中，不能在当前骨架上摆姿；导出动画仍会还原。工程中用不参与模型导出的空组承接它们，原始几何不增加骨骼。
+
+### 判定框与刀光轨
+
+在 **N → BlockBlend** 或 3D 视图菜单新建 Hitbox / Blade Trail。选中的骨骼是父级，未选骨骼时挂到骨架根。它们是立方体 Empty，不进入模型、工程、基岩动画或实时同步。移动、旋转、缩放线框来定位；刀光默认沿缩放后最长的局部轴，也可指定 X、Y、Z，负端为根，正端为尖。
+
+选中标记可编辑生效开关、命中分组、伤害与冲击倍率、停顿 tick 和特效标签。鼠标放在开关上按 I，或点开启/关闭插帧。第 3–7 帧生效时，在第 2 帧关、第 3 帧开、第 8 帧关。生效时名称与线框置前显示。新建标记绑定当前动作，无当前动作时通用；可改绑或设为全部动作。不同动作需要不同窗口时，分别建标记。
+
+导出当前、分组或批量动画时，默认在动画旁写同名 `.hitbox.json`，可在骨架上指定单独目录和采样率。全部未生效时不写文件，也不会删除以前的文件。默认每秒 30 tick，帧 1 是 tick 0；非 30 fps 工程按秒换算并求值子帧。
+
+脚本示例（`arm` 是已导入的骨架，`action` 是其托管 Action）：
+
+```python
+from blender_addon.exporter_hitbox import create_marker
+
+for kind in ('hitbox', 'trail'):
+    create_marker(arm, kind, bone='hand', action=action, active_frames=(3, 7),
+                  location=(0, .5, 0), rotation=(0, 0, 0), scale=(.5, 2, .5),
+                  display_size=.25, trail_axis='Y', hit_group='swing',
+                  damage_mult=1., impact_mult=1., stop_ticks=2, vfx_tag='glow')
+```
+
+`location` 从骨头起点算起，使用 Blender 局部单位；旋转是 XZY 欧拉弧度。省略 `action` 表示所有动作，省略 `active_frames` 表示始终生效。`key_active(obj, frame, active)` 可追加窗口。
+
+读取协议：顶层 `format_version: "1.0"`、`fps`、`units: "blocks"`、`scale_applied`（默认 1）。`animations[完整动画名]` 下有 `animation_length`（秒）和 `frames[十进制 tick 字符串]`。缺帧即未激活，不能延用上一帧。每帧含 `hitboxes` 和 `trails` 两个数组；每项有 `name`、`hit_group`（空时用完整动画名）、`damage_mult`、`impact_mult`、`stop_ticks`、`vfx_tag`。框另有 `center`、`half_extents` 和与半长一一对应的三条右手正交单位向量 `axes`；轨另有 `base`、`tip`。点相对骨架原点，16 像素为 1 方块，+X 模型左、+Y 上、−Z 前。`--scale` 已乘入点和半长，不要重复缩放。
 
 ## Blender 5.2 无头制作
 
@@ -90,10 +115,14 @@ blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- exp
 blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-anim -o out/current.animation.json
 blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-anim --group walk --keep-molang -o out/walk.animation.json
 blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-anim --batch -o out/animations
+blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-anim --with-hitbox --hitbox-dir behavior/ --batch -o out/animations
+blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-hitbox --group walk --fps 30 --scale 1 -o behavior/walk.hitbox.json
 blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-bbmodel -o out/rig.bbmodel
 blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-png -o out/textures/entity
 blender -b --python-exit-code 1 -P tools/blockblend_cli.py -- roundtrip-check rig.geo.json animations/ --texture paint.png
 ```
+
+`export-hitbox` 与 `export-anim` 都支持当前动作、`--group` 或 `--batch`；批量时 `-o` 为目录。`export-anim --no-hitbox` 只写基岩动画。`--fps` 和 `--scale` 只影响标记文件。
 
 `roundtrip-check` 适用于数值向量轨：只在临时目录写出，核对几何、分组、关键帧、工程引用与 PNG，打印各项最大误差（要求小于 0.001）。有意改变采样点的烘焙不属于等值往返。
 

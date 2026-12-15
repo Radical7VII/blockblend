@@ -12,8 +12,12 @@ from . import debuglog
 BB_ROOT = "bb_root"
 
 
-def _is_empty(obj: Any) -> bool:
-    return getattr(obj, "type", None) == 'EMPTY'
+def _is_bone_empty(obj: Any) -> bool:
+    """旧版 Empty 骨架不包含独立导出的辅助标记。"""
+    if getattr(obj, "type", None) != 'EMPTY':
+        return False
+    from .exporter_hitbox import is_marker
+    return not is_marker(obj)
 
 
 def _is_mesh(obj: Any) -> bool:
@@ -174,7 +178,7 @@ def _find_empty_ancestor(obj: Any) -> Any:
             return None  # 循环，放弃
         seen.add(key)
         cur = getattr(cur, "parent", None)
-        if cur is not None and _is_empty(cur):
+        if cur is not None and _is_bone_empty(cur):
             return cur
     return None
 
@@ -654,7 +658,7 @@ def _geom_fingerprint(objects: Any, scene_id: str, scale: float) -> tuple:
         float(scale),
         debuglog.max_cubes(),
         tuple(_obj_sig(o) for o in objects
-              if getattr(o, "type", None) in ('EMPTY', 'MESH')),
+              if _is_mesh(o) or _is_bone_empty(o)),
     )
 
 
@@ -909,7 +913,7 @@ def _dedupe_ids(objects: Any) -> None:
     """
     seen: set = set()
     for obj in objects:
-        if not (_is_empty(obj) or _is_mesh(obj)):
+        if not (_is_mesh(obj) or _is_bone_empty(obj)):
             continue
         bid = getattr(obj, "blockblend_id", None)
         if not bid:
@@ -946,7 +950,7 @@ def _serialize_bones_cubes(objects: Any, scale: float):
 
     bone_locals: List[Dict[str, Any]] = []
     for obj in objects:
-        if not _is_empty(obj):
+        if not _is_bone_empty(obj):
             continue
         parent_empty = _find_empty_ancestor(obj)
         parent_id = _obj_id(parent_empty) if parent_empty is not None else BB_ROOT
@@ -1060,9 +1064,8 @@ def serialize_animations(scene: Any, scale: float = 16.0,
         action = _action_of(obj)
         if action is None:
             continue
-        otype = getattr(obj, "type", None)
-        if otype != 'EMPTY':
-            if otype == 'MESH':
+        if not _is_bone_empty(obj):
+            if _is_mesh(obj):
                 ignored_mesh += 1
             continue
         by_action.setdefault(action.name, []).append((obj, _obj_id(obj)))
