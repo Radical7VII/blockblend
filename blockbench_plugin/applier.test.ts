@@ -739,6 +739,38 @@ function fullPayload() {
   };
 }
 
+test('locator edits reuse the child; empty collection removes it, absent preserves it', () => {
+  cubes.clear(); groups.clear(); Outliner.root = [];
+  globalThis.Locator = class {
+    type = 'locator';
+    constructor(props, uuid) { this.uuid = uuid; this.extend(props); }
+    extend(props) { Object.assign(this, props); }
+    addTo(group) { this.parent = group; group.children.push(this); return this; }
+    init() { return this; }
+    remove() { this.parent.children = this.parent.children.filter(n => n !== this); }
+  };
+  try {
+    function send(position) {
+      const p = fullPayload();
+      p.scene_id = 'locator-test';
+      if (position !== undefined) p.bones[1].locators = position === null ? [] :
+        [{id: 'marker', name: 'tip', position, rotation: [10, 20, 30]}];
+      assert.equal(applier.apply(p).ok, true);
+    }
+    send([1, 2, 3]);
+    const g = [...groups.values()].find(g => g.name === 'B');
+    const child = g.children[0];
+    send([4, 5, 6]);
+    assert.deepEqual(child.position, [4, 5, 6]);
+    send(undefined);
+    assert.equal(g.children[0], child);
+    send(null);
+    assert.equal(g.children.length, 0);
+  } finally {
+    delete globalThis.Locator;
+  }
+});
+
 test('增量 payload：只 upsert 变化对象 + 删 deleted，不差集删除未发送对象', () => {
   cubes.clear(); groups.clear(); Outliner.root = []; Outliner.nodes = [];
   const full = fullPayload(); full.scene_id = 'inc1';
@@ -1166,6 +1198,17 @@ test('texture 名在 Project.textures 里找得到 → 指派给启用面', () =
   assert.equal(cube.faces.down.enabled, false, '禁用面 enabled=false');
   assert.equal(cube.faces.down.texture, null, '禁用面设 texture=null 供 Blockbench updateFaces 剔除');
   assert.deepEqual(r.warnings, [], '命中不应有 warning');
+});
+
+test('Blender material switches update assigned faces without overwriting a manual BB face', () => {
+  resetUvEnv();
+  Project.textures = [{name: 'a', uuid: 'first'}, {name: 'b', uuid: 'next'}];
+  applier.apply(uvPayload('switch', fullUV(), 'a'));
+  const cube = [...cubes.values()][0];
+  cube.faces.north.extend({texture: 'manual'});
+  applier.apply(uvPayload('switch', fullUV(), 'b'));
+  assert.equal(cube.faces.north.texture, 'manual');
+  assert.equal(cube.faces.south.texture, 'next');
 });
 
 test('texture 名找不到 → 保留原有纹理，不清空不报错，只给一条 warning', () => {

@@ -92,8 +92,8 @@ def _element_to_cube(el: Dict[str, Any], centered: bool = True) -> Dict[str, Any
     """
     fr = [float(x) for x in (el.get("from") or [0.0, 0.0, 0.0])]
     to = [float(x) for x in (el.get("to") or [0.0, 0.0, 0.0])]
-    origin = [min(fr[i], to[i]) for i in range(3)]
-    size = [abs(to[i] - fr[i]) for i in range(3)]
+    origin = fr
+    size = [to[i] - fr[i] for i in range(3)]
     pivot = el.get("origin") or [0.0, 0.0, 0.0]
     if not centered:
         origin = _center_offset(origin)
@@ -122,7 +122,8 @@ def _element_to_cube(el: Dict[str, Any], centered: bool = True) -> Dict[str, Any
         "rotation": _flip_rotation(el.get("rotation")),
         "inflate": float(el.get("inflate") or 0.0),
         "mirror": bool(el.get("mirror_uv") or False),
-        "uv": uv if uv else None,
+        "uv": el.get("uv_offset", [0, 0]) if el.get("box_uv") else uv or None,
+        "_blockblend_visibility": el.get("visibility", True),
     }
 
 
@@ -168,48 +169,59 @@ def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
             tex_h = int(textures[0].get("height") or 16)
         except (TypeError, ValueError):
             pass
-    bones: List[Dict[str, Any]] = []
+    resolution = data.get("resolution") or {}
+    tex_w = resolution.get("width") or tex_w
+    tex_h = resolution.get("height") or tex_h
+    groups = {g["uuid"]: g for g in data.get("groups", [])}
+    bones = []
+    root = None
 
-    def walk(nodes: Any, parent: Optional[str]) -> None:
+    def walk(nodes, parent):
+        nonlocal root
         for node in nodes or []:
-            if isinstance(node, str):
-                # children 里的 uuid 字符串 → 挂到当前（最近压入的）bone
-                el = elements.get(node)
-                if el is not None:
-                    if not bones:
-                        bones.append({"name": "root", "parent": None,
-                                      "pivot": [0, 0, 0],
-                                      "rotation": [0, 0, 0], "cubes": []})
-                    bones[-1]["cubes"].append(
-                        _element_to_poly(el, centered) if el.get("type") == "mesh"
-                        else _element_to_cube(el, centered))
+            el = elements.get(node) if isinstance(node, str) else node
+            if not isinstance(el, dict):
                 continue
-            if not isinstance(node, dict):
+            kind = el.get("type", "cube" if isinstance(node, str) else "group")
+            if kind != "group":
+                el = elements.get(el.get("uuid"), el)
+            if kind == "group":
+                group = groups.get(el.get("uuid"), el)
+                pivot = group.get("origin") or [0, 0, 0]
+                bone = {
+                    "name": group.get("name") or el.get("uuid") or "group",
+                    "parent": parent["name"] if parent else None,
+                    "pivot": _flip_pivot(pivot if centered else _center_offset(pivot)),
+                    "rotation": _flip_rotation(group.get("rotation")),
+                    "_blockblend_visibility": group.get("visibility", True),
+                    "mirror": bool(group.get("mirror_uv")), "cubes": [],
+                }
+                bones.append(bone)
+                walk(el.get("children"), bone)
                 continue
-            if node.get("type") in ("cube", "mesh"):
-                el = elements.get(node.get("uuid")) or node
-                if not bones:
-                    bones.append({"name": "root", "parent": None,
-                                  "pivot": [0, 0, 0], "rotation": [0, 0, 0],
-                                  "cubes": []})
-                bones[-1]["cubes"].append(
-                    _element_to_poly(el, centered) if el.get("type") == "mesh"
-                    else _element_to_cube(el, centered))
-                walk(node.get("children"), parent)
+            if kind not in ("locator", "cube", "mesh"):
+                continue
+            if parent is None and root is None:
+                root = {"name": "root", "pivot": [0]*3, "rotation": [0]*3,
+                        "parent": None, "cubes": []}
+                bones.append(root)
+            owner = parent or root
+            if kind == "locator":
+                _add_locator(owner, el, centered)
+            elif kind == "mesh":
+                owner["cubes"].append(_element_to_poly(el, centered))
             else:
-                # group（bbmodel 的 group 无 type 字段）
-                name = str(node.get("name") or node.get("uuid") or "group")
-                g_pivot = node.get("origin") or [0.0, 0.0, 0.0]
-                if not centered:
-                    g_pivot = _center_offset(g_pivot)
-                bones.append({
-                    "name": name,
-                    "parent": parent,
-                    "pivot": _flip_pivot(g_pivot),
-                    "rotation": _flip_rotation(node.get("rotation")),
-                    "cubes": [],
-                })
-                walk(node.get("children"), name)
+                cube = _element_to_cube(el, centered)
+                for side, face in (el.get("faces") or {}).items():
+                    index = face.get("texture")
+                    if type(index) is int and 0 <= index < len(textures):
+                        tex = textures[index].get("name")
+                        cube.setdefault("texture", tex)
+                        if isinstance(cube["uv"], dict) and side in cube["uv"]:
+                            cube["uv"][side]["texture"] = tex
+                owner["cubes"].append(cube)
+            if isinstance(node, dict) and node.get("children"):
+                walk(node["children"], owner)
 
     walk(data.get("outliner"), None)
     name = data.get("name") or "bbmodel"
@@ -221,8 +233,19 @@ def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
         },
         # 私有标记：与 payload_to_geometry 同构（jsonimport → armature 记录）
         "_blockblend_centered_grid": centered,
+        "_blockblend_textures": [t for t in textures if (t.get("source") or "").startswith("data:image/png")],
         "_blockblend_uv_space": "blockbench",
         "bones": bones,
+    }
+
+
+def _add_locator(bone, locator, centered):
+    pos = locator.get("position") or locator.get("from") or [0, 0, 0]
+    bone.setdefault("locators", {})[locator["name"]] = {
+        "offset": _flip_pivot(pos if centered else _center_offset(pos)),
+        "rotation": _flip_rotation(locator.get("rotation")),
+        "id": locator.get("id") or locator.get("uuid"),
+        "ignore_inherited_scale": bool(locator.get("ignore_inherited_scale")),
     }
 
 
@@ -285,6 +308,8 @@ def payload_to_geometry(payload: Dict[str, Any]) -> Dict[str, Any]:
             "pivot": _flip_pivot(b_pivot),
             "rotation": _flip_rotation(b.get("rotation")),
         })
+        for loc in b.get("locators", []):
+            _add_locator(out_bones[-1], loc, centered)
         bone_cubes[name] = []
 
     tex_w = tex_h = 16

@@ -1272,7 +1272,8 @@ def object_fingerprints(payload: Dict) -> Dict[str, str]:
         parent = b.get("parent") or BB_ROOT
         local = _sub3(_vec3(b.get("pivot")), abs_p.get(parent, [0.0, 0.0, 0.0]))
         geometry = _stable_hash(f"bone|{b.get('name')}|{parent}|{local}|{b.get('rotation')}")
-        fps[f"b:{b['id']}"] = f"{geometry}:{b.get('visibility', True) is not False}"
+        marker_sig = _stable_hash(str(b['locators'])) if 'locators' in b else ''
+        fps[f"b:{b['id']}"] = f"{geometry}:{b.get('visibility', True) is not False}:{marker_sig}"
     for c in payload.get("cubes") or []:
         parent = c.get("bone") or BB_ROOT
         pp = abs_p.get(parent, [0.0, 0.0, 0.0])
@@ -1327,7 +1328,7 @@ def to_incremental(payload: Dict,
     inc["cubes"] = _changed("c", payload.get("cubes") or [])
     # BB stores absolute model pivots. A moved ancestor requires the current
     # descendant coordinates too, even if their relative fingerprints match.
-    # The visibility suffix does not change descendants' absolute transforms.
+    # Visibility and locator edits don't change descendant transforms.
     affected = set()
     changed_bones = {b["id"] for b in inc["bones"]}
     for bid in changed_bones:

@@ -85,7 +85,7 @@ def _equal(a, b):
 
 def _same_geometry(current, incoming):
     return current is not None and all(
-        key == "visibility" or (key == "uv" and value is None)
+        key in ("visibility", "locators") or (key == "uv" and value is None)
         or _equal(current.get(key), value)
         for key, value in incoming.items())
 
@@ -284,8 +284,23 @@ def apply_incremental_inplace(scene, bpy_data, arm, payload):
                                   parent=converted_ids.get(bone["parent"]))
         matrices = _bone_matrices(converted)
 
+        # Capture ownership before editing bones (a rename changes parent_bone).
+        owners = {names[bid] for bid in removed_bones}
+        owners.update(names[bid] for bid, bone in bone_updates.items()
+                      if bid in names and 'locators' in bone)
+        markers = {obj.get('blockblend_id'): obj for obj in arm.children
+                   if obj.type == 'EMPTY' and obj.get('blockblend_type') == 'locator'
+                   and obj.parent_bone in owners} if owners else {}
         if changed or removed_bones:
             _update_bones(bpy, arm, converted, matrices, names, changed, removed_bones)
+        for owner, pivot, name, raw in plan['locators']:
+            bid = converted_ids[owner]
+            if 'locators' not in bone_updates.get(bid, {}):
+                continue
+            jsonimport.import_locator(scene, arm, names[bid], pivot, name, raw,
+                                      obj=markers.pop(raw['id'], None))
+        for stale in markers.values():
+            bpy_data.objects.remove(stale, do_unlink=True)
         if changed or removed_bones or bone_updates:
             metadata = serialize_mc._as_dict(arm.get("blockblend_bb_bones"))
             by_id = {value.get("id"): value for value in metadata.values()}

@@ -18,7 +18,8 @@ export function snapshotIndex(p: SyncPayload): SnapshotIndex {
 }
 
 function boneSig(b: BonePayload): string {
-  return [b.name, b.parent ?? '', b.pivot.join(','), b.rotation.join(','), b.visibility !== false].join('|');
+  return [b.name, b.parent ?? '', b.pivot.join(','), b.rotation.join(','),
+    b.visibility !== false, JSON.stringify(b.locators)].join('|');
 }
 function cubeSig(c: CubePayload): string {
   // uv/texture/texture_size/visibility 必须进签名：只改 UV 或只切可见性时

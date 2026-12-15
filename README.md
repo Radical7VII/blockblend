@@ -1,6 +1,6 @@
 # BlockBlend
 
-BlockBlend 是连接 **Blender** 与 **Blockbench** 的建模与动画双向实时同步插件（支持 Bedrock 实体与 Generic 模型）。
+BlockBlend 让你在 **Blender** 中独立制作并导出基岩版模型、动画与贴图。需要实时对照时，还可以连接 **Blockbench**，双向编辑 Bedrock 实体与 Generic 模型。
 
 它以 **Blender-First（Blender 原生为主导、Blockbench 实时预览与双向互补）** 为设计核心：你可以在 Blender 中用原生工具完成方块/网格建模、UV 展开、多动画管理、IK/约束动画烘焙与 Molang 预览，操作确认后自动增量同步到 Blockbench；同时，你在 Blockbench 中完成的建模、UV、贴图画笔绘制、选区与动画播放也会实时回传到 Blender，让两个软件如同在协同编辑同一份工程。
 
@@ -26,8 +26,8 @@ BlockBlend 是连接 **Blender** 与 **Blockbench** 的建模与动画双向实�
 ## 环境要求
 
 - **Blender**：3.6 及以上（推荐 4.4 – 5.3）
-- **Blockbench**：桌面版（插件需使用桌面端 `net` 模块监听本地端口）
-- **Node.js（可选）**：仅在需要 Blender 本地实时预览 Molang 表达式时需要
+- **Blockbench**：仅对比预览需要桌面版（插件需使用桌面端 `net` 模块监听本地端口）
+- **Node.js**：仅在 Blender 预览或数值烘焙 Molang 表达式时需要
 
 ---
 
@@ -64,13 +64,46 @@ BlockBlend 是连接 **Blender** 与 **Blockbench** 的建模与动画双向实�
 
 ---
 
-## 快速上手（3 步开始协同编辑）
+## 从模型到资源包
+
+1. 打开 3D 视图的 **N → BlockBlend**，导入 `.geo.json` 或 `.bbmodel`。每次导入新建一套骨架和方块，不覆盖当前模型。也可以从 File → Import 进入。
+2. 复制、移动或缩放方块，在 UV 编辑器中修改矩形面，给材质指定图像纹理。选中骨骼后点「新建挂点」创建可移动、可旋转的 Locator。需要整数像素时再用「吸附像素网格」。
+3. 从 N 面板或 **File → Import → BlockBlend Bedrock Animation (.animation.json)** 追加动作。文件名去掉 `.animation.json` 后就是分组。可新建、复制、切换 Action，修改分组、帧长和循环（单次、循环、保持末帧），在 Pose Mode 按 I 插帧。
+4. 「导出」区选择目标；成功后用该行的刷新按钮按上次路径重新导出。路径随骨架保存在 `.blend`。模型也可用 **File → Export → BlockBlend Bedrock Model (.geo.json)**。
+
+| 输出 | 选择 |
+|---|---|
+| `.geo.json` 1.12.0 | 默认 `geometry.<骨架名>`，可改标识符；默认按旋转、外扩后的方块和网格包围盒计算可见范围，也可手填宽、高、中心偏移。未修改的盒式 UV 保留偏移，修改后按面输出。 |
+| `.animation.json` 1.8.0 | 当前 Action、指定分组，或按组批量输出到目录（每组一个文件）。纯数值模式保留静态轨，沿用智能烘焙处理复杂曲线；跳变前最多提前 0.0001 秒追加前值。要精确保留 `pre/post`、表达式和动画级 Molang 字段，取消勾选纯数值。表达式求值需要 Node.js，结果依赖预览变量，并非游戏运行时状态。 |
+| `.bbmodel` 5.0 / PNG | 工程含骨架、挂点、动作和内嵌贴图；也可把引用的图像单独导出到资源包贴图目录。 |
+
+跨型号共用的动画可能引用当前模型没有的骨骼。这些轨道保存在 Action 中，不能在当前骨架上摆姿；导出动画仍会还原。工程中用不参与模型导出的空组承接它们，原始几何不增加骨骼。
+
+## Blender 5.2 无头制作
+
+在仓库根目录运行。`blender` 可换成 Blender 5.2 可执行文件的完整路径；已有 `.blend` 要放在 `--python` 之前。动画输入可以是目录或多个文件。多骨架时用 `--armature 名称` 选择。
+
+```sh
+blender -b --python-exit-code 1 -P tools/blockblend_cli.py -- import-geo rig.geo.json --texture paint.png -o rig.blend
+blender -b rig.blend --python-exit-code 1 -P tools/blockblend_cli.py -- import-anim animations/ -o animated.blend
+blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-geo --identifier geometry.rig -o out/rig.geo.json
+blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-anim -o out/current.animation.json
+blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-anim --group walk --keep-molang -o out/walk.animation.json
+blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-anim --batch -o out/animations
+blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-bbmodel -o out/rig.bbmodel
+blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-png -o out/textures/entity
+blender -b --python-exit-code 1 -P tools/blockblend_cli.py -- roundtrip-check rig.geo.json animations/ --texture paint.png
+```
+
+`roundtrip-check` 适用于数值向量轨：只在临时目录写出，核对几何、分组、关键帧、工程引用与 PNG，打印各项最大误差（要求小于 0.001）。有意改变采样点的烘焙不属于等值往返。
+
+## 可选：3 步开始双向对比预览
 
 1. **准备 Blockbench 端**：确认 Blockbench 已加载插件且处于打开了某个模型工程的状态（状态栏提示 `BlockBlend 监听 :32456`）。
-2. **导入模型到 Blender**：打开 Blender 3D 视口右侧 N 面板（按 `N` 键）→ 切换到 `BlockBlend` 标签页 → 点击 **「导入模型与动画」**。
+2. **导入模型到 Blender**：打开 3D 视口右侧 N 面板 → `BlockBlend` → 展开 **「Blockbench 实时对比预览（可选）」** → 点击 **「导入模型与动画」**。
    - 若你只是想从空场景或离线文件开始，也可以通过 `文件 → 导入 → BlockBlend` 导入 `.bbmodel` 或 `.geo.json`。
 3. **开始创作**：
-   - 导入完成后自动开启双向联动。
+   - 从 Blockbench 拉取后自动开启双向联动。从文件导入模型则暂停联动。
    - **建模**：移动、旋转、缩放、添加方块、展开 UV 或设置外扩，松手确认操作后自动增量同步到 Blockbench。
    - **动画**：切换到骨架的 **姿态模式（Pose Mode）**，Blockbench 会同步切到 **动画模式（Animate）**；摆动骨骼即可在 Blockbench 实时预览，按 `I` 插入关键帧后自动推送关键帧数据。
 
@@ -84,20 +117,19 @@ BlockBlend 是连接 **Blender** 与 **Blockbench** 的建模与动画双向实�
 
 打开 3D 视口右侧边栏 `BlockBlend`：
 
-- **顶部状态栏**：显示当前同步状态（`确认后自动同步` / `自动同步已暂停` / `编辑中，等待确认…` / `同步冲突` 等）、**「暂停 / 开始同步」** 按钮，以及右侧的 **齿轮图标**（一键打开插件偏好设置）。
-- **视角同步（实验）**：勾选后可双向同步 Blender 主 3D 视口与 Blockbench 的观察视角。
 - **活动模型选择器**：当场景中有多套 BlockBlend 模型时，在此选择当前参与同步与动画编辑的「活动模型」（新导入的模型会自动设为活动模型）。
-- **目标工程与冲突处理**：显示当前绑定的 Blockbench 工程名称及版本；如果两边工程被切换导致不匹配或版本过期，面板会提示并给出 **「重新拉取当前工程」** 或 **「强制同步并重新绑定」** 按钮。
 - **动画摘要与方块快捷操作**：显示当前活动动画名与循环状态；选中方块时显示 `外扩 (px)`；提供 **「BlockBlend 方块」** 与 **「X 镜像复制」** 快捷按钮。
 
-#### 折叠子面板：更多操作
+- **文件与网格工具**：导入模型和动画、编辑分组、吸附像素网格、创建挂点、独立导出和重导。原有「导出基岩版 Poly Mesh」可单独输出 MesHY 网格。
 
+#### 折叠子面板：Blockbench 实时对比预览（可选）
+
+- **顶部状态栏**：显示当前同步状态（`确认后自动同步` / `自动同步已暂停` / `编辑中，等待确认…` / `同步冲突` 等）、**「暂停 / 开始同步」** 按钮，以及右侧的 **齿轮图标**（一键打开插件偏好设置）。
+- **视角同步（实验）**：勾选后可双向同步 Blender 主 3D 视口与 Blockbench 的观察视角。
+- **目标工程与冲突处理**：显示当前绑定的 Blockbench 工程名称及版本；如果两边工程被切换导致不匹配或版本过期，面板会提示并给出 **「重新拉取当前工程」** 或 **「强制同步并重新绑定」** 按钮。
 - **完整推送到 Blockbench**：手动强制推送一次完整模型与动画（不依赖自动同步开关）。
 - **仅从 Blockbench 导入动画**：仅拉取更新动画库而不重建模型几何。
 - **另导入一套模型与动画 / 拉取并替换当前模型**：手动全量拉取 Blockbench 当前工程；默认在场景中新增一套模型，若在偏好设置中开启「拉取时替换活动模型」则会先替换当前活动模型再导入。
-- **从文件导入模型**：离线导入 `.bbmodel` / `.geo.json` 文件。
-- **导出基岩版 Poly Mesh**：导出兼容 MesHY 的 `.geo.json` 网格文件（`normalized_uvs=true`）。
-- **吸附像素网格**：将选中网格（未选中则作用于全场景受管理网格）的位置与尺寸对齐到像素网格（`1 / 缩放系数`），快速消除小数像素尺寸。
 
 ---
 

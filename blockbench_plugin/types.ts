@@ -12,6 +12,14 @@ export interface BonePayload {
   parent: string | null;
   pivot: [number, number, number];
   rotation: [number, number, number];
+  /** Omission preserves existing children; an empty array clears them. */
+  locators?: {
+    id: string;
+    name: string;
+    position: [number, number, number];
+    rotation: [number, number, number];
+    ignore_inherited_scale?: boolean;
+  }[];
 }
 
 export interface CubeFaceUV {

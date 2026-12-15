@@ -4,8 +4,8 @@ from __future__ import annotations
 import contextlib
 import json
 import math
-import os
-import select
+from queue import Empty, Queue
+from threading import Thread
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,7 +16,7 @@ from .anim_bake import PREVIEW_TRACK_PREFIX
 _PREVIEW_DISABLED = "blockblend_molang_preview_disabled"
 _CHANNEL_PATHS = {"rotation": "rotation_euler", "position": "location", "scale": "scale"}
 _process = None
-_buffer = b""
+_responses = None
 _tracks = None
 _arm_name = ""
 _action_id = ""
@@ -56,7 +56,7 @@ def status() -> str:
 
 
 def close():
-    global _process, _buffer, _tracks, _arm_name, _action_id
+    global _process, _responses, _tracks, _arm_name, _action_id
     if _process is not None:
         _process.terminate()
         try:
@@ -68,13 +68,20 @@ def close():
             if pipe is not None:
                 pipe.close()
     _process = None
-    _buffer = b""
+    _responses = None
     _tracks = None
     _arm_name = _action_id = ""
 
 
+def _read_lines(pipe, responses):
+    # Anonymous subprocess pipes are not selectable sockets on Windows.
+    for line in pipe:
+        responses.put(line)
+    responses.put(None)
+
+
 def _evaluate(request):
-    global _process, _buffer
+    global _process, _responses
     if _process is None or _process.poll() is not None:
         node = shutil.which("node") or next((str(path) for path in (
             Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node"))
@@ -84,22 +91,20 @@ def _evaluate(request):
         _process = subprocess.Popen(
             [node, str(Path(__file__).with_name("molang_worker.cjs"))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            bufsize=0)
-        _buffer = b""
+            bufsize=-1)
+        _responses = Queue()
+        Thread(target=_read_lines, args=(_process.stdout, _responses), daemon=True).start()
     assert _process.stdin is not None and _process.stdout is not None
     _process.stdin.write(json.dumps(request, ensure_ascii=False).encode() + b"\n")
-    fd = _process.stdout.fileno()
-    while b"\n" not in _buffer:
-        readable, _, _ = select.select([fd], [], [], 0.25)
-        if not readable:
-            close()
-            raise RuntimeError("Molang 求值超时")
-        data = os.read(fd, 65536)
-        if not data:
-            close()
-            raise RuntimeError("Molang 求值进程已退出")
-        _buffer += data
-    line, _buffer = _buffer.split(b"\n", 1)
+    _process.stdin.flush()
+    try:
+        line = _responses.get(timeout=0.5)
+    except Empty:
+        close()
+        raise RuntimeError("Molang 求值超时") from None
+    if line is None:
+        close()
+        raise RuntimeError("Molang 求值进程已退出")
     result = json.loads(line)
     if not result.get("ok"):
         raise RuntimeError(result.get("error") or "表达式求值失败")

@@ -87,6 +87,7 @@ class Applier {
   // （2026-09-06 用户实测「移动 cube 导致 UV 变化」根因）。uv/texture
   // 真变了（签名不同）才全量按协议重写（含「缺席面 = disabled」语义）。
   private appliedFaces: WeakMap<Cube, string | null> = new WeakMap();
+  private assignedTextures = new WeakMap<object, string>();
   // 当前 scene 的持久化绑定(apply 时载入,findXById 正向反查用,限定当前 scene)
   private idMap: IdMap = { cubes: {}, meshes: {}, bones: {}, anims: {} };
   // localStorage 全表合并缓存(惰性)。getXxx 反查用:拉取序列化路径不经 apply,
@@ -1098,6 +1099,9 @@ class Applier {
       if (g) {
         // remove(false)：不连带删除 children（cube 可能还在 payload 里重挂
         // 到其他 bone/根；连带删掉后 updateCube 需重建，浪费且易丢失）
+        for (const child of [...g.children]) {
+          if (child.type === 'locator') child.remove();
+        }
         g.remove(false);
         this.boneIds.delete(g);
         uuidBones.delete(g.uuid);
@@ -1156,6 +1160,22 @@ class Applier {
           mutated++;
         }
         dbg(`[BL→BB] 复用 bone ${b.name}(${b.id}) pivot=${fmt(b.pivot)} rot=${fmt(b.rotation)} parent=${b.parent ?? 'root'}`);
+      }
+      if (b.locators && typeof Locator !== 'undefined') {
+        const previous = new Map(g.children.filter(n => n.type === 'locator').map(n => [n.uuid, n as Locator]));
+        for (const loc of b.locators) {
+          const props = {name: loc.name, position: [...loc.position], from: loc.position,
+            rotation: [...loc.rotation], ignore_inherited_scale: !!loc.ignore_inherited_scale};
+          const existing = previous.get(loc.id);
+          if (existing) {
+            existing.extend(props);
+            previous.delete(loc.id);
+          } else {
+            new Locator(props, loc.id).addTo(g).init();
+          }
+        }
+        for (const stale of previous.values()) stale.remove();
+        if (b.locators.length || previous.size) mutated++;
       }
       this.boneNodes[b.id] = g;
       this.boneIds.set(g, b.id);
@@ -1539,12 +1559,14 @@ class Applier {
       const faceTex = data.texture
         ? textures.find((t) => t.name === data.texture)
         : tex;
-      // 纹理只指派给**原本没有**贴图的面（或 payload 显式带面级 texture）：
-      // 若面此前被禁用（texture === null）且无匹配贴图，恢复为 false（未分配但可见），
-      // 避免重新启用后仍因 texture===null 被 updateFaces 剔除。
-      const texturePatch: { texture?: string | false } = faceTex && (data.texture || !face.texture)
+      // Only replace an inherited texture we assigned, never a manual BB override.
+      const previous = this.assignedTextures.get(face);
+      const inherited = previous && previous === face.texture;
+      if (!inherited || data.texture) this.assignedTextures.delete(face);
+      const texturePatch: { texture?: string | false } = faceTex && (data.texture || !face.texture || inherited)
         ? { texture: faceTex.uuid }
         : (face.texture === null ? { texture: false as const } : {});
+      if (!data.texture && texturePatch.texture) this.assignedTextures.set(face, texturePatch.texture);
       face.extend({
         uv: [...data.uv] as [number, number, number, number],
         rotation: data.rotation ?? 0,

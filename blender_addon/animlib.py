@@ -641,7 +641,7 @@ def activate(scene: Any, arm: Any, target: Any, *, apply_scene_state: bool = Tru
     try:
         ad = getattr(arm, "animation_data", None)
         if ad is None:
-            raise AttributeError("no animation_data")
+            ad = arm.animation_data_create()
         if apply_scene_state and hasattr(scene, "blockblend_molang_preview"):
             from . import molang_preview
             molang_preview.prepare_action_switch(scene, arm)
@@ -670,6 +670,8 @@ def activate(scene: Any, arm: Any, target: Any, *, apply_scene_state: bool = Tru
                 scene.frame_end = fe
             except Exception:
                 pass
+    if hasattr(scene, '__setitem__'):
+        scene['blockblend_range_owner'] = anim_id
     if hasattr(scene, "blockblend_molang_preview"):
         from . import molang_preview
         with molang_preview.pause():

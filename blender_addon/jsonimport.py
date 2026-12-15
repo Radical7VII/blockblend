@@ -233,6 +233,7 @@ def _plan_import(geometry: Dict[str, Any], with_armature: bool = True,
         parsed_bones.append({
             "name": str(b.get("name") or "bone"),
             "id": b.get("id"),
+            "mirror": bool(b.get("mirror")),
             "pivot": [float(x) for x in (b.get("pivot") or [0.0, 0.0, 0.0])],
             "rotation": [float(x) for x in (b.get("rotation") or [0.0, 0.0, 0.0])],
             "parent": b.get("parent"),
@@ -256,7 +257,10 @@ def _plan_import(geometry: Dict[str, Any], with_armature: bool = True,
     return {
         "tex_w": tex_w,
         "tex_h": tex_h,
-        "textures": list(textures or []),
+        "textures": list(textures or geo.get("_blockblend_textures") or []),
+        "locators": [(b["name"], b.get("pivot", [0, 0, 0]), name, item)
+                     for b in bones for name, item in b.get("locators", {}).items()
+                     if with_armature],
         "bones": parsed_bones,
         "cubes": cubes,
         "bone_parents": [(b["name"], b["parent"]) for b in parsed_bones
@@ -448,6 +452,7 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
                         "x": expr.get("x"), "y": expr.get("y"),
                         "z": expr.get("z"),
                         "interpolation": k.get("interpolation") or "linear",
+                        **({"post": k["post"]} if "post" in k else {}),
                     }
                 continue
             v = k.get("value")
@@ -500,7 +505,7 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
                 pb.scale = val
             arm.keyframe_insert(
                 data_path=f'pose.bones["{bone_name}"].{path}', frame=frame)
-            interp_by_frame[frame] = _ANIM_INTERP.get(
+            interp_by_frame[float(np.float32(frame))] = _ANIM_INTERP.get(
                 k.get("interpolation"), "LINEAR")
             wrote = True
             # S2：2dp（pre≠post）→ post 侧存 sidecar；fcurve 只存 pre
@@ -599,6 +604,41 @@ _CUBE_FACES = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1),
                (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
 
 
+def create_locator(scene, arm, bone, name, relative=(0, 0, 0), rotation=(0, 0, 0), uid=None, *, obj=None):
+    import bpy
+    import uuid
+    from .serialize_mc import bone_tail_offset
+    if obj is None:
+        obj = bpy.data.objects.new(name, None)
+        scene.collection.objects.link(obj)
+    else:
+        obj.name = name
+    obj["blockblend_locator_name"] = name
+    obj["blockblend_import_name"] = obj.name
+    obj["blockblend_type"] = "locator"
+    obj["blockblend_id"] = uid or str(uuid.uuid4())
+    obj.empty_display_type = 'ARROWS'
+    obj.empty_display_size = 0.15
+    obj.parent = arm
+    obj.parent_type = 'BONE'
+    obj.parent_bone = bone
+    obj.matrix_parent_inverse.identity()
+    x, y, z = _mc_vec(relative)
+    obj.location = (x, y - bone_tail_offset(arm, bone), z)
+    obj.rotation_mode = 'XZY'
+    obj.rotation_euler = _mc_rotation(rotation)
+    return obj
+
+
+def import_locator(scene, arm, bone, pivot, name, raw, obj=None):
+    spec = raw if isinstance(raw, dict) else {"offset": raw}
+    relative = [a-b for a, b in zip(spec["offset"], pivot)]
+    obj = create_locator(scene, arm, bone, name, relative, spec.get("rotation", [0]*3),
+                         spec.get("id"), obj=obj)
+    obj["ignore_inherited_scale"] = bool(spec.get("ignore_inherited_scale"))
+    return obj
+
+
 class GeometryImport:
     """mcblend 式导入的增量执行器：modal 算子分块驱动，防卡死主进程。
 
@@ -623,8 +663,9 @@ class GeometryImport:
     _P_EXIT_EDIT = 7
     _P_KEEP_TRANSFORM = 8
     _P_CORRECT = 9
-    _P_ANIMATIONS = 10
-    _P_FINISH = 11
+    _P_LOCATORS = 10
+    _P_ANIMATIONS = 11
+    _P_FINISH = 12
 
     def __init__(self, scene: Any, geometry: Dict[str, Any],
                  with_armature: bool = True,
@@ -660,7 +701,7 @@ class GeometryImport:
         self.total_units = sum(len(plan[k]) for k in (
             "textures", "bones", "cubes", "bone_parents", "cube_parents",
             "bone_rotations", "cube_rotations", "edit_bones",
-            "edit_parents", "keep_transform"))
+            "edit_parents", "keep_transform", "locators"))
         self.total_units += sum(max(1, len(a.get("bones") or {}))
                                 for a in self.animations)
         # 构建产物
@@ -671,7 +712,6 @@ class GeometryImport:
         self._arm_data: Any = None
         self._created: List[Any] = []
         self._uv_converter: Any = None
-        self._mathutils: Any = None
         self._apply_texture: Any = None
         self._flip_rotation: Any = None
         self._flip_origin: Any = None
@@ -750,6 +790,7 @@ class GeometryImport:
         """推进到下一阶段并做阶段入口动作（不消耗预算）。"""
         self._phase += 1
         self._idx = 0
+        self._items = []  # An empty phase must not replay the preceding work list.
         p = self._phase
         bpy = self._bpy
         plan = self.plan
@@ -771,8 +812,6 @@ class GeometryImport:
                 for i, bname in plan["cube_parents"]]
             self._items = items
         elif p == self._P_ROT:
-            import mathutils
-            self._mathutils = mathutils
             rot_of = {b["name"]: b["rotation"] for b in plan["bones"]}
             items = [(self.bone_objs[bname], rot_of[bname])
                      for bname in plan["bone_rotations"]]
@@ -790,6 +829,7 @@ class GeometryImport:
             self._arm_data = arm_data
             self.armature = arm_obj
             arm_obj["blockblend_bb_bones"] = dict(self.bb_bones)
+            arm_obj["blockblend_texture_size"] = [self.tex_w, self.tex_h]
             # F2.6（2026-08-23）：角点原点工程（centered_grid=false）坐标已
             # X/Z −8 居中，记录到 armature——serialize_mc 反推时对称 +8 回
             # BB 内部，否则拉取后推回整体偏移 8px 持续往返。缺失 = 居中
@@ -821,6 +861,8 @@ class GeometryImport:
             bpy.context.view_layer.update()
             self._items = [(self.cube_objs[i][0], bname)
                            for i, bname in plan["cube_parents"]]
+        elif p == self._P_LOCATORS:
+            self._items = plan["locators"]
         elif p == self._P_ANIMATIONS:
             if not self.with_armature or not self.animations:
                 return  # 空阶段：_step_phase 返回 0，继续推进
@@ -868,8 +910,9 @@ class GeometryImport:
             child.matrix_parent_inverse = parent.matrix_world.inverted()
         elif p == self._P_ROT:
             obj, rot = item
-            obj.rotation_euler.rotate(
-                self._mathutils.Euler(_mc_rotation(rot), 'XZY'))
+            # These are new objects. Keep the signed Euler branch (+180 vs -180).
+            obj.rotation_mode = 'XZY'
+            obj.rotation_euler = _mc_rotation(rot)
         elif p == self._P_EDIT_BONES:
             name, empty = item
             nb = self._arm_data.edit_bones.new(name)
@@ -893,6 +936,10 @@ class GeometryImport:
             obj.parent_bone = bname
             obj.parent_type = 'BONE'
             obj.matrix_parent_inverse = parent_inverse
+        elif p == self._P_LOCATORS:
+            bone, pivot, name, raw = item
+            obj = import_locator(self.scene, self.armature, bone, pivot, name, raw)
+            self._created.append(obj)
         elif p == self._P_ANIMATIONS:
             anim, bone_id = item
             if bone_id is None:
@@ -1103,6 +1150,7 @@ class GeometryImport:
         self.bb_bones[name] = {
             "id": b.get("id"),
             "visibility": b["visibility"],
+            "mirror": b["mirror"],
             "pivot": list(b["pivot"]),
             "rotation": self._flip_rotation(b["rotation"]),
         }
@@ -1141,7 +1189,11 @@ class GeometryImport:
                     cube_tw, cube_th = tw, th
             except (TypeError, ValueError):
                 pass
-        use_bb_uv = (self.uv_space == "blockbench")
+        box_uv = list(uv) if isinstance(uv, (list, tuple)) else None
+        use_bb_uv = self.uv_space == "blockbench" or uv is not None
+        if box_uv is not None or (self.uv_space != "blockbench" and uv):
+            from .bedrock_uv import face_data
+            uv = face_data(uv, size, mirror)
         size_sign = tuple(-1 if float(s) < 0.0 else 1 for s in size)
         cp = None
         if existing and c.get("_blockblend_faces") is None:
@@ -1203,6 +1255,7 @@ class GeometryImport:
             # 保留 Minecraft mirror 语义，正向 UV 反推时需要与导入时使用
             # 同一套循环序；不把它烘焙丢失。
             "mirror": mirror,
+            "box_uv": box_uv,
             "uv": bb_uv,
             "texture_size": c.get("_blockblend_texture_size") or ([self.tex_w, self.tex_h] if bb_uv else None),
             "uv_faces": c.get("_blockblend_faces"),

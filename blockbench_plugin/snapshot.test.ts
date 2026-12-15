@@ -182,6 +182,25 @@ function reset() {
   applier.animIds.clear();
 }
 
+test('bone snapshots and incremental fingerprints include locator transforms', () => {
+  reset();
+  const marker = Object.assign(new MockLocator({name: 'tip'}), {
+    position: [1, 2, 3], rotation: [0, 15, 0], ignore_inherited_scale: true,
+  });
+  const bone = new MockGroup({children: [marker]});
+  Outliner.root = [bone];
+  const before = objectFingerprints();
+  const result = serializeProject();
+  assert.ok(result.ok);
+  assert.deepEqual(result.payload.bones[1].locators, [{
+    id: marker.uuid, name: 'tip', position: [1, 2, 3], rotation: [0, 15, 0],
+    ignore_inherited_scale: true,
+  }]);
+  marker.position[0] = 9;
+  const key = `b:${bone.uuid}`;
+  assert.notEqual(objectFingerprints().get(key), before.get(key));
+});
+
 test('根 cube 直接挂 bb_root,scene_id 取工程名', () => {
   reset();
   Outliner.root = [

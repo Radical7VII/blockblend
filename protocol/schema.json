@@ -77,6 +77,20 @@
           "name": { "type": "string" },
           "parent": { "type": ["string", "null"] },
           "pivot": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "locators": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "name", "position", "rotation"],
+              "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                "ignore_inherited_scale": { "type": "boolean" }
+              }
+            }
+          },
           "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
         }
       }

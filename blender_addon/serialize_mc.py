@@ -60,7 +60,7 @@ def _sync_bone_identity(arm, stored):
     """Persist identity on bones so rename/duplicate/add keeps valid references."""
     if not hasattr(arm, "__setitem__"):
         return stored  # read-only/offline fixtures
-    by_id = {v.get("id"): v for v in stored.values() if isinstance(v, dict)}
+    by_id = {v['id']: v for v in stored.values() if isinstance(v, dict) and v.get('id')}
     result, seen = {}, set()
     for b in _bones_of(arm):
         bid = b.get("blockblend_id")
@@ -1041,6 +1041,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         e = meta.get(id(action))
         if e is None:
             return (None, None)
+        if action is active and _al._g(scene, 'blockblend_range_owner') == e['id']:
+            return scene.frame_start, scene.frame_end
         fs, fe = e.get("frame_start"), e.get("frame_end")
         if fs is None and fe is None:
             try:
@@ -1111,7 +1113,12 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         dependency_jumps.update(anim_bake.constant_boundaries(curves))
         if strips and not getattr(cand, "use_frame_range", False) and _cand_frames(cand)[1] is None:
             end = max(end, max(float(strip.frame_end) for strip in strips))
-        length = round(animation_length(end, fps), 4)
+        seconds = _al._g(cand, 'blockblend_length')
+        if (seconds is not None and not getattr(cand, 'use_frame_range', False)
+                and end == 1 + round(seconds * fps)):
+            length = seconds
+        else:
+            length = round(animation_length(end, fps), 4)
         loop_end = end if loop == "loop" else None
         dependency_frames = layer_frames | {
             f for fc in curves for f, _, _ in anim_bake.key_points(fc)
@@ -1260,6 +1267,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                         "interpolation": rec.get("interpolation") or "linear",
                         "expr": {"x": rec.get("x"), "y": rec.get("y"),
                                  "z": rec.get("z")},
+                        **({"post": rec["post"]} if "post" in rec else {}),
                     })
                 kfs.sort(key=lambda kf: kf["time"])
                 chans[chan] = kfs
@@ -1392,6 +1400,8 @@ def _apply_rig_transform(payload, arm, centered_grid):
         if bone['id'] == BB_ROOT:
             continue
         bone['pivot'] = point(bone['pivot'])
+        for loc in bone.get('locators', ()):
+            loc['position'] = point(loc['position'])
         if bone.get('parent') in (None, BB_ROOT):
             bone['parent'] = rid
     for cube in payload['cubes']:
@@ -1399,6 +1409,8 @@ def _apply_rig_transform(payload, arm, centered_grid):
         cube['origin'] = point(cube['origin'])
         cube['size'] = [v*factor for v in cube['size']]
         cube['inflate'] *= factor
+        if factor != 1:
+            cube.pop('box_uv', None)
         if cube.get('bone') in (None, BB_ROOT):
             cube['bone'] = rid
     for mesh in payload.get('meshes', []):
@@ -1446,6 +1458,17 @@ def _select_armature(scene: Any, objects: Any, armatures: List[Any],
     if active in armatures:
         return active
     return armatures[0]
+
+
+def texture_image(mesh):
+    mats = getattr(mesh, 'materials', None)
+    tree = getattr(mats[0], 'node_tree', None) if mats else None
+    for node in getattr(tree, 'nodes', ()):
+        image = getattr(node, 'image', None)
+        if image is not None:
+            return image
+    return None
+
 
 
 def _mc_texture_size(obj: Any, stored: Any = None, stored_tex: Any = None):
@@ -1845,7 +1868,8 @@ def _root_relative_transform(o: Any, arm: Any, centered_grid: bool,
 def serialize_mc_scene(scene: Any, scale: float = 16.0,
                        anim_dirty: bool = True,
                        return_ignored: bool = False,
-                       time_mode: Any = None, *, arm: Any = None) -> Any:
+                       time_mode: Any = None, *, arm: Any = None,
+                       include_animations: bool = True, standalone: bool = False) -> Any:
     """mcblend 场景 → SyncPayload（从 Blender 当前状态反推 BB 值）。
 
     scene 兼容 dict 形式（{"objects": [...], "name": ...}，离线测试用）。
@@ -1865,7 +1889,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
     if arm is None:
         arm = _select_armature(scene, objects, armatures, managed)
     stored_bones = _as_dict(arm.get("blockblend_bb_bones")) or {}
-    if managed:
+    if managed or standalone:
         stored_bones = _sync_bone_identity(arm, stored_bones)
         _dedupe_cube_identity(objects, arm)
     # F2.6（2026-08-23）：角点原点工程（Java）标记——jsonimport 建 armature
@@ -1895,10 +1919,34 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
             "rotation": list(rest_rot[b.name]),
             "visibility": not getattr(b, "hide", False),
         })
+        if standalone and sv.get('mirror'):
+            bones[-1]['mirror'] = True
+        if sv.get('has_locators'):
+            bones[-1]['locators'] = []
 
     cubes: List[Dict[str, Any]] = []
     meshes: List[Dict[str, Any]] = []
+    by_name = {b['name']: b for b in bones}
+    loc_ids = set()
     for o in objects:
+        if (getattr(o, 'type', None) == 'EMPTY' and getattr(o, 'parent', None) == arm
+                and o.get('blockblend_type') == 'locator' and o.parent_bone in by_name):
+            bone = by_name[o.parent_bone]
+            if 'locators' not in bone:
+                arm['blockblend_bb_bones'][o.parent_bone]['has_locators'] = True
+                bone['locators'] = []
+            uid = o.get('blockblend_id')
+            if not uid or uid in loc_ids:
+                uid = str(uuid.uuid4())
+                o['blockblend_id'] = uid
+            loc_ids.add(uid)
+            pos, rotation, _ = _bone_relative_transform(
+                o, arm, o.parent_bone, rest_pivot, centered_grid, [0, 0, 0])
+            name = (o['blockblend_locator_name'] if o.get('blockblend_import_name') == o.name
+                    else o.name)
+            bone['locators'].append(dict(id=uid, name=name, position=pos, rotation=rotation,
+                ignore_inherited_scale=bool(o.get('ignore_inherited_scale'))))
+            continue
         if getattr(o, "type", None) != 'MESH':
             continue
         parent_obj = getattr(o, "parent", arm)
@@ -2034,6 +2082,10 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
                     cube_tex = str(mname)
         except Exception:
             pass
+        if standalone:
+            image = texture_image(data)
+            if image is not None:
+                cube_tex = image.name
         cubes.append({
             "id": sv.get("id") or _stable_id(o.name, "c"),
             "name": o.name,
@@ -2049,13 +2101,20 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
             "texture_size": _mc_texture_size(o, sv.get("texture_size"), stored_tex=sv.get("texture")) or sv.get("texture_size"),
             "visibility": _cube_visible(o),
         })
+        if standalone and sv.get('box_uv') is not None:
+            from .bedrock_uv import faces, matches
+            box = sv['box_uv']
+            if matches(uv, faces(box, size, sv.get('mirror'))):
+                cubes[-1]['box_uv'] = box
 
     # 动画（阶段 3）：pose bone 通道 → keyframe delta（F3，2026-08-23）
     from . import molang_preview
-    with molang_preview.pause(), molang_preview.authored_pose(scene, arm):
-        animations, ignored_mesh = _serialize_pose_animations(
-            scene, arm, scale, anim_dirty,
-            bone_id_by_name, rest_rot, rest_pivot_local, centered_grid)
+    animations, ignored_mesh = [], 0
+    if include_animations:
+        with molang_preview.pause(), molang_preview.authored_pose(scene, arm):
+            animations, ignored_mesh = _serialize_pose_animations(
+                scene, arm, scale, anim_dirty,
+                bone_id_by_name, rest_rot, rest_pivot_local, centered_grid)
 
     payload = {
         "protocol": "blockblend", "version": 3, "source": "blender",

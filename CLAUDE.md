@@ -10,7 +10,11 @@ Blender 与 Blockbench 在编辑确认后双向增量同步模型与动画。Ble
 
 嵌套骨骼 pivot 沿父链还原未旋转模型坐标；cube pivot 结合 rest pivot 和 parent inverse。父骨骼变更时增量必须包含受影响后代。导入骨骼有稳定 `blockblend_id`；重命名保留、复制分配新 ID。整副骨架变换使用合成父组和统一缩放烘焙，非均匀/负缩放明确报错。非 XZY cube 从 matrix_basis 转换，不读旧旋转兜底。动画采样保留子帧、action slot 和姿势；非零 rest 动画导入先消除 rest 旋转；Bezier/四元数/多圈 Euler 按帧采样，不能当作无损 Bezier 曲线互转。
 
-面板主流程（2026-09-12）：无模型时「导入模型与动画」一次载入；有模型时显示自动同步状态和单个暂停/开始按钮。动画区不再重复展示导入入口；仅导入动画、完整推送、另导入模型及文件/网格工具放在默认折叠的 `BlockBlendMorePanel`。另导入保持新增对象语义，不能称为刷新/替换。
+N 面板主流程是离线导入模型、追加 Action、原生建模与挂点、文件直出和按骨架记忆路径重导。连接、冲突修复、双向预览和手动推拉都在默认折叠的 BlockBlendMorePanel；「另导入」保持新增对象语义。版本号和偏好设置沿用 v0.2.0。
+
+**独立直出**：无需 Blockbench 或 watcher。asset_io 与 tools/blockblend_cli.py 共用文件入口，命令 import-geo、import-anim、export-geo、export-anim、export-bbmodel、export-png、roundtrip-check 见 README。导出前独立刷新编辑缓存；复用 serialize_mc 的父链、实际骨尾、精确面 UV 和 anim_bake 智能烘焙，文件边界只转换一次坐标。未编辑的盒式 UV 保留偏移，负尺寸与旋转面沿用 BB 角点约定。动画追加不能按文件差集清库；分组来自 Action 的 export_group，数值模式保留静态轨和三态循环，--keep-molang 保留表达式与 sidecar。
+
+**挂点**：骨骼下 blockblend_type=locator 的 Empty。协议沿用单端口，locators 随所属 bone 参与增量指纹和 model_changed 原地回放；缺字段保留、空数组清除。
 
 ## 硬边界（违反就是 bug）
 

@@ -51,10 +51,18 @@ class _ChunkedImportMixin:
             area.header_text_set(header_text)
         return {'RUNNING_MODAL'}
 
-    def _start_fetch_thread(self, target):
-        """后台线程执行纯 IO 准备（网络/文件解析）；结果存 _fetch_result。"""
-        self._fetch_result = None
-        self._fetch_thread = threading.Thread(target=target, daemon=True)
+    def _start_fetch_thread(self, target, *args):
+        """The worker owns plain data only, even if ESC releases the operator."""
+        from queue import SimpleQueue
+        results = self._fetch_result = SimpleQueue()
+
+        def fetch():
+            try:
+                results.put(target(*args))
+            except (OSError, ValueError, AttributeError, IndexError, KeyError, TypeError) as exc:
+                results.put((None, str(exc)))
+
+        self._fetch_thread = threading.Thread(target=fetch, daemon=True)
         self._fetch_thread.start()
 
     # ── modal 回调（子类 _start_job 负责建 job）───────────────
@@ -68,6 +76,8 @@ class _ChunkedImportMixin:
         if self._job is None:
             if self._failed:
                 return {'CANCELLED'}
+            if self._fetch_result.empty():
+                return {'RUNNING_MODAL'}
             self._start_job(context)
             if self._job is None:
                 return {'CANCELLED'} if self._failed else {'RUNNING_MODAL'}
@@ -212,6 +222,10 @@ def _managed_model_objects(scene, arm):
         return []
     out = [arm]
     for obj in list(getattr(scene, "objects", ()) or ()):
+        if (getattr(obj, 'type', None) == 'EMPTY' and getattr(obj, 'parent', None) is arm
+                and obj.get('blockblend_type') == 'locator'):
+            out.append(obj)
+            continue
         if obj is arm or getattr(obj, "type", None) != 'MESH':
             continue
         if getattr(obj, "parent", None) is arm and (
@@ -357,18 +371,81 @@ class BlockBlendPanel(bpy.types.Panel):
         scene = context.scene
 
         arm = _mcblend_arm(scene)
+        layout.operator("blockblend.import_json", text="导入 .geo.json / .bbmodel", icon='IMPORT')
         if arm is None:
-            layout.label(text="先在 Blockbench 打开模型")
-            col = layout.column(align=True)
-            col.scale_y = 1.4
-            col.operator("blockblend.pull", text="导入模型与动画", icon='IMPORT')
-            layout.label(text="导入后，确认编辑即可自动同步", icon='INFO')
-            if scene.blockblend_last_error:
-                box = layout.box()
-                box.alert = True
-                _draw_wrapped_labels(box, scene.blockblend_last_error)
+            layout.label(text="导入模型后可追加动作或创建方块", icon='INFO')
             return
 
+        layout.label(text=f"模型：{arm.name}", icon='ARMATURE_DATA')
+        managed = [o for o in (getattr(scene, "objects", ()) or ())
+                   if getattr(o, "type", None) == 'ARMATURE'
+                   and o.get("blockblend_bb_bones") is not None]
+        if len(managed) > 1 and hasattr(scene, "blockblend_active_armature"):
+            layout.prop(scene, "blockblend_active_armature", text="活动模型")
+        from . import animlib
+        entry, action = animlib.current(arm)
+        summary = (f"{action.name} · {_LOOP_TEXTS[(entry or {}).get('loop', 'once')]}"
+                   if action is not None else "无活动动画")
+        layout.label(text=f"{summary} · 在动作编辑器编辑", icon='ACTION')
+        layout.operator("blockblend.import_animation", text="导入 .animation.json", icon='IMPORT')
+        row = layout.row(align=True)
+        row.operator("blockblend.anim_new", text="新建动作", icon='ADD')
+        if action is not None:
+            row.operator("blockblend.anim_dup", text="复制动作", icon='DUPLICATE')
+            layout.prop(action, "blockblend_export_group")
+            if action.use_frame_range:
+                layout.prop(action, "frame_end", text="动作结束帧")
+            else:
+                layout.prop(scene, "frame_end", text="场景结束帧")
+
+        obj = getattr(context, "object", None)
+        meta = _cube_metadata(obj)
+        if meta is not None and meta.get("type") != "mesh":
+            layout.prop(obj, "blockblend_cube_inflate")
+
+        row = layout.row(align=True)
+        row.operator("blockblend.add_cube", icon='MESH_CUBE')
+        row.operator("blockblend.mirror_selected", icon='MOD_MIRROR')
+        row = layout.row(align=True)
+        row.operator("blockblend.snap_grid", text="吸附像素网格", icon='SNAP_GRID')
+        row.operator("blockblend.add_locator", text="新建挂点", icon='EMPTY_AXIS')
+        box = layout.box()
+        box.label(text="导出", icon='EXPORT')
+        box.prop(scene, "blockblend_identifier", placeholder=f"geometry.{arm.name}")
+        box.prop(scene, "blockblend_manual_bounds")
+        if scene.blockblend_manual_bounds:
+            box.prop(scene, "blockblend_bounds")
+            box.prop(scene, "blockblend_offset")
+        box.prop(scene, "blockblend_numeric")
+        if not scene.blockblend_numeric:
+            box.label(text="保留 Molang Sidecar")
+        for kind, label in _EXPORT_KINDS:
+            row = box.row(align=True)
+            row.operator("blockblend.export_asset", text=label).kind = kind
+            if arm.get("blockblend_path_" + kind):
+                op = row.operator("blockblend.export_asset", text="", icon='FILE_REFRESH')
+                op.kind, op.repeat_last = kind, True
+        box.operator("blockblend.export_geometry", text="导出基岩版 Poly Mesh", icon='EXPORT')
+
+
+class BlockBlendMorePanel(bpy.types.Panel):
+    bl_label = "Blockbench 实时对比预览（可选）"
+    bl_idname = "VIEW3D_PT_blockblend_more"
+    bl_parent_id = "VIEW3D_PT_blockblend"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "BlockBlend"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        arm = _mcblend_arm(scene)
+        if arm is None:
+            layout.operator("blockblend.pull", text="导入模型与动画", icon='IMPORT')
+            if scene.blockblend_last_error:
+                _draw_wrapped_labels(layout, scene.blockblend_last_error)
+            return
         diag = {}
         try:
             from . import watcher
@@ -403,12 +480,6 @@ class BlockBlendPanel(bpy.types.Panel):
 
         layout.prop(scene, "blockblend_sync_camera")
 
-        layout.label(text=f"模型：{arm.name}", icon='ARMATURE_DATA')
-        managed = [o for o in (getattr(scene, "objects", ()) or ())
-                   if getattr(o, "type", None) == 'ARMATURE'
-                   and o.get("blockblend_bb_bones") is not None]
-        if len(managed) > 1 and hasattr(scene, "blockblend_active_armature"):
-            layout.prop(scene, "blockblend_active_armature", text="活动模型")
 
         # 紧凑生产诊断行：绑定工程名/ID、最后确认 revision 与待发送对象数
         proj_name = diag.get("project_name") or ""
@@ -454,54 +525,20 @@ class BlockBlendPanel(bpy.types.Panel):
         if scene.blockblend_anim_warning:
             layout.label(text=scene.blockblend_anim_warning, icon='INFO')
 
-        from . import animlib
-        entry, action = animlib.current(arm)
-        summary = (f"{action.name} · {_LOOP_TEXTS[(entry or {}).get('loop', 'once')]}"
-                   if action is not None else "无活动动画")
-        layout.label(text=f"{summary} · 在动作编辑器编辑", icon='ACTION')
-
-        obj = getattr(context, "object", None)
-        meta = _cube_metadata(obj)
-        if meta is not None and meta.get("type") != "mesh":
-            layout.prop(obj, "blockblend_cube_inflate")
-
-        row = layout.row(align=True)
-        row.operator("blockblend.add_cube", icon='MESH_CUBE')
-        row.operator("blockblend.mirror_selected", icon='MOD_MIRROR')
-
-
-class BlockBlendMorePanel(bpy.types.Panel):
-    bl_label = "更多操作"
-    bl_idname = "VIEW3D_PT_blockblend_more"
-    bl_parent_id = "VIEW3D_PT_blockblend"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "BlockBlend"
-    bl_options = {'DEFAULT_CLOSED'}
-
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        has_model = _mcblend_arm(scene) is not None
-        if has_model:
-            box = layout.box()
-            box.label(text="手动对齐", icon='FILE_REFRESH')
-            box.operator("blockblend.push", text="完整推送到 Blockbench", icon='EXPORT')
-            box.operator("blockblend.anim_import", text="仅从 Blockbench 导入动画", icon='IMPORT')
-            box.label(text="同一动画会更新本地内容", icon='INFO')
-            box = layout.box()
-            replace = bool(getattr(scene, "blockblend_replace_on_pull", False))
-            box.operator("blockblend.pull",
-                         text="拉取并替换当前模型" if replace else "另导入一套模型与动画",
-                         icon='IMPORT')
-            box.label(
-                text="导入成功后将替换当前活动模型" if replace else "会新增对象，不替换当前模型",
-                icon='INFO',
-            )
-        layout.operator("blockblend.import_json", text="从文件导入模型", icon='FILE_FOLDER')
-        if has_model:
-            layout.operator("blockblend.export_geometry", text="导出基岩版 Poly Mesh", icon='EXPORT')
-            layout.operator("blockblend.snap_grid", text="吸附像素网格", icon='SNAP_GRID')
+        box = layout.box()
+        box.label(text="手动对齐", icon='FILE_REFRESH')
+        box.operator("blockblend.push", text="完整推送到 Blockbench", icon='EXPORT')
+        box.operator("blockblend.anim_import", text="仅从 Blockbench 导入动画", icon='IMPORT')
+        box.label(text="同一动画会更新本地内容", icon='INFO')
+        box = layout.box()
+        replace = bool(getattr(scene, "blockblend_replace_on_pull", False))
+        box.operator("blockblend.pull",
+                     text="拉取并替换当前模型" if replace else "另导入一套模型与动画",
+                     icon='IMPORT')
+        box.label(
+            text="导入成功后将替换当前活动模型" if replace else "会新增对象，不替换当前模型",
+            icon='INFO',
+        )
 
 
 class BlockBlendStartOperator(bpy.types.Operator):
@@ -575,19 +612,12 @@ class BlockBlendPullOperator(_ChunkedImportMixin, bpy.types.Operator):
         self._payload = None
         self._staged_old_model = None
         # 网络 + JSON 解析在后台线程（纯 IO，不碰 bpy）；导入分块在主线程
-        self._start_fetch_thread(self._fetch)
+        from .client import SyncClient
+        self._start_fetch_thread(SyncClient.shared(self._port).get_snapshot)
         return self._start_modal(context, "BlockBlend: 拉取快照…（ESC 取消）")
 
-    def _fetch(self):
-        from .client import SyncClient
-        client = SyncClient.shared(self._port)
-        payload, error = client.get_snapshot()
-        self._fetch_result = (payload, error)
-
     def _start_job(self, context):
-        if self._fetch_result is None:
-            return  # 仍在拉取
-        payload, error = self._fetch_result
+        payload, error = self._fetch_result.get()
         if payload is None:
             self._fail(context, f"拉取失败: {error}", status="未连接")
             return
@@ -683,12 +713,12 @@ class BlockBlendImportJsonOperator(_ChunkedImportMixin, bpy.types.Operator):
     bl_description = ("从 .bbmodel / Bedrock geometry json 导入模型到 Blender"
                       "（离线纯导入，不开启实时同步；跟 mcblend 一致：keep-transform"
                       " + armature 骨骼）。modal 分块导入：UI 不卡死，ESC 取消。"
-                      "入口：File > Import > BlockBlend（2026-08-23 起，不再在"
-                      " N 面板）")
+                      "入口：File > Import > BlockBlend 或 N 面板")
     # UNDO：modal 算子完成时 Blender 自动推一个撤销步（整个导入一步撤回）
     bl_options = {'REGISTER', 'UNDO'}
 
     filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    texture: bpy.props.StringProperty(name="可选 PNG", subtype='FILE_PATH', options={'SKIP_SAVE'})
     _op_label = "JSON 导入"
 
     def invoke(self, context, event):
@@ -716,18 +746,14 @@ class BlockBlendImportJsonOperator(_ChunkedImportMixin, bpy.types.Operator):
         self._suspended = False
         self._payload = None
         # 文件读取 + JSON 解析在后台线程（纯 IO，不碰 bpy）；导入分块在主线程
-        self._start_fetch_thread(self._load)
+        from .asset_io import load_model
+        path = bpy.path.abspath(self.filepath)
+        texture = bpy.path.abspath(self.texture) if self.texture else None
+        self._start_fetch_thread(lambda: (load_model(path, texture), ""))
         return self._start_modal(context, "BlockBlend: 解析模型文件…（ESC 取消）")
 
-    def _load(self):
-        from .loader import load_geometry_dict
-        geometry, error = load_geometry_dict(self.filepath)
-        self._fetch_result = (geometry, error)
-
     def _start_job(self, context):
-        if self._fetch_result is None:
-            return  # 仍在解析
-        geometry, error = self._fetch_result
+        geometry, error = self._fetch_result.get()
         if geometry is None:
             self._fail(context, f"导入失败: {error}")
             return
@@ -896,7 +922,7 @@ class BlockBlendInflateOperator(bpy.types.Operator):
 def _sync_action_now(action, context):
     """手动推送动画元数据更新（整库由 serialize_mc 序列化，无需临时切 active action）。"""
     from . import watcher
-    if watcher._suspend_depth:
+    if not context.scene.blockblend_enabled or watcher._suspend_depth:
         return
     try:
         watcher.sync_now(manual=True)
@@ -907,6 +933,8 @@ def _sync_action_now(action, context):
 def _notify_anim_active(context):
     """当前动画变了 → 通知 BB 设成当前(Animation.select)。"""
     from . import animlib, watcher
+    if not context.scene.blockblend_enabled:
+        return
     arm = _mcblend_arm(context.scene)
     cur = animlib.current_action(arm) if arm else None
     if cur is None:
@@ -937,7 +965,7 @@ def _anim_registry(arm) -> list:
 def _sync_now_guarded(context):
     """非当前场景的手动推（删除动画后让增量 diff 产出 deleted）。"""
     from . import watcher
-    if watcher._suspend_depth:
+    if not context.scene.blockblend_enabled or watcher._suspend_depth:
         return
     try:
         watcher.sync_now(manual=True)
@@ -1048,6 +1076,7 @@ def _draw_action_panel(layout, context):
                      ("anim_delete", 'TRASH')):
         row.operator(f"blockblend.{op}", text="", icon=icon).anim_id = entry["id"]
     layout.prop(scene, "blockblend_anim_loop", expand=True)
+    layout.prop(action, "blockblend_export_group")
     layout.prop(action, "use_frame_range", text="手动动作范围")
     if action.use_frame_range:
         row = layout.row(align=True)
@@ -1149,9 +1178,9 @@ class BlockBlendAnimNewOperator(bpy.types.Operator):
         from . import watcher
         if hasattr(watcher, "note_action_activated"):
             watcher.note_action_activated(context.scene, arm)
-        if not watcher._suspend_depth:
+        if context.scene.blockblend_enabled and not watcher._suspend_depth:
             watcher.sync_now(manual=True, post_anim_active=str(e["id"]))
-        self.report({'INFO'}, f"新建动画: {e['name']}（已设为当前并推 BB）")
+        self.report({'INFO'}, f"新建动画: {e['name']}")
         return {'FINISHED'}
 
 
@@ -1193,9 +1222,9 @@ class BlockBlendAnimDupOperator(bpy.types.Operator):
             return {'CANCELLED'}
         if hasattr(watcher, "note_action_activated"):
             watcher.note_action_activated(context.scene, arm)
-        if not watcher._suspend_depth:
+        if context.scene.blockblend_enabled and not watcher._suspend_depth:
             watcher.sync_now(manual=True, post_anim_active=str(n["id"]))
-        self.report({'INFO'}, f"已复制为: {n['name']}（已推 BB）")
+        self.report({'INFO'}, f"已复制为: {n['name']}")
         return {'FINISHED'}
 
 
@@ -1263,8 +1292,7 @@ class BlockBlendAnimDeleteOperator(bpy.types.Operator):
         # BB 端即删；从未同步过的 no-op）。若删的是当前编辑，remove 已摘除，
         # 序列化不含它 → 同样进 deleted。
         _sync_now_guarded(context)
-        self.report({'INFO'}, f"已删除动画: {name or self.anim_id}"
-                              "（已推 BB 同步删除）")
+        self.report({'INFO'}, f"已删除动画: {name or self.anim_id}")
         return {'FINISHED'}
 
 
@@ -1518,10 +1546,138 @@ class BlockBlendMirrorSelectedOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class BlockBlendImportAnimation(_ChunkedImportMixin, bpy.types.Operator):
+    bl_idname = "blockblend.import_animation"
+    bl_label = "BlockBlend Bedrock Animation (.animation.json)"
+    bl_options = {'REGISTER', 'UNDO'}
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    _op_label = "动画导入"
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        from . import watcher
+        self._arm = _mcblend_arm(context.scene)
+        if self._arm is None:
+            self.report({'ERROR'}, "请先选择骨架")
+            return {'CANCELLED'}
+        path = bpy.path.abspath(self.filepath)
+        self._failed, self._job = False, None
+        watcher.suspend()
+        self._suspended = True
+        from .exporter_anim import parse_file
+        self._start_fetch_thread(lambda: (parse_file(path), ""))
+        return self._start_modal(context, "BlockBlend: 解析动画文件…")
+
+    def _start_job(self, context):
+        from .exporter_anim import AnimationImport
+        animations, error = self._fetch_result.get()
+        if animations is None:
+            self._fail(context, f"动画导入失败: {error}")
+            return
+        self._job = AnimationImport(context.scene, self._arm, animations)
+
+    def _finish(self, context):
+        self._cleanup_modal(context, resume=True)
+        if self._job.warnings:
+            self.report({'WARNING'}, self._job.warnings[0])
+        self.report({'INFO'}, f"已导入 {len(self._job.created)} 条动画")
+
+
+class BlockBlendAddLocator(bpy.types.Operator):
+    bl_idname = "blockblend.add_locator"
+    bl_label = "在选中骨骼下新建 Bedrock Locator"
+    bl_options = {'REGISTER', 'UNDO'}
+    name: bpy.props.StringProperty(name="名称", default="locator")
+
+    def execute(self, context):
+        from .jsonimport import create_locator
+        arm = _mcblend_arm(context.scene)
+        if not arm or arm.mode == 'EDIT' or not arm.data.bones.active:
+            self.report({'ERROR'}, "请在姿态模式选中骨骼")
+            return {'CANCELLED'}
+        create_locator(context.scene, arm, arm.data.bones.active.name, self.name)
+        return {'FINISHED'}
+
+
+_EXPORT_KINDS = (('geo', '模型 .geo.json'), ('current', '当前动作 .animation.json'),
+                 ('group', '当前分组 .animation.json'), ('batch', '按分组批量导出'),
+                 ('bbmodel', '完整工程 .bbmodel'), ('png', '贴图 PNG'))
+
+
+class BlockBlendExport(bpy.types.Operator):
+    bl_idname = "blockblend.export_asset"
+    bl_label = "导出 / 按上次路径重新导出"
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    directory: bpy.props.StringProperty(subtype='DIR_PATH')
+    kind: bpy.props.StringProperty(default='geo', options={'HIDDEN'})
+    repeat_last: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    group: bpy.props.StringProperty(name="分组", options={'SKIP_SAVE'})
+
+    def draw(self, context):
+        if self.kind == 'group':
+            self.layout.prop(self, 'group')
+        if self.kind in ('group', 'current', 'batch'):
+            self.layout.prop(context.scene, 'blockblend_numeric')
+
+    def invoke(self, context, event):
+        from . import asset_io, animlib
+        arm = _mcblend_arm(context.scene)
+        if arm is None:
+            self.report({'ERROR'}, "请先选择骨架")
+            return {'CANCELLED'}
+        previous = arm.get("blockblend_path_" + self.kind)
+        if self.repeat_last:
+            return self.execute(context)
+        action = animlib.current_action(arm)
+        if self.kind == 'group':
+            self.group = action.blockblend_export_group if action else 'default'
+        if self.kind in asset_io.SUFFIXES:
+            stem = self.group or (action.name if self.kind == 'current' and action else arm.name)
+            self.filepath = previous or bpy.path.clean_name(stem) + asset_io.SUFFIXES[self.kind]
+        else:
+            self.directory = previous or ""
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        from . import asset_io
+        scene = context.scene
+        arm = _mcblend_arm(scene)
+        if arm is None:
+            self.report({'ERROR'}, "请先选择骨架")
+            return {'CANCELLED'}
+        key = "blockblend_path_" + self.kind
+        suffix = asset_io.SUFFIXES.get(self.kind)
+        path = arm.get(key) if self.repeat_last else (self.filepath if suffix else self.directory)
+        if not path:
+            self.report({'ERROR'}, "请选择导出路径")
+            return {'CANCELLED'}
+        if suffix and not path.lower().endswith(suffix):
+            path += suffix
+        bounds = (*scene.blockblend_bounds, scene.blockblend_offset) if scene.blockblend_manual_bounds else None
+        try:
+            files = asset_io.export(scene, arm, self.kind, bpy.path.abspath(path),
+                                    group=arm.get("blockblend_last_group") if self.repeat_last else self.group,
+                                    numeric=scene.blockblend_numeric,
+                                    identifier=scene.blockblend_identifier, bounds=bounds)
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            self.report({'ERROR'}, f"导出失败: {exc}")
+            return {'CANCELLED'}
+        arm[key] = path
+        if self.kind == 'group' and not self.repeat_last:
+            arm["blockblend_last_group"] = self.group
+        self.report({'INFO'}, f"已导出 {len(files)} 个文件：{path}")
+        return {'FINISHED'}
+
+
 _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendClearErrorOperator,
             BlockBlendPullOperator, BlockBlendPushOperator,
             BlockBlendImportJsonOperator, BlockBlendExportGeometryOperator,
+            BlockBlendImportAnimation, BlockBlendAddLocator, BlockBlendExport,
             BlockBlendSnapOperator,
             BlockBlendInflateOperator,
             BlockBlendAnimUseOperator, BlockBlendAnimLoopOperator,
@@ -1535,15 +1691,16 @@ _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
 
 
 def menu_func_import(self, context):
-    """File > Import 菜单入口（2026-08-23 起：离线导入不占 N 面板按钮）。
-
-    与面板「同步到 Blender」共用同一构建路径（_ChunkedImportMixin +
-    jsonimport，modal 分块 + 单步撤销），仅入口不同。
-    """
+    """File > Import shares the same operators as the sidebar."""
     self.layout.operator(
         "blockblend.import_json",
         text="BlockBlend (.bbmodel / .json)",
         icon='FILE_FOLDER')
+    self.layout.operator("blockblend.import_animation", icon='ACTION')
+
+
+def menu_func_export(self, context):
+    self.layout.operator("blockblend.export_asset", text="BlockBlend Bedrock Model (.geo.json)").kind = 'geo'
 
 
 def menu_func_add_cube(self, context):
@@ -1553,6 +1710,7 @@ def menu_func_add_cube(self, context):
 
 _UI_CALLBACKS = (
     ("TOPBAR_MT_file_import", menu_func_import),
+    ("TOPBAR_MT_file_export", menu_func_export),
     ("DOPESHEET_HT_header", draw_action_header),
     ("VIEW3D_MT_mesh_add", menu_func_add_cube),
 )

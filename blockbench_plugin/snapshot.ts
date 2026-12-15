@@ -217,6 +217,21 @@ function mapLoop(loop: string): AnimationPayload['loop'] {
   return loop === 'loop' || loop === 'hold' ? loop : 'once';
 }
 
+function locators(group: Group): BonePayload['locators'] {
+  const result: BonePayload['locators'] = [];
+  for (const child of group.children ?? []) {
+    if (child.type !== 'locator') continue;
+    const loc = child as Locator & { position?: number[], from?: number[],
+      origin?: number[], rotation?: number[], ignore_inherited_scale?: boolean };
+    const pos = loc.position ?? loc.from ?? loc.origin;
+    if (!pos) continue;
+    result.push({ id: loc.uuid, name: loc.name, position: [...pos] as [number, number, number],
+      rotation: [...(loc.rotation ?? [0, 0, 0])] as [number, number, number],
+      ignore_inherited_scale: !!loc.ignore_inherited_scale });
+  }
+  return result;
+}
+
 /** 轻量工程指纹（双向同步 v2 变化检测用）：per-object 指纹拼接 hash。
  *  与 serializeIncremental 的 per-object 指纹同一来源（objectFingerprints），
  *  保证「整体指纹变化 ⇔ 至少一个对象指纹变化」一致。
@@ -237,7 +252,7 @@ export function objectFingerprints(): Map<string, string> {
           const g = n as Group;
           const id = applier.getBoneId(g) ?? g.uuid;
           const transform = fnv1a(`${g.origin.join(',')}:${g.rotation.join(',')}:${parentBoneId}`);
-          out.set(`b:${id}`, `${transform}:${fnv1a(`${g.name}:${g.visibility !== false}`)}`);
+          out.set(`b:${id}`, `${transform}:${fnv1a(`${g.name}:${g.visibility !== false}:${JSON.stringify(locators(g))}`)}`);
           if ((g as Group).children?.length) walk((g as Group).children, id);
         } else if (n.type === 'cube') {
           const c = n as Cube;
@@ -508,7 +523,7 @@ function serializeAll(filter?: {
   }
   const cubes: CubePayload[] = [];
 
-  // 递归遍历 outliner:group → bone,cube → mesh;locator/texture_mesh/null_object/mesh 跳过。
+  // Locator changes travel with their owner, including removal of the last child.
   // cube 若有 children 也以同 boneId 递归(防御)。
   // 调试限制：只序列化前 N 个 cube（bones 保留全部，父链完整）。
   // 仅影响本次 payload 内容；接收端配合跳过差集删除（见 applier/importer）。
@@ -525,6 +540,7 @@ function serializeAll(filter?: {
             id,
             name: g.name,
             visibility: g.visibility !== false,
+            locators: locators(g),
             parent: parentBoneId,
             pivot: [...g.origin] as [number, number, number],
             rotation: [...g.rotation] as [number, number, number],

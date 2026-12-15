@@ -213,12 +213,15 @@ def test_panel_is_registered(ui):
 
 
 def test_menu_func_import_adds_operator(ui):
-    """File > Import 菜单回调：只注册 blockblend.import_json 一个项。"""
+    """Both offline import paths are available without a preview session."""
     layout = mock.MagicMock()
     ui.menu_func_import(types.SimpleNamespace(layout=layout), None)
-    layout.operator.assert_called_once_with(
+    layout.operator.assert_any_call(
         "blockblend.import_json", text="BlockBlend (.bbmodel / .json)",
         icon='FILE_FOLDER')
+    layout.operator.assert_any_call("blockblend.import_animation", icon='ACTION')
+    ui.menu_func_export(types.SimpleNamespace(layout=layout), None)
+    assert layout.operator.return_value.kind == 'geo'
 
 
 def test_register_attaches_file_import_menu(ui):
@@ -413,6 +416,7 @@ def test_native_properties_panels_poll_and_draw(ui):
 
 def test_native_ui_callbacks_pair_on_unregister(ui):
     with mock.patch.multiple(ui.bpy.types, create=True,
+                             TOPBAR_MT_file_export=mock.MagicMock(),
                              DOPESHEET_HT_header=mock.MagicMock(),
                              VIEW3D_MT_mesh_add=mock.MagicMock()):
         ui.register()
@@ -448,6 +452,8 @@ def test_pixel_cube_and_mirror_helpers():
 def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
     context, _ = _native_context()
     scene = context.scene
+    scene.blockblend_manual_bounds = False
+    scene.blockblend_numeric = True
     scene.blockblend_enabled = False
     scene.blockblend_last_error = ""
     scene.blockblend_last_sync = ""
@@ -458,6 +464,10 @@ def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
     ui.BlockBlendPanel.draw(types.SimpleNamespace(layout=layout), context)
     layout.template_list.assert_not_called()
     layout.prop.assert_any_call(cube, "blockblend_cube_inflate")
+    layout.operator.assert_any_call("blockblend.import_animation", text="导入 .animation.json", icon='IMPORT')
+    layout.prop.assert_any_call(context.scene.objects[0].animation_data.action, 'blockblend_export_group')
+    assert not any(call.args[1] == 'blockblend_sync_camera' for call in layout.prop.call_args_list)
+    ui.BlockBlendMorePanel.draw(types.SimpleNamespace(layout=layout), context)
     layout.prop.assert_any_call(scene, "blockblend_sync_camera")
     drawn_props = {call.args[1] for call in layout.prop.call_args_list if len(call.args) >= 2}
     for low_freq in (

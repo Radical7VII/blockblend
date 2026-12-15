@@ -246,6 +246,16 @@ def _scene_toggle(name, label, default):
 
 
 def register():
+    bpy.types.Scene.blockblend_identifier = bpy.props.StringProperty(name="标识符")
+    bpy.types.Scene.blockblend_manual_bounds = bpy.props.BoolProperty(name="覆写可见范围")
+    bpy.types.Scene.blockblend_bounds = bpy.props.FloatVectorProperty(
+        name="宽 / 高", size=2, min=0.001, default=(2, 3))
+    bpy.types.Scene.blockblend_offset = bpy.props.FloatVectorProperty(name="中心偏移")
+    bpy.types.Scene.blockblend_numeric = bpy.props.BoolProperty(
+        name="纯数值关键帧（0 Molang）", default=True)
+    bpy.types.Action.blockblend_export_group = bpy.props.StringProperty(
+        name="导出分组", get=lambda a: a.get("export_group", "default"),
+        set=lambda a, v: a.__setitem__("export_group", v.strip() or "default"))
     bpy.types.Object.blockblend_cube_inflate = bpy.props.FloatProperty(
         name="外扩 (px)", soft_min=-16.0, soft_max=16.0,
         get=_get_inflate, set=_set_inflate)
@@ -328,7 +338,10 @@ def register():
 
 
 def unregister():
+    del bpy.types.Action.blockblend_export_group
     for prop in (
+        "blockblend_identifier", "blockblend_manual_bounds", "blockblend_bounds",
+        "blockblend_offset", "blockblend_numeric",
         *(f"blockblend_anim_{field}" for field in _ANIM_MOLANG_PROPS),
         "blockblend_anim_loop", "blockblend_enabled",
         "blockblend_bb_auto_sync", "blockblend_sync_camera",
