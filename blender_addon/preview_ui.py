@@ -9,7 +9,7 @@ from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
                        FloatProperty, IntProperty, StringProperty)
 
 from . import animlib, molang_preview, preview_assets
-from .ui import _mcblend_arm, _panel_arm
+from .ui import BlockBlendSection, _mcblend_arm, _panel_arm
 
 
 class BlockBlendEffectFile(bpy.types.PropertyGroup):
@@ -310,29 +310,9 @@ def draw_controls(layout, context, arm):
         layout.label(text='未提供 ' + item, icon='INFO')
 
 
-class BLOCKBLEND_PT_molang_controls(bpy.types.Panel):
-    """Small live panel independent of the long modelling and export sections."""
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'Molang'
-    bl_label = "Molang 测试"
-
-    @classmethod
-    def poll(cls, context):
-        arm = _panel_arm(context)
-        return arm is not None and animlib.current_action(arm) is not None
-
-    def draw(self, context):
-        arm = _mcblend_arm(context.scene)
-        self.layout.label(text=animlib.current_action(arm).name, icon='ACTION')
-        draw_controls(self.layout, context, arm)
-
-
-class BLOCKBLEND_PT_preview(bpy.types.Panel):
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'BlockBlend'
-    bl_parent_id = 'VIEW3D_PT_blockblend'
+class BLOCKBLEND_PT_preview(BlockBlendSection, bpy.types.Panel):
+    bl_order = 40
+    bl_options = {'DEFAULT_CLOSED'}
     bl_label = "Molang 与效果预览"
 
     @classmethod
@@ -349,7 +329,7 @@ class BLOCKBLEND_PT_preview(bpy.types.Panel):
 
 
 _CLASSES = (BlockBlendEffectFile, BlockBlendFilesEdit, BlockBlendReadEntity, BlockBlendInput,
-            BlockBlendPulse, BlockBlendMakeInputs, BLOCKBLEND_PT_molang_controls, BLOCKBLEND_PT_preview)
+            BlockBlendPulse, BlockBlendMakeInputs, BLOCKBLEND_PT_preview)
 _PROPS = ('blockblend_effect_files', 'blockblend_sound_volume', 'blockblend_particle_enabled',
           'blockblend_ysm_spring', 'blockblend_relative_effect_paths',
           'blockblend_sound_enabled', 'blockblend_write_effect_paths', 'blockblend_inputs')

@@ -46,7 +46,7 @@ def flow():
     bpy.context.preferences.view.smooth_view = 0
     bpy.ops.preferences.addon_enable(module='blender_addon')
     yield .3
-    from blender_addon import model_uv, native_export, texture_canvas
+    from blender_addon import model_uv, native_export, pixel_snap, texture_canvas
     view = area('VIEW_3D')
     names = ('Four', 'Six', 'Body', 'Thirteen')
     widths = (4, 6, 8, 13)
@@ -72,8 +72,14 @@ def flow():
         view.spaces.active.show_region_ui = True
     yield .45
     sidebar = next(r for r in view.regions if r.type == 'UI')
-    sidebar.active_panel_category = '方块'
+    sidebar.active_panel_category = 'Item'
+    yield .2
+    with override(view):
+        assert not pixel_snap._native_view(bpy.context)
+    sidebar.active_panel_category = 'BlockBlend'
     yield .4
+    with override(view):
+        assert pixel_snap._native_view(bpy.context)
     x, y = center(view)
     x += 200
     for key in ('MOUSEMOVE', 'S', 'X'):

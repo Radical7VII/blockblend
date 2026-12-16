@@ -5,7 +5,8 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 
 from . import animlib, coord
-from .ui import _LOOP_TEXTS, _animation_rig, _frame_editor, _mcblend_arm, _split_editor
+from .ui import (BLOCKBLEND_PT_action_editor, SIDEBAR_CATEGORY, _LOOP_TEXTS,
+                 _animation_rig, _frame_editor, _mcblend_arm, _split_editor)
 
 # Retain string references for Blender's dynamic enum API.
 _choices = []
@@ -224,10 +225,11 @@ def _event_action(context):
 
 
 class BLOCKBLEND_PT_action_events(bpy.types.Panel):
-    bl_label = "BlockBlend 动画事件"
+    bl_label = "动画事件"
     bl_space_type = 'DOPESHEET_EDITOR'
     bl_region_type = 'UI'
-    bl_category = 'Action'
+    bl_category = SIDEBAR_CATEGORY
+    bl_parent_id = BLOCKBLEND_PT_action_editor.bl_idname
 
     @classmethod
     def poll(cls, context):

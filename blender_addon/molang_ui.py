@@ -2,7 +2,7 @@
 import bpy
 
 from . import animlib
-from .ui import _mcblend_arm, _panel_arm
+from .ui import SIDEBAR_CATEGORY, _mcblend_arm, _panel_arm
 
 
 def _target(context):
@@ -170,11 +170,11 @@ def draw_keyframe_controls(layout, context):
 
 
 class BlockBlendMolangPanel(bpy.types.Panel):
-    bl_label = "BlockBlend Molang"
+    bl_label = "Molang"
     bl_idname = "GRAPH_EDITOR_PT_blockblend_molang"
     bl_space_type = 'GRAPH_EDITOR'
     bl_region_type = 'UI'
-    bl_category = "BlockBlend"
+    bl_category = SIDEBAR_CATEGORY
 
     @classmethod
     def poll(cls, context):

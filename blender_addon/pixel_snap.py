@@ -47,12 +47,12 @@ def _modal(scene, context):
 
 
 def _native_view(context):
-    """An untouched Blender cube opts in only while using the modeling tab."""
-    from .model_ui import TAB
+    """An untouched Blender cube opts in only while the BlockBlend tab is visible."""
+    from .ui import SIDEBAR_CATEGORY
     area = context.area
     areas = (area,) if area else getattr(context.screen, 'areas', ())
     return any(a.type == 'VIEW_3D' and a.spaces.active.show_region_ui and
-               any(r.type == 'UI' and getattr(r, 'active_panel_category', '') == TAB
+               any(r.type == 'UI' and getattr(r, 'active_panel_category', '') == SIDEBAR_CATEGORY
                    for r in a.regions) for a in areas)
 
 

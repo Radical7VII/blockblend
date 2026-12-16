@@ -33,6 +33,7 @@ def ui():
     # BlockBlendInflateOperator / BlockBlendPushOperator / register() 的属性桩
     fake.props = types.SimpleNamespace(
         FloatProperty=lambda **kw: mock.MagicMock(),
+        FloatVectorProperty=lambda **kw: mock.MagicMock(),
         StringProperty=lambda **kw: mock.MagicMock(),
         BoolProperty=lambda **kw: mock.MagicMock(),
         IntProperty=lambda **kw: mock.MagicMock(),
@@ -358,7 +359,7 @@ def test_action_editor_header_and_sidebar(ui):
     layout = mock.MagicMock()
     panel = ui.BLOCKBLEND_PT_action_editor
     assert (panel.bl_space_type, panel.bl_region_type, panel.bl_category) == (
-        'DOPESHEET_EDITOR', 'UI', 'Action')
+        'DOPESHEET_EDITOR', 'UI', 'BlockBlend')
     assert panel.poll(context)
     assert panel in ui._classes
     ui.draw_action_header(types.SimpleNamespace(layout=layout), context)
@@ -490,6 +491,7 @@ def test_pixel_cube_and_mirror_helpers():
 
 
 def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
+    from blender_addon import model_ui
     context, _ = _native_context()
     scene = context.scene
     scene.blockblend_manual_bounds = False
@@ -498,16 +500,31 @@ def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
     scene.blockblend_last_error = ""
     scene.blockblend_last_sync = ""
     scene.blockblend_anim_warning = ""
-    cube = context.object = _CubeObj("Cube")
+    scene.tool_settings = types.SimpleNamespace(use_snap=False)
+    scene.blockblend_model_hint = ""
+    cube = context.object = context.active_object = _CubeObj("Cube")
     cube["blockblend_bb"] = {"id": "cube"}
+    cube.mode = context.mode = 'OBJECT'
+    cube.data = types.SimpleNamespace(materials=[])
+    cube.parent = scene.objects[0]
     layout = mock.MagicMock()
-    ui.BlockBlendPanel.draw(types.SimpleNamespace(layout=layout), context)
+    panel = types.SimpleNamespace(layout=layout)
+    ui.BlockBlendPanel.draw(panel, context)
     layout.template_list.assert_not_called()
-    layout.prop.assert_any_call(cube, "blockblend_cube_inflate")
-    layout.operator.assert_any_call("blockblend.import_animation", text="导入 .animation.json", icon='IMPORT')
+    layout.row.return_value.operator.assert_any_call("blockblend.import_animation", text="导入动画", icon='ACTION')
+    assert model_ui.BlockBlendModelPanel.poll(context)
+    model_ui.BlockBlendModelPanel.draw(panel, context)
+    layout.prop.assert_any_call(cube, "blockblend_cube_inflate", text="外扩 (px)")
+    layout.row.return_value.operator.assert_any_call("blockblend.mirror_selected", icon='MOD_MIRROR')
+    assert ui.BlockBlendExportPanel.poll(context)
+    ui.BlockBlendExportPanel.draw(panel, context)
     layout.prop.assert_any_call(context.scene.objects[0].animation_data.action, 'blockblend_export_group')
+    operators = [call.args[0] for call in layout.mock_calls if call[0].endswith('operator')]
+    for name in ('import_json', 'texture_template', 'mirror_selected', 'open_action_editor'):
+        assert operators.count('blockblend.' + name) == 1
+    assert operators.count('blockblend.export_asset') == len(ui._EXPORT_KINDS)
     assert not any(call.args[1] == 'blockblend_sync_camera' for call in layout.prop.call_args_list)
-    ui.BlockBlendMorePanel.draw(types.SimpleNamespace(layout=layout), context)
+    ui.BlockBlendMorePanel.draw(panel, context)
     layout.prop.assert_any_call(scene, "blockblend_sync_camera")
     drawn_props = {call.args[1] for call in layout.prop.call_args_list if len(call.args) >= 2}
     for low_freq in (
@@ -520,7 +537,6 @@ def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
         assert low_freq not in drawn_props
     layout.operator.assert_any_call("blockblend.anim_find", text="Walk · 保持", icon='VIEWZOOM')
     layout.row.return_value.operator.assert_any_call("preferences.addon_show", text="", icon='PREFERENCES')
-    layout.row.return_value.operator.assert_any_call("blockblend.mirror_selected", icon='MOD_MIRROR')
     assert not any(call.args[0] in {'blockblend.add_cube', 'blockblend.new_model',
                                     'blockblend.anim_new', 'blockblend.anim_dup'}
                    for call in layout.row.return_value.operator.call_args_list)

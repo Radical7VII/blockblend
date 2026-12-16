@@ -1,16 +1,11 @@
-"""N 面板「BlockBlend」。
-
-布局：控制按钮（开启/停止，同行紧凑）→ 手动同步方向对 → 状态框 → 工具行。
-控件量小，不做折叠。端口/缩放/防抖/实验性实时同步在偏好设置
-（Preferences > Add-ons > BlockBlend）。
-2026-09-03：核心 = 编辑完成增量推送（几何+动画关键帧，插帧自动推）；
-实时附加项（模式跟随）为实验性，默认关；可见性同步（按 H 隐藏）是核心。
-"""
+"""BlockBlend sidebar, file operations and native Blender editor integrations."""
 import threading
 
 import bpy
 
 from . import coord  # 纯函数模块，不拉 bpy，可在 draw() 里安全调用
+
+SIDEBAR_CATEGORY = "BlockBlend"
 
 # modal 分块导入参数：每个 timer tick 处理的工作项数与 tick 间隔。工作项 =
 # 单个对象/关系（bone/cube/parent/rotation/edit_bone/keep_transform），最坏
@@ -378,115 +373,131 @@ def _draw_wrapped_labels(layout, text: str, width: int = 34):
             layout.label(text=para)
 
 
-def _draw_native(layout, context, subject):
-    from . import model_uv, native_export
-    if subject.type == 'ARMATURE':
-        layout.label(text=subject.name, icon='ARMATURE_DATA')
-    elif model_uv.is_cube(subject):
-        count = len(native_export.selected(context))
-        layout.label(text=f'选中的立方体 · {count}', icon='MESH_CUBE')
-    else:
-        layout.label(text='请选择规则的六面立方体', icon='INFO')
-        return
-    layout.operator('blockblend.texture_template', text='生成箱型 UV 与贴图', icon='UV')
-    layout.operator('blockblend.open_action_editor', text='打开动作编辑器', icon='ACTION')
-    if subject.type == 'ARMATURE':
-        layout.operator('blockblend.import_animation', text='导入 .animation.json', icon='IMPORT')
-    box = layout.box()
-    box.label(text='导出骨架' if subject.type == 'ARMATURE' else '导出选中的方块', icon='EXPORT')
-    for kind, label in _EXPORT_KINDS:
-        if kind in native_export.KINDS:
-            box.operator('blockblend.export_asset', text=label).kind = kind
-
-
 class BlockBlendPanel(bpy.types.Panel):
-    bl_label = "BlockBlend"
+    bl_label = SIDEBAR_CATEGORY
     bl_idname = "VIEW3D_PT_blockblend"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "BlockBlend"
+    bl_category = SIDEBAR_CATEGORY
 
     def draw(self, context):
+        from . import exporter_hitbox, model_uv
         layout = self.layout
         scene = context.scene
-
-        from . import native_export
-        layout.operator("blockblend.import_json", text="导入 .geo.json / .bbmodel", icon='IMPORT')
-        subject = native_export.target(context)
-        if subject is not None:
-            _draw_native(layout, context, subject)
-            return
-        arm = _mcblend_arm(scene)
+        arm = _animation_rig(context)
         if arm is None:
-            layout.label(text="选择立方体，或按 Shift A 添加", icon='INFO')
-            return
-
-        layout.label(text=f"模型：{arm.name}", icon='ARMATURE_DATA')
-        row = layout.row(align=True)
-        row.operator('blockblend.model_lighting', text='Blockbench 光照', icon='SHADING_TEXTURE').enable = True
-        row.operator('blockblend.model_lighting', text='场景光照', icon='SHADING_RENDERED').enable = False
-        managed = [o for o in (getattr(scene, "objects", ()) or ())
-                   if getattr(o, "type", None) == 'ARMATURE'
-                   and o.get("blockblend_bb_bones") is not None]
-        if len(managed) > 1 and hasattr(scene, "blockblend_active_armature"):
-            layout.prop(scene, "blockblend_active_armature", text="活动模型")
-        from . import animlib
-        entry, action = animlib.current(arm)
-        summary = (f"{action.name} · {_LOOP_TEXTS[(entry or {}).get('loop', 'once')]}"
-                   if action is not None else "无活动动画")
-        layout.operator("blockblend.anim_find", text=summary if entry else "查找动作", icon='VIEWZOOM')
+            layout.operator("blockblend.import_json", text="导入 .geo.json / .bbmodel", icon='IMPORT')
+            if getattr(context.object, 'type', None) != 'MESH':
+                layout.label(text="选择立方体，或按 Shift A 添加", icon='INFO')
+                return
+            if not model_uv.is_cube(context.object):
+                layout.label(text="请选择规则的六面立方体", icon='INFO')
+                return
+        else:
+            row = layout.row(align=True)
+            row.operator("blockblend.import_json", text="导入模型", icon='IMPORT')
+            row.operator("blockblend.import_animation", text="导入动画", icon='ACTION')
+            if arm.get("blockblend_bb_bones") is not None:
+                _draw_managed_model(layout, scene, arm)
+            else:
+                layout.label(text=arm.name, icon='ARMATURE_DATA')
         layout.operator("blockblend.open_action_editor", text="打开动作编辑器", icon='ACTION')
-        layout.operator("blockblend.import_animation", text="导入 .animation.json", icon='IMPORT')
-        if action is not None:
-            layout.prop(action, "blockblend_export_group")
-
-        obj = getattr(context, "object", None)
-        meta = _cube_metadata(obj)
-        if meta is not None and meta.get("type") != "mesh":
-            layout.prop(obj, "blockblend_cube_inflate")
-            _draw_texture_sides(layout, obj)
-
-        row = layout.row(align=True)
-        row.operator("blockblend.mirror_selected", icon='MOD_MIRROR')
-        row = layout.row(align=True)
-        row.operator('blockblend.texture_template', text='箱型 UV 与贴图', icon='UV')
-        row.operator('blockblend.open_uv', text='编辑 UV', icon='IMAGE_DATA')
-        row = layout.row(align=True)
-        row.operator("blockblend.snap_grid", text="位置与尺寸取整", icon='SNAP_GRID')
-        row.operator("blockblend.add_locator", text="新建挂点", icon='EMPTY_AXIS')
-        _draw_marker_buttons(layout.row(align=True))
-        if getattr(obj, "type", None) == 'EMPTY':
-            from . import exporter_hitbox as hb
-            if hb.is_marker(obj):
-                _draw_marker(layout.box(), obj)
-        box = layout.box()
-        box.label(text="导出", icon='EXPORT')
-        box.prop(scene, "blockblend_identifier", placeholder=f"geometry.{arm.name}")
-        box.prop(scene, "blockblend_manual_bounds")
-        if scene.blockblend_manual_bounds:
-            box.prop(scene, "blockblend_bounds")
-            box.prop(scene, "blockblend_offset")
-        box.prop(scene, "blockblend_numeric")
-        if not scene.blockblend_numeric:
-            box.label(text="保留插值、跳变及 Molang 表达式")
-        box.prop(arm, "blockblend_hitbox_fps")
-        box.prop(arm, "blockblend_hitbox_dir", placeholder="默认与动画同目录")
-        for kind, label in _EXPORT_KINDS:
-            row = box.row(align=True)
-            row.operator("blockblend.export_asset", text=label).kind = kind
-            if arm.get("blockblend_path_" + kind):
-                op = row.operator("blockblend.export_asset", text="", icon='FILE_REFRESH')
-                op.kind, op.repeat_last = kind, True
-        box.operator("blockblend.export_geometry", text="导出基岩版 Poly Mesh", icon='EXPORT')
+        obj = context.object
+        if getattr(obj, "type", None) == 'EMPTY' and exporter_hitbox.is_marker(obj):
+            _draw_marker(layout.box(), obj)
 
 
-class BlockBlendMorePanel(bpy.types.Panel):
-    bl_label = "Blockbench 实时对比预览（可选）"
-    bl_idname = "VIEW3D_PT_blockblend_more"
-    bl_parent_id = "VIEW3D_PT_blockblend"
+def _draw_managed_model(layout, scene, arm):
+    from . import animlib
+    if any(o.type == 'ARMATURE' and o != arm and o.get("blockblend_bb_bones") is not None
+           for o in scene.objects):
+        layout.prop(scene, "blockblend_active_armature", text="活动模型")
+    else:
+        layout.label(text=arm.name, icon='ARMATURE_DATA')
+    entry, action = animlib.current(arm)
+    summary = (f"{action.name} · {_LOOP_TEXTS[entry.get('loop', 'once')]}"
+               if entry and action is not None else "查找动作")
+    layout.operator("blockblend.anim_find", text=summary, icon='VIEWZOOM')
+
+
+class BlockBlendSection:
+    """All 3D tools are children of the same panel, even across registration modules."""
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "BlockBlend"
+    bl_category = SIDEBAR_CATEGORY
+    bl_parent_id = BlockBlendPanel.bl_idname
+
+
+class BlockBlendMarkersPanel(BlockBlendSection, bpy.types.Panel):
+    bl_label = "挂点与标记"
+    bl_idname = "VIEW3D_PT_blockblend_markers"
+    bl_order = 20
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return _panel_arm(context) is not None
+
+    def draw(self, context):
+        self.layout.operator("blockblend.add_locator", text="新建挂点", icon='EMPTY_AXIS')
+        _draw_marker_buttons(self.layout.row(align=True))
+
+
+class BlockBlendExportPanel(BlockBlendSection, bpy.types.Panel):
+    bl_label = "导出"
+    bl_idname = "VIEW3D_PT_blockblend_export"
+    bl_order = 50
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        from . import model_uv, native_export
+        subject = native_export.target(context)
+        if subject is not None:
+            return subject.type == 'ARMATURE' or model_uv.is_cube(subject)
+        return _mcblend_arm(context.scene) is not None
+
+    def draw(self, context):
+        from . import animlib, native_export
+        layout, scene = self.layout, context.scene
+        subject = native_export.target(context)
+        arm = _mcblend_arm(scene) if subject is None else None
+        if subject is not None:
+            if subject.type == 'ARMATURE':
+                layout.label(text=f"骨架 · {subject.name}", icon='ARMATURE_DATA')
+            else:
+                layout.label(text=f"选中的方块 · {len(native_export.selected(context))}", icon='MESH_CUBE')
+        for kind, label in _EXPORT_KINDS:
+            if subject is not None and kind not in native_export.KINDS:
+                continue
+            row = layout.row(align=True)
+            row.operator("blockblend.export_asset", text=label).kind = kind
+            if arm is not None and arm.get("blockblend_path_" + kind):
+                op = row.operator("blockblend.export_asset", text="", icon='FILE_REFRESH')
+                op.kind, op.repeat_last = kind, True
+        if arm is None:
+            return
+        layout.operator("blockblend.export_geometry", text="导出基岩版 Poly Mesh", icon='EXPORT')
+        layout.separator()
+        layout.prop(scene, "blockblend_identifier", placeholder=f"geometry.{arm.name}")
+        layout.prop(scene, "blockblend_manual_bounds")
+        if scene.blockblend_manual_bounds:
+            layout.prop(scene, "blockblend_bounds")
+            layout.prop(scene, "blockblend_offset")
+        action = animlib.current_action(arm)
+        if action is not None:
+            layout.prop(action, "blockblend_export_group")
+        layout.prop(scene, "blockblend_numeric")
+        if not scene.blockblend_numeric:
+            layout.label(text="保留插值、跳变及 Molang 表达式")
+        layout.prop(arm, "blockblend_hitbox_fps")
+        layout.prop(arm, "blockblend_hitbox_dir", placeholder="默认与动画同目录")
+
+
+class BlockBlendMorePanel(BlockBlendSection, bpy.types.Panel):
+    bl_label = "Blockbench 实时对比预览（可选）"
+    bl_idname = "VIEW3D_PT_blockblend_more"
+    bl_order = 60
     bl_options = {'DEFAULT_CLOSED'}
 
     @classmethod
@@ -1233,17 +1244,27 @@ def _draw_action_panel(layout, context):
 
 
 class BLOCKBLEND_PT_action_editor(bpy.types.Panel):
-    bl_label = "BlockBlend 动画"
+    bl_label = "动画"
+    bl_idname = "BLOCKBLEND_PT_action_editor"
     bl_space_type = 'DOPESHEET_EDITOR'
     bl_region_type = 'UI'
-    bl_category = "Action"
+    bl_category = SIDEBAR_CATEGORY
 
     @classmethod
     def poll(cls, context):
-        return _action_editor_mode(context) and _mcblend_arm(context.scene) is not None
+        if getattr(context.space_data, 'mode', None) != 'ACTION':
+            return False
+        arm = _animation_rig(context)
+        return arm is not None and (arm.get('blockblend_bb_bones') is not None
+                                    or getattr(arm.animation_data, 'action', None) is not None)
 
     def draw(self, context):
-        _draw_action_panel(self.layout, context)
+        arm = _animation_rig(context)
+        if arm.get('blockblend_bb_bones') is None:
+            # An event can be the first operation that registers a native rig.
+            self.layout.label(text=arm.animation_data.action.name, icon='ACTION')
+        else:
+            _draw_action_panel(self.layout, context)
 
 
 class BlockBlendAnimUseOperator(bpy.types.Operator):
@@ -2045,7 +2066,7 @@ _classes = (BlockBlendStartOperator, BlockBlendStopOperator,
             BlockBlendAnimNewOperator, BlockBlendAnimDupOperator,
             BlockBlendAnimRenameOperator, BlockBlendAnimDeleteOperator,
             BlockBlendAnimImportOperator,
-            BlockBlendPanel, BlockBlendMorePanel,
+            BlockBlendPanel, BlockBlendMarkersPanel, BlockBlendExportPanel, BlockBlendMorePanel,
             BLOCKBLEND_PT_action_editor, BLOCKBLEND_PT_object_cube, BLOCKBLEND_PT_bone_props,
             BlockBlendActionRangeOperator, BlockBlendAddCubeOperator,
             BlockBlendMirrorSelectedOperator)

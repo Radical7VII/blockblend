@@ -9,7 +9,8 @@ from bpy.props import (BoolProperty, CollectionProperty, FloatProperty, IntPrope
                        PointerProperty, StringProperty)
 
 from . import animlib, controllers, exporter_geo, molang_preview
-from .ui import _animation_rig, _frame_editor, _mcblend_arm, _split_editor
+from .ui import (BlockBlendSection, SIDEBAR_CATEGORY, _animation_rig, _frame_editor,
+                 _mcblend_arm, _split_editor)
 
 TREE = "BlockBlendControllerTree"
 STATE = "BlockBlendState"
@@ -858,7 +859,7 @@ def _items(layout, node, field, title):
 class BLOCKBLEND_PT_controller(bpy.types.Panel):
     bl_space_type = 'NODE_EDITOR'
     bl_region_type = 'UI'
-    bl_category = 'BlockBlend'
+    bl_category = SIDEBAR_CATEGORY
     bl_label = "动画控制器"
 
     @classmethod
@@ -906,11 +907,9 @@ class BLOCKBLEND_PT_controller(bpy.types.Panel):
         layout.prop(node, 'extra')
 
 
-class BLOCKBLEND_PT_controllers(bpy.types.Panel):
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'BlockBlend'
-    bl_parent_id = 'VIEW3D_PT_blockblend'
+class BLOCKBLEND_PT_controllers(BlockBlendSection, bpy.types.Panel):
+    bl_order = 30
+    bl_options = {'DEFAULT_CLOSED'}
     bl_label = "动画控制器"
 
     @classmethod

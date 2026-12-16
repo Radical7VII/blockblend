@@ -2,12 +2,10 @@
 import bpy
 
 from . import box_uv, jsonimport, model_uv, pixel_snap, props, texture_canvas as canvas, texture_template
-
-TAB = '方块'
+from .ui import BlockBlendSection, SIDEBAR_CATEGORY, _draw_texture_sides, _panel_arm
 
 
 def current_arm(context):
-    from .ui import _panel_arm
     obj = context.active_object
     return model_uv.armature(obj) or _panel_arm(context)
 
@@ -397,24 +395,25 @@ def _draw_cube(layout, context, obj):
         layout.label(text=context.scene.blockblend_model_hint, icon='INFO')
 
 
-class BlockBlendModelPanel(bpy.types.Panel):
+class BlockBlendModelPanel(BlockBlendSection, bpy.types.Panel):
     bl_label = '方块建模'
     bl_idname = 'VIEW3D_PT_blockblend_model'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = TAB
+    bl_order = 10
+
+    @classmethod
+    def poll(cls, context):
+        if _active_obj(context) is not None:
+            return True
+        return (context.mode == 'OBJECT' and getattr(context.active_object, 'type', None) != 'EMPTY'
+                and current_arm(context) is not None)
 
     def draw(self, context):
         layout = self.layout
         arm = current_arm(context)
         obj = _active_obj(context)
         managed = arm and 'blockblend_bb_bones' in arm
-        if managed:
-            layout.prop(context.scene, 'blockblend_active_armature', text='')
         if obj and obj.mode == 'OBJECT':
             _draw_cube(layout, context, obj)
-            if managed:
-                layout.operator('blockblend.mirror_selected', icon='MOD_MIRROR')
         elif context.mode != 'OBJECT':
             if context.mode == 'EDIT_MESH':
                 layout.prop(context.scene, 'blockblend_grid_step', text='网格步长')
@@ -423,14 +422,15 @@ class BlockBlendModelPanel(bpy.types.Panel):
                 layout.label(text='在 UV 编辑器按 G 移动')
             layout.operator('object.mode_set', text='返回物体模式', icon='OBJECT_DATA').mode = 'OBJECT'
             return
-        elif not arm:
-            layout.label(text='选择立方体，或用 Shift A 添加')
-            layout.operator('blockblend.import_json', text='导入模型', icon='IMPORT')
-            return
         row = layout.row(align=True)
         row.prop(context.scene, 'blockblend_snap_dimensions', toggle=True, icon='ORIENTATION_LOCAL')
         row.prop(context.scene, 'blockblend_grid_step', text='')
         _draw_grid(layout, context)
+        if managed:
+            row = layout.row(align=True)
+            if obj:
+                row.operator('blockblend.mirror_selected', icon='MOD_MIRROR')
+            row.operator('blockblend.snap_grid', text='位置与尺寸取整', icon='SNAP_GRID')
         layout.separator()
         layout.operator('blockblend.texture_template', text='生成箱型 UV 与贴图', icon='UV')
         image = canvas.face_image(obj) if obj else None
@@ -441,14 +441,11 @@ class BlockBlendModelPanel(bpy.types.Panel):
             row = layout.row(align=True)
             row.operator('blockblend.open_uv', text='编辑 UV', icon='UV')
             row.operator('object.mode_set', text='原生绘制', icon='BRUSH_DATA').mode = 'TEXTURE_PAINT'
-            from .ui import _draw_texture_sides
             _draw_texture_sides(layout, obj)
-        layout.separator()
-        row = layout.row(align=True)
-        if image:
-            row.operator('blockblend.export_asset', text='PNG', icon='EXPORT').kind = 'png'
-        row.operator('blockblend.export_asset', text='.geo.json').kind = 'geo'
-        row.operator('blockblend.export_asset', text='.bbmodel').kind = 'bbmodel'
+        if managed:
+            row = layout.row(align=True)
+            row.operator('blockblend.model_lighting', text='Blockbench 光照', icon='SHADING_TEXTURE').enable = True
+            row.operator('blockblend.model_lighting', text='场景光照', icon='SHADING_RENDERED').enable = False
 
 
 class BlockBlendUVPanel(bpy.types.Panel):
@@ -456,7 +453,7 @@ class BlockBlendUVPanel(bpy.types.Panel):
     bl_idname = 'IMAGE_PT_blockblend_uv'
     bl_space_type = 'IMAGE_EDITOR'
     bl_region_type = 'UI'
-    bl_category = TAB
+    bl_category = SIDEBAR_CATEGORY
 
     @classmethod
     def poll(cls, context):
