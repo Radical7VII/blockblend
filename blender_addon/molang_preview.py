@@ -502,7 +502,7 @@ def apply(scene, arm):
     from .controller_preview import camera
     channels, session = _tracks
     fps = scene.render.fps / scene.render.fps_base
-    life_time = max(0, (scene.frame_current_final - 1) / fps)
+    life_time = max(0, (scene.frame_current_final - animlib.time_origin(scene, arm)) / fps)
     try:
         variables = _parameters(scene, arm)
         result = session.step(time=life_time, variables=variables, camera=camera(arm))

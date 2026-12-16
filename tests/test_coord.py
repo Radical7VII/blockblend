@@ -322,6 +322,11 @@ def test_frame_to_time_is_mcblend_frame_minus_one_over_fps():
     assert abs(frame_to_time(31, 30) - 1.0) < 1e-9
     assert frame_to_time(0, 24) == 0.0  # 负秒 clamp
     assert abs(time_to_frame(1.0, 30) - 31.0) < 1e-9
+    assert time_to_frame(.2083333, 24) == 6
+    assert time_to_frame(.2083333, 24, 11) == 16
+    assert time_to_frame(.12, 24) == 3.88
+    assert time_to_frame(.45, 24) == 11.8
+    assert time_to_frame(.20833, 24) != 6
     assert abs(animation_length(250, 24) - 249.0 / 24.0) < 1e-9
 
 

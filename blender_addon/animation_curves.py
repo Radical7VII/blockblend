@@ -171,7 +171,7 @@ def signature(curves, pb, fps, loop, channel, expressions):
     return sha256(repr(items).encode()).hexdigest()
 
 
-def authored_bezier(curves, pb, fps, channel):
+def authored_bezier(curves, pb, fps, channel, *, start=1):
     """Export three aligned F-Curves as editable BB handles when representable.
 
     BB stores deltas per axis. An animated constraint, rotation-space
@@ -198,9 +198,9 @@ def authored_bezier(curves, pb, fps, channel):
     result = []
     for points in zip(*(fc.keyframe_points for fc in ordered)):
         frame = points[0].co.x
-        if frame < 1 or any(p.co.x != frame or p.interpolation != 'BEZIER' for p in points):
+        if frame < start or any(p.co.x != frame or p.interpolation != 'BEZIER' for p in points):
             return None
-        key = dict(time=(frame-1)/fps, interpolation='bezier', bezier_linked=False,
+        key = dict(time=(frame-start)/fps, interpolation='bezier', bezier_linked=False,
                    value=[p.co.y*f for p, f in zip(points, factors)])
         for side in ('left', 'right'):
             handles = [getattr(p, 'handle_' + side) for p in points]

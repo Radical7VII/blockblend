@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from typing import Any, Iterable, List, Optional, Tuple
 
@@ -168,6 +169,56 @@ def current_action(arm: Any) -> Optional[Any]:
 def active_id(arm: Any) -> Optional[str]:
     a = current_action(arm)
     return _g(a, "blockblend_id") if a is not None else None
+
+
+def time_origin(scene, arm=None):
+    """Return game time zero for the displayed rig. Legacy animation starts at 1."""
+    owner = _g(scene, 'blockblend_range_owner')
+    if isinstance(owner, str) and owner and (arm is None or owner == active_id(arm)):
+        return getattr(scene, 'frame_start', 1)
+    if arm is not None:
+        first, _ = stored_frames(current_action(arm))
+        if first is not None:
+            return first
+    return 1
+
+
+def sync_active_range(scene, arm):
+    """Remember a timeline edit before switching, duplicating or exporting."""
+    uid = active_id(arm)
+    if not uid or _g(scene, 'blockblend_range_owner') != uid:
+        return
+    start, end = int(scene.frame_start), int(scene.frame_end)
+    prior = _g(scene, 'blockblend_display_range')
+    if prior is not None and tuple(prior) == (start, end):
+        return
+    action = current_action(arm)
+    if prior is not None and getattr(action, 'use_frame_range', False):
+        action.frame_start = min(action.frame_end, start)
+        action.frame_end = end
+        action.frame_start = start
+    _s(scene, 'blockblend_display_range', [start, end])
+    if stored_frames(action) != (start, end) and (prior is not None or not getattr(action, 'use_frame_range', False)):
+        _s(action, 'blockblend_frame_start', start)
+        _s(action, 'blockblend_frame_end', end)
+        store(arm, [dict(e, frame_start=start, frame_end=end) if e["id"] == uid else e
+                    for e in entries(arm)])
+
+
+def remember_timeline(scene, arm):
+    """Capture only the rig whose action is actually displayed."""
+    action = current_action(arm)
+    if action is None or _g(scene, 'blockblend_range_owner') != _g(action, 'blockblend_id'):
+        return
+    sync_active_range(scene, arm)
+    _s(action, 'blockblend_cursor', float(scene.frame_current) +
+       float(getattr(scene, 'frame_subframe', 0.0)))
+
+
+def show_timeline(scene, arm):
+    uid = active_id(arm)
+    if uid and has_registry(arm) and _g(scene, 'blockblend_range_owner') != uid:
+        activate(scene, arm, uid)
 
 
 # ----------------------------------------------------------------- 注册表
@@ -614,6 +665,8 @@ def activate(scene: Any, arm: Any, target: Any, *, apply_scene_state: bool = Tru
         if isinstance(target, str):
             return False
         return _activate_action_legacy(scene, arm, target)
+    if apply_scene_state:
+        sync_active_range(scene, arm)
     entry = None
     if isinstance(target, dict):
         entry = normalize_entry(target)
@@ -626,9 +679,14 @@ def activate(scene: Any, arm: Any, target: Any, *, apply_scene_state: bool = Tru
     # 或 prev 尚无记录帧长=新建)时才回写;导入后从未被 activate 加载的轨
     # (scene 是别的时间轴状态)不回写,防盖掉导入帧长。
     prev_e, prev_a = current(arm)
+    switching = apply_scene_state and (prev_e is None or prev_e["id"] != anim_id or
+                                       _g(scene, 'blockblend_range_owner') != anim_id)
+    if switching and prev_a is not None:
+        remember_timeline(scene, arm)
     if (apply_scene_state and prev_e is not None and prev_e["id"] != anim_id
             and not getattr(prev_a, "use_frame_range", False)):
-        prev_owned = _scene_owner.get(id(arm)) == prev_e["id"]
+        owner = _g(scene, 'blockblend_range_owner') or _scene_owner.get(id(arm))
+        prev_owned = owner == prev_e["id"]
         prev_unknown = (prev_e.get("frame_end") is None)
         if prev_owned or prev_unknown:
             try:
@@ -689,6 +747,8 @@ def activate(scene: Any, arm: Any, target: Any, *, apply_scene_state: bool = Tru
         lst = [x if x["id"] != anim_id else entry for x in entries(arm)]
         store(arm, lst)
     else:
+        if fs is not None and fe is not None and getattr(scene, "frame_end", fe) < fs:
+            scene.frame_end = fe
         if fs is not None:
             try:
                 scene.frame_start = fs
@@ -701,10 +761,15 @@ def activate(scene: Any, arm: Any, target: Any, *, apply_scene_state: bool = Tru
                 pass
     if hasattr(scene, '__setitem__'):
         scene['blockblend_range_owner'] = anim_id
+        scene['blockblend_display_range'] = [scene.frame_start, scene.frame_end]
     if hasattr(scene, "blockblend_molang_preview"):
         from . import molang_preview
+        cursor = scene.frame_current + scene.frame_subframe
+        if switching:
+            cursor = _g(action, 'blockblend_cursor', scene.frame_start)
+            cursor = max(scene.frame_start, min(scene.frame_end, cursor))
         with molang_preview.pause():
-            scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
+            scene.frame_set(math.floor(cursor), subframe=cursor - math.floor(cursor))
         molang_preview.sync_for_arm(scene, arm)
     return True
 
@@ -878,6 +943,7 @@ def reconcile_native_actions(bpy_data: Any, arm: Any, scene: Any) -> None:
     """Follow native Action edits and preserve the identity of copied tracks."""
     if not has_registry(arm):
         return
+    sync_active_range(scene, arm)
     try:
         actions = list(bpy_data.actions)
     except (AttributeError, TypeError):

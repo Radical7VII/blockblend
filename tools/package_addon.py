@@ -6,6 +6,9 @@ from zipfile import ZipFile, ZIP_DEFLATED
 ADDON = Path(__file__).resolve().parents[1] / 'blender_addon'
 REQUIRED = {'__init__.py', 'model_ui.py', 'model_uv.py', 'box_uv.py', 'pixel_snap.py', 'native_export.py',
             'texture_canvas.py', 'texture_template.py', 'cube_render.py', 'controller_nodes.py',
+            'workspace.py', 'workspace_assets.py', 'workspace_ui.py', 'workspace_editor.py',
+            'workspace_browser.py', 'workspace_canvas.py',
+            'workspace_preview.py', 'workspace_thumbs.py', 'motion_files.py', 'motion_time.py', 'motion_ui.py',
             'action_ui.py', 'molang_worker.cjs', 'preview_runtime.cjs', 'preview_particles.cjs',
             'preview_tracks.cjs', 'preview_molang.cjs', 'vendor/molang.cjs',
             'vendor/wintersky.cjs', 'vendor/MOLANGJS-LICENSE', 'vendor/WINTERSKY-LICENSE',

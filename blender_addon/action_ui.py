@@ -1,11 +1,11 @@
-"""Rig-scoped Action search and Bedrock event editing in the Action Editor."""
+"""Open Blender's native editor and manage Bedrock events in Object Properties."""
 import json
 
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 
 from . import animlib, coord
-from .ui import (BLOCKBLEND_PT_action_editor, SIDEBAR_CATEGORY, _LOOP_TEXTS,
+from .ui import (_LOOP_TEXTS,
                  _animation_rig, _frame_editor, _mcblend_arm, _split_editor)
 
 # Retain string references for Blender's dynamic enum API.
@@ -38,8 +38,19 @@ class BlockBlendOpenActionEditor(bpy.types.Operator):
             return area.type == 'DOPESHEET_EDITOR' and area.spaces.active.mode == 'ACTION'
 
         area = next((a for a in context.screen.areas if is_action(a)), None)
-        if not area:
-            area = _split_editor(context)
+        split = not area
+        if split:
+            # An Object Properties button should split the large viewport,
+            # never turn half of the narrow Properties column into a timeline.
+            if context.area.type == 'PROPERTIES':
+                view = max((a for a in context.screen.areas if a.type == 'VIEW_3D'),
+                           key=lambda a: a.width * a.height, default=None)
+                if view:
+                    region = next(r for r in view.regions if r.type == 'WINDOW')
+                    with context.temp_override(area=view, region=region):
+                        area = _split_editor(context)
+            else:
+                area = _split_editor(context)
             if area is None:
                 self.report({'ERROR'}, "当前区域无法分屏，请退出全屏或手动切换到动作编辑器")
                 return {'CANCELLED'}
@@ -48,8 +59,10 @@ class BlockBlendOpenActionEditor(bpy.types.Operator):
         arm.select_set(True)
         context.view_layer.objects.active = arm
         if subject is None:
-            area.spaces.active.show_region_ui = True
-        _frame_editor(context.window, area, bpy.ops.action.view_all, is_action)
+            from . import motion_ui
+            motion_ui.show_library(context, arm, fit=split)
+        if split:
+            _frame_editor(context.window, area, bpy.ops.action.view_all, is_action)
         return {'FINISHED'}
 
 
@@ -65,8 +78,9 @@ def _clips(self, context):
             if not action:
                 continue
             group = action.blockblend_export_group
-            length = coord.animation_length(action.frame_end, fps) if action.use_frame_range else (
-                action.get('blockblend_length', coord.animation_length(entry.get('frame_end') or 1, fps)))
+            from .motion_time import frame_range
+            first, last = frame_range(context.scene, arm, entry, action)
+            length = coord.animation_length(last, fps, first)
             title = f"{group}  /  {action.name}    ·    {length:.3g} 秒    ·    {_LOOP_TEXTS[entry['loop']]}"
             options.append((entry['id'], title, ''))
     _choices = sorted(options, key=lambda item: item[1].casefold())
@@ -126,7 +140,8 @@ class BlockBlendEventEdit(bpy.types.Operator):
 
     def invoke(self, context, event):
         scene = context.scene
-        self.seconds = coord.frame_to_time(scene.frame_current_final, coord.effective_fps(scene))
+        self.seconds = coord.frame_to_time(scene.frame_current_final, coord.effective_fps(scene),
+                                          animlib.time_origin(scene, _animation_rig(context)))
         if self.stamp:
             self.seconds = float(self.stamp)
             action = _event_action(context)
@@ -226,14 +241,17 @@ def _event_action(context):
 
 class BLOCKBLEND_PT_action_events(bpy.types.Panel):
     bl_label = "动画事件"
-    bl_space_type = 'DOPESHEET_EDITOR'
-    bl_region_type = 'UI'
-    bl_category = SIDEBAR_CATEGORY
-    bl_parent_id = BLOCKBLEND_PT_action_editor.bl_idname
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'object'
+    bl_parent_id = 'BLOCKBLEND_PT_motion_library'
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_order = 30
 
     @classmethod
     def poll(cls, context):
-        return context.space_data.mode == 'ACTION' and _event_action(context) is not None
+        from .motion_ui import editing
+        return editing(context) and _event_action(context) is not None
 
     def draw(self, context):
         action = _event_action(context)

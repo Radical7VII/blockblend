@@ -920,10 +920,7 @@ class BLOCKBLEND_PT_controllers(BlockBlendSection, bpy.types.Panel):
         layout = self.layout
         row = layout.row(align=True)
         row.operator("blockblend.controller_open", text="新建", icon='ADD')
-        row.operator("blockblend.controller_file", text="导入", icon='IMPORT')
         groups = trees(_animation_rig(context))
-        if groups:
-            row.operator("blockblend.controller_file", text="导出全部", icon='EXPORT').write = True
         for tree in groups:
             row = layout.row(align=True)
             row.operator("blockblend.controller_open", text=tree.identifier or tree.name,

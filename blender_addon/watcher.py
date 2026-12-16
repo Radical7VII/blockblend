@@ -16,6 +16,7 @@ from typing import Dict
 from .serializer import to_incremental, _cube_visible
 from .client import SyncClient, next_retry_delay
 from .coord import effective_fps, frame_to_time, payload_fingerprint
+from .animlib import time_origin
 from . import debuglog
 
 _timer = None
@@ -894,7 +895,7 @@ def _reset_live_pose(scene, *, send_clear=True, capture=True, handoff=None):
     if send_clear and (_last_pose_fp or _pose_handoff_pending):
         frame = float(scene.frame_current_final)
         _ensure_pose_worker()
-        _queue_pose({"frame": frame, "time": frame_to_time(frame, effective_fps(scene)),
+        _queue_pose({"frame": frame, "time": frame_to_time(frame, effective_fps(scene), time_origin(scene)),
                      "bones": {}, "clear": True, "target_project_id": live_scene_key(scene)[1]})
         _pose_handoff_pending = False
     elif send_clear:
@@ -987,7 +988,7 @@ def _timeline_value(scene):
     screen = getattr(bpy.context, "screen", None)
     playing = getattr(screen, "is_animation_playing", False) is True
     scope = live_scene_key(scene)
-    return (scope, frame_to_time(frame, effective_fps(scene)), playing) if scope[1] else None
+    return (scope, frame_to_time(frame, effective_fps(scene), time_origin(scene)), playing) if scope[1] else None
 
 
 _last_camera_sent = None
@@ -1191,6 +1192,11 @@ def _on_frame_poll():
     enabled = scene.blockblend_enabled
     had_range = _last_frame_range is not None and _last_frame_range[0] == id(scene)
     range_changed = enabled and _frame_range_changed(scene) and had_range
+    if hasattr(scene, 'get') and scene.get('blockblend_range_owner'):
+        from . import animlib
+        displayed = scene.get('blockblend_display_range')
+        if displayed is None or tuple(displayed) != (scene.frame_start, scene.frame_end):
+            animlib.sync_active_range(scene, _active_managed_arm(scene))
     arm = _active_managed_arm(scene) if sig != previous else None
 
     if arm is not None:
@@ -1561,7 +1567,7 @@ def _on_mode_poll():
         _last_mode = mode
         if managed and mode == 'animate':
             _send_mode(mode, active_anim_id=animlib.active_id(arm),
-                       time=frame_to_time(scene.frame_current_final, effective_fps(scene)))
+                       time=frame_to_time(scene.frame_current_final, effective_fps(scene), time_origin(scene)))
         else:
             _send_mode(mode)
     return _MODE_POLL_INTERVAL
@@ -2213,6 +2219,15 @@ def _on_load_post(*_args):
     scene = bpy.context.scene
     if scene is not None:
         scene.blockblend_enabled = False
+        # Older workspace projects stored only a per-action duration.
+        # Adopt the displayed range without replacing any unsaved edit.
+        if not scene.get('blockblend_range_owner'):
+            from . import animlib
+            arm = getattr(scene, 'blockblend_active_armature', None)
+            action = animlib.current_action(arm)
+            if action is not None and ('blockblend_length' in action or action.get('blockblend_timeline')):
+                scene['blockblend_range_owner'] = animlib.active_id(arm)
+                animlib.sync_active_range(scene, arm)
         scene.blockblend_status = "文件已切换，请开启同步"
         for attr in ("blockblend_last_error", "blockblend_anim_warning",
                      "blockblend_conflict_code", "blockblend_conflict_detail"):

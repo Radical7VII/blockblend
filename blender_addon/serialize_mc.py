@@ -954,7 +954,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
     - 空但非当前、内容里只有未同步 bone（如 molang-only 无法数值化）的
       一律不发（避免空转把 BB 侧这些关键帧清掉）。
     - 只输出已同步 bone 通道；通道独立帧集；时间=(frame−1)/fps；
-      length=(frame_end−1)/fps。
+      length=(frame_end−frame_start)/fps，旧动作默认起点为第 1 帧。
     """
     global _anim_last_binding, _anim_last_result
     from .animlib import is_managed
@@ -1091,7 +1091,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             return float(action.frame_end)
         native_action = (_al._g(arm, 'blockblend_native_rig')
                          and _al._g(action, 'blockblend_length') is None)
-        if (native or native_action) and action.frame_range[1] > 1:
+        if (native or (native_action and not _al._g(action, 'blockblend_timeline'))) and action.frame_range[1] > 1:
             return float(action.frame_range[1])
         _fs, fe = _cand_frames(action)
         return fe if fe is not None else float(getattr(scene, "frame_end", 250) or 250)
@@ -1145,17 +1145,23 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                              for channel in ("rotation", "position", "scale")}
         loop = _cand_loop(cand)
         end = _cand_end(cand)
+        start = 1
+        if registry_arm:
+            first = _cand_frames(cand)[0]
+            if first is not None:
+                start = first
+            if getattr(cand, 'use_frame_range', False):
+                start = float(cand.frame_start)
         strips = anim_bake.active_nla_strips(arm) if include_nla else []
         layer_frames, dependency_jumps = anim_bake.nla_sample_markers(strips)
         dependency_jumps.update(anim_bake.constant_boundaries(curves))
         if strips and not getattr(cand, "use_frame_range", False) and _cand_frames(cand)[1] is None:
             end = max(end, max(float(strip.frame_end) for strip in strips))
-        seconds = _al._g(cand, 'blockblend_length')
-        if (seconds is not None and not getattr(cand, 'use_frame_range', False)
-                and end == 1 + round(seconds * fps)):
-            length = seconds
-        else:
-            length = round(animation_length(end, fps), 4)
+        # The displayed range is authoritative, including for clips loaded
+        # from files that declared a slightly different duration in seconds.
+        length = round(animation_length(end, fps, start), 8 if standalone else 4)
+        bounded = standalone and registry_arm and (
+            _al._g(cand, 'blockblend_timeline') or _al._g(cand, 'blockblend_length') is not None)
         loop_end = end if loop == "loop" else None
         dependency_frames = layer_frames | {
             f for fc in curves for f, _, _ in anim_bake.key_points(fc)
@@ -1257,16 +1263,26 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                     source = sc.get("source", {}).get(bname, {}).get(chan)
                     curves_for_channel = native_curves[key]
                     exact = None
-                    if source and signature(curves_for_channel, pose_bones[bname], fps, loop, chan,
-                                            expressions) == source["signature"]:
+                    if (source and start == source.get("start", 1)
+                            and signature(curves_for_channel, pose_bones[bname], fps, loop, chan,
+                                          expressions) == source["signature"]):
                         exact = source["keys"]
                     elif (standalone and key not in non_euler_channels and not expressions
                           and not side_post.get(bname, {}).get(chan)):
-                        exact = authored_bezier(curves_for_channel, pose_bones[bname], fps, chan)
-                    if exact:
+                        exact = authored_bezier(curves_for_channel, pose_bones[bname], fps, chan, start=start)
+                    if exact and (not bounded or expressions or
+                                  all(0 <= k['time'] <= length + 1.e-7 for k in exact)):
                         preserved[key] = exact
                         per_bone[key] = {}
                         continue
+                if (bounded or start != 1) and any(f < start for f in frames):
+                    # Sample the boundary once instead of collapsing every
+                    # earlier keyframe onto game time zero.
+                    frames = {f for f in frames if f >= start} | {start}
+                if bounded and any(f > end for f in frames):
+                    # Blockbench can extend the animation to its last key.
+                    # Sample the cut without deleting Blender's source keys.
+                    frames = {f for f in frames if f <= end} | {end}
                 baked = anim_bake.bake_channel(
                     lambda frame: evaluate(frame, key), chan_fcs.get(key, ()), frames, chan,
                     affected=key in affected_channels, modifiers=key in modifier_channels,
@@ -1305,9 +1321,9 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                     continue
                 kfs: List[Any] = []
                 for f, (val, post, interp_out) in per_bone.get((bname, chan), {}).items():
-                    t = frame_to_time(f, fps)
+                    t = frame_to_time(f, fps, start)
                     kf_out: Dict[str, Any] = {
-                        "time": round(t, digits),
+                        "time": length if bounded and f == end else round(t, digits),
                         "value": [round(v, digits) for v in val],
                         "interpolation": interp_out,
                     }
@@ -1372,7 +1388,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             identity.identity()
             pb.matrix_basis = identity
     def restore_pose():
-        if ad is not None and hasattr(ad, "action_slot"):
+        if ad is not None and ad.action is not None and hasattr(ad, "action_slot"):
             try:
                 ad.action_slot = original_slot
             except Exception:
@@ -1462,6 +1478,11 @@ def _apply_rig_transform(payload, arm, centered_grid):
     if matrix is None:
         return
     location, rotation, scale = matrix.decompose()
+    # A workspace drop positions the editing instance, not the asset itself.
+    # Keep subsequent intentional rig transforms relative to that placement.
+    placement = arm.get('blockblend_workspace_placement')
+    if placement is not None:
+        location = tuple(float(v) - placement[i] for i, v in enumerate(location))
     if (max(abs(float(v)) for v in location) < 1e-7
             and abs(float(rotation.angle)) < 1e-7
             and max(abs(float(v)-1) for v in scale) < 1e-7):
@@ -2398,12 +2419,13 @@ def serialize_pose_preview(scene: Any, scale: float = 16.0, *, scoped=False) -> 
         nonzero = set(bones_out)
         bones_out.update(zero_out)
         _pose_last_sent = nonzero or None
+    from . import animlib
     frame = float(getattr(scene, "frame_current_final",
                           getattr(scene, "frame_current", 1)))
     fps = effective_fps(scene)
     return {
         "frame": frame,
-        "time": round(frame_to_time(frame, fps), 4),
+        "time": round(frame_to_time(frame, fps, animlib.time_origin(scene, arm)), 4),
         "armature": getattr(arm, "name", "?"),
         "bones": bones_out,
         **({"basis": basis_out} if scoped else {}),

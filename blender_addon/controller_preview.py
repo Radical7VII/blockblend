@@ -3,7 +3,7 @@ import math
 import json
 import re
 
-from . import animlib, coord, exporter_geo, molang_preview
+from . import animlib, coord, exporter_geo, molang_preview, motion_time
 
 
 _BUILTINS = {'state_time', 'anim_time', 'life_time', 'delta_time', 'time_stamp',
@@ -74,15 +74,8 @@ def advance(tree, scene, time, reset=False, *, select=True):
     clips = {}
     for uid, action in actions.items():
         entry = animlib.entry_for_id(arm, uid) or {}
-        end = (entry.get('frame_end') or action.get('blockblend_frame_end') or
-               scene.frame_end)
-        if scene.get('blockblend_range_owner') == uid:
-            end = scene.frame_end
-        length = action.get('blockblend_length')
-        if action.use_frame_range:
-            length = coord.animation_length(action.frame_end, fps)
-        elif length is None or end != 1 + round(length * fps):
-            length = coord.animation_length(end, fps)
+        start, end = motion_time.frame_range(scene, arm, dict(entry, id=uid), action)
+        length = coord.animation_length(end, fps, start)
         clips[uid] = dict(bones={}, length=length, loop=entry.get('loop', 'once'),
                           metadata=json.loads(action.get('blockblend_metadata', '{}')),
                           **{k: entry[k] for k in animlib.ANIM_FIELDS if k in entry})

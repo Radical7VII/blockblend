@@ -2,7 +2,7 @@
 import bpy
 
 from . import animlib
-from .ui import SIDEBAR_CATEGORY, _mcblend_arm, _panel_arm
+from .ui import _mcblend_arm
 
 
 def _target(context):
@@ -15,8 +15,8 @@ def _target(context):
         return None
     from .coord import frame_to_time
     scene = context.scene
-    t = frame_to_time(scene.frame_current_final,
-                      scene.render.fps / scene.render.fps_base)
+    t = frame_to_time(scene.frame_current_final, scene.render.fps / scene.render.fps_base,
+                      animlib.time_origin(scene, arm))
     return arm, pb, action, animlib.kf_time_key(t)
 
 
@@ -138,7 +138,8 @@ class BlockBlendMolangJump(bpy.types.Operator):
         import math
         from .coord import time_to_frame
         scene = context.scene
-        frame = time_to_frame(self.time, scene.render.fps / scene.render.fps_base)
+        frame = time_to_frame(self.time, scene.render.fps / scene.render.fps_base,
+                              animlib.time_origin(scene, _mcblend_arm(scene)))
         whole = math.floor(frame)
         scene.frame_set(whole, subframe=frame - whole)
         return {'FINISHED'}
@@ -170,18 +171,24 @@ def draw_keyframe_controls(layout, context):
 
 
 class BlockBlendMolangPanel(bpy.types.Panel):
-    bl_label = "Molang"
-    bl_idname = "GRAPH_EDITOR_PT_blockblend_molang"
-    bl_space_type = 'GRAPH_EDITOR'
-    bl_region_type = 'UI'
-    bl_category = SIDEBAR_CATEGORY
+    bl_label = "Molang 表达式"
+    bl_idname = "BLOCKBLEND_PT_motion_molang"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'object'
+    bl_parent_id = 'BLOCKBLEND_PT_motion_library'
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_order = 20
 
     @classmethod
     def poll(cls, context):
-        arm = _panel_arm(context)
-        return arm is not None and animlib.current_action(arm) is not None
+        from .motion_ui import editing
+        return editing(context) and animlib.current_action(_mcblend_arm(context.scene)) is not None
 
     def draw(self, context):
+        from . import props
+        for field in props._ANIM_MOLANG_PROPS:
+            self.layout.prop(context.scene, f"blockblend_anim_{field}")
         draw_keyframe_controls(self.layout, context)
 
 

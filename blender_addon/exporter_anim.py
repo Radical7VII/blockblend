@@ -77,6 +77,10 @@ def parse_track(channel, track):
 def parse_file(path):
     path = Path(path)
     animations = json.loads(path.read_text(encoding='utf-8-sig'))['animations']
+    return parse_entries(path, animations)
+
+
+def parse_entries(path, animations):
     group = path.name.removesuffix(SUFFIX) if path.name.endswith(SUFFIX) else path.stem
     result = []
     for name, raw in animations.items():
@@ -144,13 +148,16 @@ class AnimationImport:
             action = self.data.actions.new(anim['name'])
             self.created.append(action)
             action['export_group'] = anim['export_group']
-            action['blockblend_length'] = anim['length']
+            action['blockblend_timeline'] = True
             metadata = dict(anim.get('metadata') or {})
             if action.name != anim['name']:
                 metadata.update(original=anim['name'], assigned=action.name)
             action['blockblend_metadata'] = json.dumps(metadata, ensure_ascii=False)
+            # Enclose the final subframe, even if it is a fraction past the
+            # nearest integer. Never crop an imported end pose on first edit.
+            last = math.ceil(coord.time_to_frame(anim['length'], self.fps))
             animlib.add_entry(self.data, self.armature, action, loop=anim['loop'],
-                              frame_start=1, frame_end=1 + round(anim['length'] * self.fps),
+                              frame_start=1, frame_end=max(1, last),
                               extra=anim['extra'])
             yield True
             sidecar = {}

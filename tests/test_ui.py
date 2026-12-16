@@ -222,10 +222,12 @@ def test_menu_func_import_adds_operator(ui):
         "blockblend.import_json", text="BlockBlend (.bbmodel / .json)",
         icon='FILE_FOLDER')
     layout.operator.assert_any_call("blockblend.import_animation", icon='ACTION')
-    items = [types.SimpleNamespace() for _ in range(3)]
+    layout.operator.assert_any_call("blockblend.asset_browser", text="BlockBlend 组件资产浏览器", icon='ASSET_MANAGER')
+    items = [types.SimpleNamespace() for _ in range(len(ui._EXPORT_KINDS) + 2)]
     layout.operator.side_effect = items
     ui.menu_func_export(types.SimpleNamespace(layout=layout), None)
-    assert [op.kind for op in items] == ['bbmodel', 'geo', 'current']
+    assert [op.kind for op in items[:-2]] == [k for k, _ in ui._EXPORT_KINDS]
+    assert items[-1].write
 
 
 def test_register_attaches_file_import_menu(ui):
@@ -353,40 +355,21 @@ def _native_context(mode='ACTION'):
                                  space_data=types.SimpleNamespace(mode=mode)), action
 
 
-def test_action_editor_header_and_sidebar(ui):
-    from blender_addon import molang_ui
+def test_animation_tools_leave_native_editors_untouched(ui):
+    from blender_addon import molang_ui, props
+    assert not any(owner.startswith(('DOPESHEET_', 'GRAPH_')) for owner, _ in ui._UI_CALLBACKS)
+    assert not any(getattr(cls, 'bl_space_type', '') in ('DOPESHEET_EDITOR', 'GRAPH_EDITOR')
+                   for cls in ui._classes + molang_ui._CLASSES)
     context, action = _native_context()
     layout = mock.MagicMock()
-    panel = ui.BLOCKBLEND_PT_action_editor
-    assert (panel.bl_space_type, panel.bl_region_type, panel.bl_category) == (
-        'DOPESHEET_EDITOR', 'UI', 'BlockBlend')
-    assert panel.poll(context)
-    assert panel in ui._classes
-    ui.draw_action_header(types.SimpleNamespace(layout=layout), context)
-    assert layout.row.return_value.operator.call_args_list == [
-        mock.call("blockblend.anim_find", text="", icon='VIEWZOOM'),
-        mock.call("blockblend.anim_loop", text="保持")]
-
-    layout.reset_mock()
+    panel = molang_ui.BlockBlendMolangPanel
+    assert (panel.bl_space_type, panel.bl_region_type, panel.bl_context, panel.bl_parent_id) == (
+        'PROPERTIES', 'WINDOW', 'object', 'BLOCKBLEND_PT_motion_library')
     panel.draw(types.SimpleNamespace(layout=layout), context)
-    for field in ("loop", "anim_time_update", "blend_weight", "start_delay", "loop_delay"):
-        assert any(call.args[:2] == (context.scene, f"blockblend_anim_{field}")
-                   for call in layout.prop.call_args_list)
-    assert not any(call.args[:2] == (action, "frame_end")
-                   for call in layout.row.return_value.prop.call_args_list)
-    for operator in ("anim_new", "anim_dup", "anim_rename", "anim_delete"):
-        assert not any(call.args[0] == f"blockblend.{operator}"
-                       for call in layout.row.return_value.operator.call_args_list)
-    edit = layout.box.return_value.column.return_value.row.return_value
+    for field in props._ANIM_MOLANG_PROPS:
+        layout.prop.assert_any_call(context.scene, f"blockblend_anim_{field}")
+    edit = layout.column.return_value.row.return_value
     assert edit.operator.call_args.args[0] == "blockblend.molang_edit"
-    assert molang_ui.BlockBlendMolangPanel.bl_space_type == 'GRAPH_EDITOR'
-    assert molang_ui.BlockBlendMolangPanel.poll(context)
-
-    context.space_data.mode = 'DOPESHEET'
-    layout.reset_mock()
-    ui.draw_action_header(types.SimpleNamespace(layout=layout), context)
-    assert not panel.poll(context)
-    assert not layout.mock_calls
 
 
 def test_native_properties_panels_poll_and_draw(ui):
@@ -511,23 +494,25 @@ def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
     panel = types.SimpleNamespace(layout=layout)
     ui.BlockBlendPanel.draw(panel, context)
     layout.template_list.assert_not_called()
-    layout.row.return_value.operator.assert_any_call("blockblend.import_animation", text="导入动画", icon='ACTION')
+    layout.operator.assert_any_call("blockblend.open_asset_editor", text="组件资产编辑器", icon='ASSET_MANAGER')
     assert model_ui.BlockBlendModelPanel.poll(context)
     model_ui.BlockBlendModelPanel.draw(panel, context)
     layout.prop.assert_any_call(cube, "blockblend_cube_inflate", text="外扩 (px)")
     layout.row.return_value.operator.assert_any_call("blockblend.mirror_selected", icon='MOD_MIRROR')
+    assert not ui.BlockBlendExportPanel.poll(context)
+    scene.objects[0]['blockblend_path_geo'] = 'prior.geo.json'
     assert ui.BlockBlendExportPanel.poll(context)
     ui.BlockBlendExportPanel.draw(panel, context)
-    layout.prop.assert_any_call(context.scene.objects[0].animation_data.action, 'blockblend_export_group')
     operators = [call.args[0] for call in layout.mock_calls if call[0].endswith('operator')]
-    for name in ('import_json', 'texture_template', 'mirror_selected', 'open_action_editor'):
+    assert not {'blockblend.import_json', 'blockblend.import_animation'}.intersection(operators)
+    for name in ('texture_template', 'mirror_selected', 'open_action_editor'):
         assert operators.count('blockblend.' + name) == 1
-    assert operators.count('blockblend.export_asset') == len(ui._EXPORT_KINDS)
+    assert operators.count('blockblend.export_asset') == 1
     assert not any(call.args[1] == 'blockblend_sync_camera' for call in layout.prop.call_args_list)
     ui.BlockBlendMorePanel.draw(panel, context)
-    layout.prop.assert_any_call(scene, "blockblend_sync_camera")
     drawn_props = {call.args[1] for call in layout.prop.call_args_list if len(call.args) >= 2}
     for low_freq in (
+        "blockblend_sync_camera",
         "blockblend_bb_auto_sync",
         "blockblend_live_pose",
         "blockblend_sync_selection",
@@ -535,7 +520,7 @@ def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
         "blockblend_replace_on_pull",
     ):
         assert low_freq not in drawn_props
-    layout.operator.assert_any_call("blockblend.anim_find", text="Walk · 保持", icon='VIEWZOOM')
+    assert "blockblend.anim_find" not in operators
     layout.row.return_value.operator.assert_any_call("preferences.addon_show", text="", icon='PREFERENCES')
     assert not any(call.args[0] in {'blockblend.add_cube', 'blockblend.new_model',
                                     'blockblend.anim_new', 'blockblend.anim_dup'}

@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bpy
 from mathutils import Matrix
 import blender_addon
-from blender_addon import animlib, jsonimport, molang_ui, props, serialize_mc, ui
+from blender_addon import animlib, jsonimport, molang_ui, motion_ui, props, serialize_mc, ui
 from blender_addon.loader import payload_to_geometry
 
 
@@ -78,7 +78,8 @@ try:
     arm.select_set(True)
     bpy.ops.object.mode_set(mode='POSE')
     arm.data.bones.active = arm.data.bones["hand.L"]
-    arm.pose.bones["hand.L"].select = True
+    pose_bone = arm.pose.bones["hand.L"]
+    (pose_bone if hasattr(pose_bone, "select") else pose_bone.bone).select = True
     assert bpy.context.active_pose_bone.name == "hand.L"
     assert bpy.ops.blockblend.add_cube(name='finger.L', size_x=2, size_y=4, size_z=6) == {'FINISHED'}
     finger = bpy.data.objects["finger.L"]
@@ -131,8 +132,9 @@ try:
     assert set(reflected["uv"]) == set(source["uv"])
     assert reflected["uv"]["east"]["uv"] != source["uv"]["east"]["uv"]
 
-    assert ui.BLOCKBLEND_PT_action_editor.poll(
-        SimpleNamespace(scene=scene, space_data=SimpleNamespace(mode='ACTION')))
+    assert motion_ui.BLOCKBLEND_PT_motion_library.poll(
+        SimpleNamespace(scene=scene, object=arm, area=SimpleNamespace(type='PROPERTIES'),
+                        space_data=SimpleNamespace(context='OBJECT')))
     arm.animation_data_create()
     a = bpy.data.actions.new("Molang")
     arm.animation_data.action = a
@@ -156,7 +158,7 @@ finally:
 
 for name, callback in ui._UI_CALLBACKS:
     assert callback not in getattr(bpy.types, name)._dyn_ui_initialize()
-for cls in (*ui._classes, *molang_ui._CLASSES):
+for cls in (*ui._classes, *molang_ui._CLASSES, *motion_ui._CLASSES):
     assert not cls.is_registered
 assert not hasattr(bpy.types.Scene, 'blockblend_anim_loop')
 assert not hasattr(bpy.types.Object, 'blockblend_cube_inflate')

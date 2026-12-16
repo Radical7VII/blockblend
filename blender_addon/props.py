@@ -2,8 +2,21 @@
 import bpy
 
 
+def _workspace_visibility(self, context):
+    if context.scene and context.view_layer and hasattr(context.scene, 'blockblend_isolate_models'):
+        from .workspace_ui import show_active
+        show_active(context.scene, context)
+
+
 class BlockBlendPreferences(bpy.types.AddonPreferences):
     bl_idname = __package__
+    workspace_directory: bpy.props.StringProperty(name="默认组件目录", subtype='DIR_PATH')
+    workspace_isolate: bpy.props.BoolProperty(name="切换时仅显示活动组件模型", default=True,
+                                              update=_workspace_visibility)
+    workspace_default_size: bpy.props.IntProperty(name="默认缩略图大小", default=96, min=32, max=256)
+    workspace_material_preview: bpy.props.BoolProperty(
+        name="打开带贴图模型时从实体模式切换到材质预览", default=True)
+    workspace_frame: bpy.props.BoolProperty(name="打开组件模型时将模型完整显示在视口中", default=True)
 
     # 低频设置：在 Preferences > Add-ons > BlockBlend 中操作（Blender 5.x 要求
     # 类内注解声明，register_class 时才收集进 RNA；运行时赋值不生效）
@@ -59,6 +72,13 @@ class BlockBlendPreferences(bpy.types.AddonPreferences):
 
     def draw(self, context):
         layout = self.layout
+        box = layout.box()
+        box.label(text="基岩版资产浏览器", icon='ASSET_MANAGER')
+        box.prop(self, 'workspace_directory')
+        box.prop(self, 'workspace_default_size')
+        box.prop(self, 'workspace_isolate')
+        box.prop(self, 'workspace_material_preview')
+        box.prop(self, 'workspace_frame')
 
         box = layout.box()
         box.label(text="连接与同步", icon='LINKED')
@@ -118,6 +138,9 @@ def _poll_active_armature(self, obj):
 
 def _on_active_armature_changed(self, context):
     """切换活动模型时失效缓存；若已开启自动同步则调度同步。"""
+    if context and getattr(context, 'view_layer', None) and hasattr(self, 'blockblend_isolate_models'):
+        from .workspace_ui import show_active
+        show_active(self, context)
     try:
         from . import watcher
         watcher.on_active_model_changed(self)

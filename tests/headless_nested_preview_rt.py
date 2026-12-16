@@ -199,13 +199,14 @@ def run(root):
     project = root/'model.bbmodel'
     asset_io.export(s, arm, 'bbmodel', project)
     raw = json.loads(project.read_text())
-    assert str(root) not in project.read_text()
+    assert json.dumps(str(root.resolve()), ensure_ascii=False)[1:-1] not in project.read_text()
     assert raw['variable_placeholder_buttons'][0]['value'] == .5
     assert len(raw['animation_controllers']) == 2
     assert controllers.from_project(raw['animation_controllers'])[0]['animation_controllers'] == doc['animation_controllers']
     arm.blockblend_write_effect_paths = True
     asset_io.export(s, arm, 'bbmodel', project)
-    assert str(root/'sounds/ping.wav') in project.read_text()
+    # The exporter resolves short Windows paths before JSON escaping.
+    assert json.dumps(str(root.resolve()/'sounds/ping.wav'), ensure_ascii=False) in project.read_text()
     saved = root/'scene.blend'
     bpy.ops.wm.save_as_mainfile(filepath=str(saved))
     bpy.ops.wm.open_mainfile(filepath=str(saved))

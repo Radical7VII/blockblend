@@ -81,7 +81,10 @@ with TemporaryDirectory() as tmp:
     assert not job.warnings and animlib.current_action(arm)['export_group'] == 'idle'
     asset_io.export(scene, arm, 'batch', folder / 'out')
     anim = json.loads((folder / 'out' / path.name).read_text())['animations']['test']
-    assert anim['animation_length'] == .275 and anim['loop'] == 'hold_on_last_frame'
+    # Imported timestamps may lie between whole frames. The duration always
+    # follows the editable scene range, including on the first batch export.
+    assert (scene.frame_start, scene.frame_end) == (1, 8)
+    assert anim['animation_length'] == round(7 / 24, 8) and anim['loop'] == 'hold_on_last_frame'
     assert bpy.ops.blockblend.anim_dup() == {'FINISHED'}
     duplicate = animlib.current_action(arm)
     assert duplicate.blockblend_export_group == 'idle'

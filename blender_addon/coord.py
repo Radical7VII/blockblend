@@ -354,8 +354,7 @@ def payload_fingerprint(payload: Dict) -> str:
 #   length = (frame_end - 1) / effective_fps
 #
 # Minecraft/Blockbench 动画 JSON 存**秒**，不是 24 格。Blender 不必改成 24fps：
-# 30fps 下帧 31 = 1.0s，24fps 下帧 25 = 1.0s。锚点永远是帧 1（Blender 默认
-# 起始帧），不是 scene.frame_start。
+# 默认锚点为帧 1。动作库会显式传入每条动作的开始帧。
 
 
 def effective_fps(scene, default: float = 24.0) -> float:
@@ -370,22 +369,26 @@ def effective_fps(scene, default: float = 24.0) -> float:
     return fps / base
 
 
-def frame_to_time(frame: float, fps: float) -> float:
-    """Blender 帧号 → 秒。mcblend：帧 1 → 0s。"""
+def frame_to_time(frame: float, fps: float, start: float = 1) -> float:
+    """Blender 帧号 → 相对动作开始帧的秒数。"""
     f = float(fps) if float(fps) > 0.0 else 24.0
-    return max((float(frame) - 1.0) / f, 0.0)
+    return max((float(frame) - start) / f, 0.0)
 
 
-def time_to_frame(time: float, fps: float) -> float:
-    """秒 → Blender 帧号。0s → 帧 1。"""
+def time_to_frame(time: float, fps: float, start: float = 1) -> float:
+    """秒 → Blender 帧号。0s → 动作开始帧。"""
     f = float(fps) if float(fps) > 0.0 else 24.0
-    return 1.0 + float(time) * f
+    frame = float(start) + float(time) * f
+    # Older JSON exports used seven decimal places. E.g. 5 / 24 became
+    # 0.2083333, landing just left of frame 6. Correct only that rounding
+    # noise, never quantize genuine off-grid keys such as 0.12 s at 24 fps.
+    nearest = round(frame)
+    return float(nearest) if abs(frame-nearest) <= min(1.e-5, f*5.01e-8) else frame
 
 
-def animation_length(frame_end: float, fps: float) -> float:
-    """mcblend：`(frame_end − 1) / fps`。"""
-    f = float(fps) if float(fps) > 0.0 else 24.0
-    return max(float(frame_end) - 1.0, 0.0) / f
+def animation_length(frame_end: float, fps: float, start: float = 1) -> float:
+    """Duration in seconds, measured in frame intervals."""
+    return frame_to_time(frame_end, fps, start)
 
 
 def camera_to_bb(position, target, ortho, *, centered_grid=True, zoom=None, fov=None):
