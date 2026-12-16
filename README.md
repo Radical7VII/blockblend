@@ -1,8 +1,11 @@
 # BlockBlend
 
-BlockBlend 让你在 **Blender** 中独立制作并导出基岩版模型、动画与贴图。需要实时对照时，还可以连接 **Blockbench**，双向编辑 Bedrock 实体与 Generic 模型。
+BlockBlend 让你在 **Blender** 中独立制作并导出基岩版模型、动画、动画控制器与贴图。需要实时对照时，还可以连接 **Blockbench**，双向编辑 Bedrock 实体与 Generic 模型。
 
-它以 **Blender-First（Blender 原生为主导、Blockbench 实时预览与双向互补）** 为设计核心：你可以在 Blender 中用原生工具完成方块/网格建模、UV 展开、多动画管理、IK/约束动画烘焙与 Molang 预览，操作确认后自动增量同步到 Blockbench；同时，你在 Blockbench 中完成的建模、UV、贴图画笔绘制、选区与动画播放也会实时回传到 Blender，让两个软件如同在协同编辑同一份工程。
+> **[方块建模、箱型 UV 与吸附](docs/modeling-workflow.md)** · **[动画、嵌套控制器与效果预览](docs/animation-workflow.md)** · **[双端实测及复现步骤](docs/preview-comparison.md)**
+> 请使用当前源码或本次预览包体验方块面板、Molang、粒子、声音和负尺寸外壳。下文的 v0.2.0 历史发布包不含这些新增功能。
+
+从默认 Cube 开始，或用 **Shift+A → 网格 → 立方体** 添加零件。在物体模式下按 `I` 插入关键帧，用原生动作编辑器和曲线编辑器修改动画。选中方块就能从 **文件 → 导出** 写出 `.bbmodel`、`.geo.json` 和 `.animation.json`。只有需要关节或控制器时才需要骨架。
 
 ---
 
@@ -13,13 +16,16 @@ BlockBlend 让你在 **Blender** 中独立制作并导出基岩版模型、动�
   - **Blockbench → Blender 原地热同步**：在 Blockbench 修改几何、骨骼、动画或使用画笔（Paint Mode）绘制贴图并确认后，原地更新 Blender 中的活动模型、动作库与同名打包图像。
   - **交互状态协同**：自动联动 **编辑/姿态模式**、**当前活动动画**、**时间轴播放头**、**选区**，以及可选的 **3D 视口视角**，并自动将 Blockbench 的多轨叠加动画与 Molang 变量带入 Blender 预览。
 - **Blender 原生建模与属性面板**：
-  - 支持在 Blender 中直接新增像素尺度方块（`Shift+A → 网格 → BlockBlend 方块`）与 `X 镜像复制`。
+  - **N → 方块** 提供像素边长和[箱型 UV 与贴图](docs/modeling-workflow.md#贴图模板)。原生 `S` 与缩放手柄可按每个方块的边长取整。生成时预览 UV 和 PNG 尺寸，默认贴合实际宽高，也能用 Blockbench 的两种正方形规则。缩放确认后可自动扩图或裁掉透明边。移动使用原生增量或绝对网格，UV 编辑器按图像像素角点对齐，绘制使用 Texture Paint。
+  - 支持普通立方体、`Shift+D` 副本和通过 `Ctrl+P → 骨骼` 刚性绑定的方块。
   - **物体属性 / 骨骼属性** 直接集成 `外扩 (px)`、`镜像 UV`、Poly Mesh `着色` 与 `在 Blockbench 中隐藏`。
   - 支持将绑定到骨架的新网格以 **Poly Mesh**（基岩版 Blockbench 需搭配 MesHY）同步或导出。
 - **高保真动画与 Molang 工作流**：
   - 原生使用 Blender **Dope Sheet → 动作编辑器**（`Action Editor`）新建、复制、重命名、切换与管理多条动画；支持 `单次 / 循环 / 保持（hold）` 三态与手动帧范围。
-  - **自适应动画烘焙**：自动处理 IK 链、骨骼约束、驱动器、未受管控制骨、F-Curve 修改器、用户 NLA 轨道、Bezier 曲线、四元数与多圈旋转，以及 `hold`/零缩放奇异帧，保证 Blender 与 Blockbench 播放效果一致。
-  - **Molang 支持**：支持编辑、跳转与保留表达式关键帧及动画级 Molang 字段，并可通过本机 Node.js 在 Blender 内本地实时预览求值效果。
+  - **插值与烘焙**保留未改动的 Catmull-Rom、贝塞尔手柄和双值关键帧。IK、骨骼约束、驱动器、F-Curve 修改器、用户 NLA 等复杂动画按求值结果采样。
+  - **节点式动画控制器**支持动作和子图槽、独立播放时钟、条件转移、权重、混合及进入退出脚本。播放时可用数字键测试分支，导出父图会带上引用的子图。
+  - **Molang 与效果预览**支持从动作生成开关和滑块，在时间轴或控制器里看挂点粒子、听音效。可关联客户端实体解析资源和动画别名。
+  - **负尺寸渲染**保留有符号的方块、膨胀、镜像 UV 和反向外壳。选中方块后在 N → BlockBlend 切换贴图面向。点击「Blockbench 光照」可在材质预览和渲染时使用默认方向光照近似。
 
 ---
 
@@ -27,7 +33,7 @@ BlockBlend 让你在 **Blender** 中独立制作并导出基岩版模型、动�
 
 - **Blender**：3.6 及以上（推荐 4.4 – 5.3）
 - **Blockbench**：仅对比预览需要桌面版（插件需使用桌面端 `net` 模块监听本地端口）
-- **Node.js**：仅在 Blender 预览或数值烘焙 Molang 表达式时需要
+- **Node.js 18 或更新版本** 用于本地运行 MolangJS 1.7.1、Wintersky 1.4.0、控制器和表达式数值烘焙。依赖已随 Blender 插件打包。普通关键帧编辑和控制器文件读写无需启动 Node.js。
 
 ---
 
@@ -66,17 +72,19 @@ BlockBlend 让你在 **Blender** 中独立制作并导出基岩版模型、动�
 
 ## 从模型到资源包
 
-1. 打开 3D 视图的 **N → BlockBlend**，导入 `.geo.json` 或 `.bbmodel`。每次导入新建一套骨架和方块，不覆盖当前模型。也可以从 File → Import 进入。
-2. 复制、移动或缩放方块，在 UV 编辑器中修改矩形面，给材质指定图像纹理。选中骨骼后点「新建挂点」创建可移动、可旋转的 Locator。需要整数像素时再用「吸附像素网格」。
-3. 从 N 面板或 **File → Import → BlockBlend Bedrock Animation (.animation.json)** 追加动作。文件名去掉 `.animation.json` 后就是分组。可新建、复制、切换 Action，修改分组、帧长和循环（单次、循环、保持末帧），在 Pose Mode 按 I 插帧。
-4. 「导出」区选择目标；成功后用该行的刷新按钮按上次路径重新导出。路径随骨架保存在 `.blend`。模型也可用 **File → Export → BlockBlend Bedrock Model (.geo.json)**。
+1. 选默认立方体或按 **Shift+A → 网格 → 立方体**，打开 **N → 方块**。要修改现有资源，可从 **N → BlockBlend** 导入 `.geo.json` 或 `.bbmodel`。
+2. 用 `S` 缩放、`G` 移动方块。新模型可点「生成箱型 UV 与贴图」，再点「编辑 UV」进入原生 UV 编辑器。已有逐面 UV 的模型可以沿用原图。选中骨骼后点「新建挂点」创建可移动、可旋转的 Locator。
+3. 给独立方块在物体模式按 `I`，或给绑定后的姿态骨骼按 `I`。也可以选中现有骨架，从 **文件 → 导入** 追加 `.animation.json`。
+4. 需要状态机时选骨架，在 **N → BlockBlend → 动画控制器** 新建或导入状态图。点击状态里的铅笔按钮打开对应动作，用节点顶栏「预览」检查过渡。
+5. 从 **文件 → 导出** 或 **N → BlockBlend** 选择目标。普通立方体按选区导出，普通骨架按当前动作导出。使用了动作库的模型还可按组批量导出、记录路径和重新导出。
 
 | 输出 | 选择 |
 |---|---|
-| `.geo.json` 1.12.0 | 默认 `geometry.<骨架名>`，可改标识符；默认按旋转、外扩后的方块和网格包围盒计算可见范围，也可手填宽、高、中心偏移。未修改的盒式 UV 保留偏移，修改后按面输出。 |
-| `.animation.json` 1.8.0 | 当前 Action、指定分组，或按组批量输出到目录（每组一个文件）。纯数值模式保留静态轨，沿用智能烘焙处理复杂曲线；跳变前最多提前 0.0001 秒追加前值。要精确保留 `pre/post`、表达式和动画级 Molang 字段，取消勾选纯数值。表达式求值需要 Node.js，结果依赖预览变量，并非游戏运行时状态。 |
+| `.geo.json` 1.12.0 | 默认 `geometry.<骨架名>`，可改标识符。默认按旋转、外扩后的方块和网格包围盒计算可见范围，也可手填宽、高、中心偏移。整体平移箱型 UV 后保留新偏移，单独修改矩形面后按面输出。 |
+| `.animation.json` 1.8.0 | 导出当前 Action、指定分组或按组批量输出。界面默认保留 `pre/post`、Catmull-Rom、表达式和动画级 Molang 字段。可勾选纯数值烘焙，复杂曲线和跳变使用采样近似，表达式取决于测试变量。 |
+| `.animation_controllers.json` | 3D 视图的「动画控制器」面板可导出当前模型全部控制器，节点顶栏导出当前图和引用的子图。 |
 | `.hitbox.json` 1.0 | 随动画自动配对，或只导出当前动作的判定框与刀光轨。只写有生效标记的动作与 tick。 |
-| `.bbmodel` 5.0 / PNG | 工程含骨架、挂点、动作和内嵌贴图；也可把引用的图像单独导出到资源包贴图目录。 |
+| `.bbmodel` 5.0 / PNG | 工程含骨架、挂点、动作、动画事件、控制器、预览变量和内嵌贴图。也可把引用的图像单独导出到资源包贴图目录。 |
 
 跨型号共用的动画可能引用当前模型没有的骨骼。这些轨道保存在 Action 中，不能在当前骨架上摆姿；导出动画仍会还原。工程中用不参与模型导出的空组承接它们，原始几何不增加骨骼。
 
@@ -104,7 +112,7 @@ for kind in ('hitbox', 'trail'):
 
 读取协议：顶层 `format_version: "1.0"`、`fps`、`units: "blocks"`、`scale_applied`（默认 1）。`animations[完整动画名]` 下有 `animation_length`（秒）和 `frames[十进制 tick 字符串]`。缺帧即未激活，不能延用上一帧。每帧含 `hitboxes` 和 `trails` 两个数组；每项有 `name`、`hit_group`（空时用完整动画名）、`damage_mult`、`impact_mult`、`stop_ticks`、`vfx_tag`。框另有 `center`、`half_extents` 和与半长一一对应的三条右手正交单位向量 `axes`；轨另有 `base`、`tip`。点相对骨架原点，16 像素为 1 方块，+X 模型左、+Y 上、−Z 前。`--scale` 已乘入点和半长，不要重复缩放。
 
-## Blender 5.2 无头制作
+## Blender 无头制作
 
 在仓库根目录运行。`blender` 可换成 Blender 5.2 可执行文件的完整路径；已有 `.blend` 要放在 `--python` 之前。动画输入可以是目录或多个文件。多骨架时用 `--armature 名称` 选择。
 
@@ -119,6 +127,7 @@ blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- exp
 blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-hitbox --group walk --fps 30 --scale 1 -o behavior/walk.hitbox.json
 blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-bbmodel -o out/rig.bbmodel
 blender -b animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- export-png -o out/textures/entity
+blender -b --addons blender_addon animated.blend --python-exit-code 1 -P tools/blockblend_cli.py -- compare-pose walk.bbpose.json -o out/walk.report.json
 blender -b --python-exit-code 1 -P tools/blockblend_cli.py -- roundtrip-check rig.geo.json animations/ --texture paint.png
 ```
 
@@ -147,9 +156,9 @@ blender -b --python-exit-code 1 -P tools/blockblend_cli.py -- roundtrip-check ri
 打开 3D 视口右侧边栏 `BlockBlend`：
 
 - **活动模型选择器**：当场景中有多套 BlockBlend 模型时，在此选择当前参与同步与动画编辑的「活动模型」（新导入的模型会自动设为活动模型）。
-- **动画摘要与方块快捷操作**：显示当前活动动画名与循环状态；选中方块时显示 `外扩 (px)`；提供 **「BlockBlend 方块」** 与 **「X 镜像复制」** 快捷按钮。
+- 选中普通立方体会显示导出选区和原生动作编辑器入口。选中已登记模型时还会显示当前动作、基岩版循环状态和 X 镜像复制。
 
-- **文件与网格工具**：导入模型和动画、编辑分组、吸附像素网格、创建挂点、独立导出和重导。原有「导出基岩版 Poly Mesh」可单独输出 MesHY 网格。
+- **文件与网格工具**可用于导入模型和动画、编辑分组、位置与尺寸取整、创建挂点、独立导出和重导。原有「导出基岩版 Poly Mesh」可单独输出 MesHY 网格。
 
 #### 折叠子面板：Blockbench 实时对比预览（可选）
 
@@ -164,9 +173,7 @@ blender -b --python-exit-code 1 -P tools/blockblend_cli.py -- roundtrip-check ri
 
 ### 2. 建模、UV 与显隐控制
 
-- **添加方块（BlockBlend 方块）**：
-  - 入口：`Shift+A → 网格 → BlockBlend 方块`，或 N 面板「BlockBlend 方块」按钮。
-  - 在弹窗中设置名称与像素宽高深（默认 `16 缩放 = 1m`），若当前选中了骨架或骨骼，方块会自动绑定到对应骨骼。
+- **添加方块**用 Blender 原生的 `Shift+A → 网格 → 立方体`。1 Blender 单位等于 16 个模型像素。每个物体保持八个角、六个矩形面。需要关节时选方块，再选骨架并在姿态模式选择骨骼，用 `Ctrl+P → 骨骼` 绑定。
 - **X 镜像复制**：
   - 选中一个或多个对象，在 N 面板点击 **「X 镜像复制」**，自动以 X 轴镜像生成对称方块或网格，并智能替换命名（如 `left` ↔ `right`、`Left` ↔ `Right`、`.L` ↔ `.R`）。
 - **方块与 Poly Mesh 属性**（`属性面板 → 物体属性 → BlockBlend`）：
@@ -178,30 +185,24 @@ blender -b --python-exit-code 1 -P tools/blockblend_cli.py -- roundtrip-check ri
   - 严格方块会按 Blender 当前 UV 层反算六面 UV 矩形与 0/90/180/270° 旋转；支持多材质槽映射 Blockbench 的逐面贴图。
   - 在 Blockbench **Paint Mode** 中绘制贴图后，Blender 中同名打包图像会自动原地刷新（无需重新导入模型）。
 - **Poly Mesh 同步注意**：
-  - 绑定到受管理骨架骨骼的新网格会按 Poly Mesh 通道同步。若你的 Blockbench 工程为基岩版格式，请先在 Blockbench 中安装并启用 [MesHY](https://github.com/Shadowkitten47/Meshy) 插件，否则 Blockbench 会拒绝应用 Poly Mesh 并给出提示。
+  - 绑定到已导入模型骨骼的新网格，规则长方体走方块通道，其他拓扑走 Poly Mesh 通道。若你的 Blockbench 工程为基岩版格式，使用 Poly Mesh 需要在 Blockbench 安装并启用 [MesHY](https://github.com/Shadowkitten47/Meshy) 插件。
 
 ---
 
 ### 3. 动画与多动画管理
 
-BlockBlend 直接与 Blender 原生动画系统打通，不再把大量动画按钮堆在 N 面板：
+在 3D 视图的 **N → BlockBlend** 中点击「打开动作编辑器」。插件会复用当前工作区里的动作编辑器，或在视口下方新开一个。
 
 #### 创建与管理多个动画
-你可以通过以下任意方式创建或切换动画：
-1. **Dope Sheet → 动作编辑器（Action Editor）顶部栏**：使用 Blender 原生的动作选择器与 `+ New` 按钮新建或切换动作；只要将动作挂到受管理的骨架上，插件会自动为其分配独立动画 ID 并同步到 Blockbench。
-   - 顶部栏右侧还集成了快捷切换 **循环形式（单次 / 循环 / 保持）** 与 **删除动画** 按钮。
-2. **动作编辑器右侧边栏（`N` 键 → `Action` 标签页 → `BlockBlend 动画`）**：
-   - `+` **新建动画**：直接创建并绑定一条新的 BlockBlend 动画。
-   - **复制 / 重命名 / 删除动画**：对当前动画制作独立副本、重命名（保留动画 ID，不重复建轨）或彻底从工程移除。
-   - **循环形式**：支持 `单次（once）`、`循环（loop）`、`保持（hold）` 三态。
-   - **手动动作范围** 与 **「从场景对齐动作范围」**：可为每条动画单独设定起始/结束帧；未开启时跟随场景结束帧，动画时长公式为 `(结束帧 − 1) / FPS`（第 1 帧对应 `0` 秒）。
-   - **动画级 Molang 字段**：编辑 `动画时间更新`、`混合权重`、`开始延迟`、`循环延迟`。
-3. **直接按 `I` 插帧**：在姿态模式下选中骨骼按 `I` 插帧，Blender 会自动创建 Action 并被插件登记同步。
+
+1. 使用原生动作编辑器的选择器、New、复制和名称框。没有动作时，在物体或姿态模式按 `I` 即可创建。时长以第 1 帧为 0 秒，手动范围在 Blender 的 Action 属性中设置。
+2. 多选独立方块时，把各自当前动作按时间线合并为一段，活动物体的动作名优先。导出使用第 1 帧作为几何基准，在文件中按物体原点分组，场景里保留原始对象和可编辑曲线。
+3. 在原生骨架上首次新建或导入控制器、添加基岩版事件或导入动作时，插件会登记现有骨架与当前 Action。对已登记的骨架，**N → Action → BlockBlend 动画** 提供单次、循环、保持、分组、Molang 和事件设置。放大镜可按名称或分组查找本模型动作。取消关联会保留动作库里的条目。
 
 #### 实时摆骨与动画烘焙
-- **模式与姿态联动**：进入姿态模式时，如果偏好设置了「自动切换 REST/POSE」，骨架会自动切为 `POSE` 位置（对象/编辑模式自动回到 `REST` 静止位置），并与 Blockbench 动画模式保持一致。
+- 对导入的模型，「自动切换 REST/POSE」会在姿态模式显示 `POSE`，在物体和编辑模式显示 `REST`。原生骨架继续使用 Blender 自己的姿态显示设置。
 - **实时摆骨预览**：在姿态模式下拖动骨骼（不插帧）会在 Blockbench 实时预览当前帧姿势；随后按 `I` 插帧时预览平滑移交给真实关键帧，不会跳回上一帧。
-- **复杂动画自适应烘焙**：若骨骼使用了 IK 约束、复制旋转/位置等骨骼约束、驱动器、未受管控制骨、F-Curve 修改器、用户 NLA 叠加轨道、Bezier 插值、四元数或多圈旋转，插件会在同步时自适应细分采样与简化，在 Blockbench 中还原 1:1 播放效果。
+- **复杂动画自适应烘焙**会对 IK 约束、复制旋转或位置、驱动器、未受管控制骨、F-Curve 修改器、用户 NLA、四元数及多圈旋转等通道细分采样和简化。采样误差与素材有关，详见[开源对照测试](docs/animation-workflow.md#如何复核播放差异)。
 
 #### Molang 表达式帧与本地预览
 - **编辑表达式**：在 **动作编辑器右侧栏 `BlockBlend 动画`** 底部，或切换到 **曲线编辑器（Graph Editor）→ 右侧栏 `BlockBlend → BlockBlend Molang`**：
@@ -267,20 +268,31 @@ blockblend/
 ├── blockbench_plugin/    # Blockbench 插件（TypeScript + esbuild，构建输出 dist/blockblend.js）
 ├── protocol/schema.json  # BL ↔ BB 同步协议定义
 ├── tests/                # Python 单元测试与 Blender 无头真机回归脚本
+├── tools/                # Blender 命令行、逐帧比对和插件打包
 └── docs/                 # 设计文档与 Blockbench 源码研究笔记
 ```
 
 ### 运行测试
 
 ```bash
-# Python 测试（需要 Python >= 3.10 与 pytest，可直接使用 Blender 自带 Python）
-/Applications/Blender.app/Contents/Resources/5.3/python/bin/python3.13 -m pytest tests/ -q
+# Python 测试（需要 Python 3.10+、NumPy、pytest 和本机 Node.js）
+python3 -m pytest tests/ -q
+
+# 在一次性的 Blender 出厂场景验证箱型贴图、原生缩放和 UV 编辑器
+blender -b --factory-startup --python-exit-code 1 -P tests/headless_texture_growth_rt.py
+blender --factory-startup --enable-event-simulate -p 16 50 1600 970 -P tests/gui_pixel_snap_rt.py
 
 # TypeScript 类型检查、单测与打包（在 blockbench_plugin/ 下）
 cd blockbench_plugin
-node --test --experimental-strip-types *.test.ts
+npm ci
+npm test
 npx tsc --noEmit
-node build.mjs
+npm run build
+npm run build:preview
+cd ..
+python3 tools/package_addon.py
 ```
+
+安装包生成在 `dist/BlockBlend-Blender.zip`。仓库已包含本地预览依赖，仅重新打包时可直接执行最后一条。修改依赖时先运行 `build:preview`，以便同步生成运行库和四份开源许可。
 
 更多底层协议、坐标系与设计细节可查阅 [docs/specs/](docs/specs/) 与 [docs/blockbench/README.md](docs/blockbench/README.md)。

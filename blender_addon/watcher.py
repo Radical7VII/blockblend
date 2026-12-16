@@ -1200,6 +1200,16 @@ def _on_frame_poll():
             animlib.ensure_entries(arm, getattr(bpy.data, "actions", ()))
         prior_id = animlib.active_id(arm)
         animlib.reconcile_native_actions(bpy.data, arm, scene)
+        if changed and sig[4] != previous[4]:
+            previous_name = dict(previous[4]).get(arm.name)
+            current_action = animlib.current_action(arm)
+            if previous_name and current_action and previous_name != current_action.name:
+                actions = getattr(bpy.data, "actions", ())
+                old = next((a for a in actions if a.name == previous_name), None)
+                if old and animlib.entry_for_id(arm, animlib._g(old, 'blockblend_id')):
+                    animlib.release_pose_channels(arm, old, current_action)
+                    if hasattr(scene, 'blockblend_molang_preview'):
+                        animlib.activate(scene, arm, animlib.active_id(arm))
         if enabled and changed and sig[4] != previous[4]:
             aid = animlib.active_id(arm)
             # A newly adopted native Action is selected after the push ACK.
@@ -1517,8 +1527,9 @@ def _on_mode_poll():
         from . import animlib, molang_preview
         from .props import auto_pose_position
         binding = (arm, animlib.current_action(arm), mode)
-        position = 'POSE' if mode == 'animate' else 'REST'
-        position_changed = auto_pose_position() and arm.data.pose_position != position
+        position = 'POSE' if mode == 'animate' or molang_preview.timeline_pose(arm) else 'REST'
+        position_changed = (not arm.get("blockblend_native_rig") and
+                            auto_pose_position() and arm.data.pose_position != position)
         if position_changed:
             arm.data.pose_position = position
             with molang_preview.pause():

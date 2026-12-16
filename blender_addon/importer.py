@@ -458,7 +458,8 @@ def _rebuild_mesh(mesh: Any, obj: Any, cube: Dict[str, Any], scale: float) -> No
     uv_data = cube.get("uv") or {}
     tex_size = cube.get("texture_size")
     has_uv = bool(uv_data) and tex_size is not None
-    neg = any(s < 0 for s in cube["size"])
+    inflate = float(cube.get("inflate") or 0.0)
+    neg = any(s < 0 or s + 2 * inflate < 0 for s in cube["size"])
     # 0 尺寸轴（含极小值）也必须走 legacy：CubePolygons.build 要求 12 边/6
     # 四边形/8 独立角点，0 厚度薄片（如瞳孔贴片 z=0）顶点重合 → 边 <12 →
     # 抛 "is not a cube" → 整个 apply 500 → BB 无限退避。legacy 按角点直接
@@ -466,7 +467,10 @@ def _rebuild_mesh(mesh: Any, obj: Any, cube: Dict[str, Any], scale: float) -> No
     degenerate = any(abs(s) < 1e-6 for s in cube["size"])
     rotated = has_uv and any(
         int(f.get("rotation", 0) or 0) != 0 for f in uv_data.values())
-    if neg or degenerate or rotated or not has_uv:
+    # The solver needs a complete Blender cube. A disabled face must stay
+    # absent, and plain mesh adapters only expose from_pydata and UV loops.
+    incomplete = any(side not in uv_data for side in _MC_SIDES)
+    if neg or degenerate or rotated or not has_uv or incomplete or not hasattr(mesh, 'polygons'):
         _rebuild_mesh_legacy(mesh, cube, scale)
         return
     _rebuild_mesh_mc(mesh, obj, cube, scale, tex_size)
@@ -564,12 +568,13 @@ def _rebuild_mesh_legacy(mesh: Any, cube: Dict[str, Any], scale: float) -> None:
     - 有 UV 数据（带纹理）时只保留 uv 中的面（BB enabled 面），并按
       Blockbench 渲染语义写 UV 层（角查表 _FACE_UV_CORNERS + face.rotation）；
     - 无纹理时保留全部 6 面，不建 UV 层（用户后续自行 unwrap）；
-    - size 任一分量为负（BB 镜像 cube）时面翻转（法线反向），UV 角同步反序。
+    - 膨胀后奇数个轴反向时翻转面和 UV 绕序，法线保持朝外。
     """
     origin = cube["origin"]
     size = cube["size"]
     pivot = cube["pivot"]
-    neg = any(s < 0 for s in size)
+    inflate = float(cube.get("inflate") or 0.0)
+    neg = sum(s + 2 * inflate < 0 for s in size) % 2
     uv_data = cube.get("uv") or {}
     tex_size = cube.get("texture_size")
     has_uv = bool(uv_data) and tex_size is not None
@@ -581,9 +586,8 @@ def _rebuild_mesh_legacy(mesh: Any, cube: Dict[str, Any], scale: float) -> None:
     verts = []
     for i in range(8):
         p = [
-            origin[0] + (size[0] if i & 1 else 0.0),
-            origin[1] + (size[1] if i & 2 else 0.0),
-            origin[2] + (size[2] if i & 4 else 0.0),
+            origin[ax] + (size[ax] + inflate if i & (1 << ax) else -inflate)
+            for ax in range(3)
         ]
         d = [p[j] - pivot[j] for j in range(3)]
         # 顶点相对对象原点（= 枢轴映射处）：[-dx, dz, dy] / scale
@@ -693,6 +697,11 @@ def _apply_texture(data: Any, tex) -> bool:
                 bl_img.pixels = tmp.pixels
                 images.remove(tmp)
             try:
+                from .cube_render import SIDES
+                bl_img[SIDES] = tex.get('render_sides') or 'auto'
+            except (AttributeError, TypeError):
+                pass
+            try:
                 bl_img.pack()  # 内嵌 .blend，跨会话保留
             except Exception:
                 pass
@@ -728,7 +737,8 @@ def _ensure_material_nodes(mat: Any, texture_name: str) -> None:
         nodes = list(getattr(nt, "nodes", None) or [])
         tex_node = next(
             (n for n in nodes if getattr(n, "type", "") == "TEX_IMAGE"), None)
-        if tex_node is None:
+        created = tex_node is None
+        if created:
             tex_node = nt.nodes.new("ShaderNodeTexImage")
             tex_node.name = f"{texture_name}_texture"
             # 连到 Principled BSDF 的 Base Color（有 Principled 才连）
@@ -736,6 +746,8 @@ def _ensure_material_nodes(mat: Any, texture_name: str) -> None:
                 (n for n in nodes if getattr(n, "type", "") == "BSDF_PRINCIPLED"),
                 None)
             if principled is not None:
+                if hasattr(principled, 'location'):
+                    tex_node.location = (principled.location.x - 600, principled.location.y)
                 nt.links.new(
                     tex_node.outputs["Color"], principled.inputs["Base Color"])
         img = getattr(tex_node, "image", None)
@@ -757,6 +769,11 @@ def _ensure_material_nodes(mat: Any, texture_name: str) -> None:
             tex_node.interpolation = "Closest"
         except (AttributeError, TypeError, ValueError):
             pass
+        if img:
+            from .cube_render import configure_material, SIDES
+            mode = img.get(SIDES, 'auto')
+            if created or (SIDES in mat and mat[SIDES] != mode):
+                configure_material(mat, tex_node, mode)
     except Exception:
         # 离线 fake / 异常材质（只读等）：不崩，材质名已在槽里
         pass

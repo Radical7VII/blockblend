@@ -570,6 +570,34 @@ def current(arm: Any) -> Tuple[Optional[dict], Optional[Any]]:
     return (None, a)
 
 
+def release_pose_channels(arm, previous, current):
+    """Reset only managed transform components released by an Action switch.
+
+    Blender otherwise holds the last evaluated pose on channels absent from
+    the next clip. Blockbench starts every clip from the rest pose.
+    """
+    if previous is None or previous == current or not hasattr(arm, "pose"):
+        return
+    from . import anim_bake, serialize_mc
+    managed = _g(arm, 'blockblend_bb_bones') or {}
+
+    def components(action):
+        if action is None:
+            return set()
+        return {(anim_bake.bone_name(fc), match.group(2), fc.array_index)
+                for fc in serialize_mc._anim_fcurves(action, arm)
+                if anim_bake.active(fc) and (match := serialize_mc._pose_dp_re.match(fc.data_path))}
+
+    for name, prop, axis in components(previous) - components(current):
+        if name not in managed:
+            continue
+        pb = arm.pose.bones.get(name)
+        if pb:
+            default = prop == "scale" or (prop == "rotation_quaternion" and axis == 0) or (
+                prop == "rotation_axis_angle" and axis == 2)
+            getattr(pb, prop)[axis] = float(default)
+
+
 def activate(scene: Any, arm: Any, target: Any, *, apply_scene_state: bool = True) -> bool:
     """设当前编辑动画。target = entry dict | anim_id str | action。
 
@@ -650,6 +678,7 @@ def activate(scene: Any, arm: Any, target: Any, *, apply_scene_state: bool = Tru
         return False
     if not apply_scene_state:
         return True
+    release_pose_channels(arm, prev_a, action)
     fs, fe = entry.get("frame_start"), entry.get("frame_end")
     if fs is None and fe is None:
         try:

@@ -1,81 +1,73 @@
-// BlockBlend local preview worker. The bundled MolangJS is version 1.7.0 (MIT).
+// BlockBlend local preview worker, using the same MolangJS 1.7.1 as BB 5.2.4.
 const readline = require('node:readline');
-const Molang = require('./vendor/molang.cjs');
+const {Context, number} = require('./preview_molang.cjs');
+const sample = require('./preview_tracks.cjs');
 const sessions = new Map();
-let generation;
-
-function number(value, fallback = 0) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : fallback;
-}
 
 function run(req) {
+  if (req.dispose) {
+    sessions.delete(req.session);
+    return true;
+  }
+  if (req.preview || req.particles) {
+    if (req.program) {
+      const Player = require(req.particles ? './preview_particles.cjs' : './preview_runtime.cjs');
+      const old = sessions.get(req.session);
+      if (req.forceStep && !req.reset && old?.rebind) old.rebind(req.program);
+      else {
+        if (sessions.size >= 128) sessions.delete(sessions.keys().next().value);
+        sessions.set(req.session, new Player(req.program));
+      }
+    }
+    const player = sessions.get(req.session);
+    return player ? player.frame(req) : {needs_program: true};
+  }
   const t = number(req.time);
   const lifeTime = number(req.life_time, t);
-  if (generation !== req.generation) {
-    sessions.clear();
-    generation = req.generation;
-  }
   let state = sessions.get(req.session);
-  if (!state || lifeTime < state.lastLifeTime - 1e-8) {
-    state = { parser: new Molang(), lastLifeTime: -Infinity, lastRequest: '' };
+  if (!state || req.reset || state.generation !== req.generation || lifeTime < state.lastLifeTime - 1e-8) {
+    if (sessions.size >= 128) sessions.delete(sessions.keys().next().value);
+    state = { generation: req.generation, ctx: new Context(), lastLifeTime: -Infinity, lastRequest: '' };
     sessions.set(req.session, state);
   }
-  const { parser, lastLifeTime } = state;
+  const { ctx, lastLifeTime } = state;
   const signature = JSON.stringify(req);
-  if (signature === state.lastRequest) return state.lastAnswer;
-  parser.global_variables = {
-    'query.life_time': lifeTime,
-    'query.time_stamp': Math.floor(lifeTime * 20) / 20,
-    'query.delta_time': lastLifeTime === -Infinity ? 0 : Math.min(Math.max(lifeTime - lastLifeTime, 0), 0.1),
-    'query.anim_time': t,
-    time: t,
-    true: 1,
-    false: 0,
-  };
-  const aliases = req.variables || {};
-  parser.variableHandler = (key, context) => {
-    const val = aliases[key];
-    return val === undefined ? undefined : parser.parse(String(val), context);
-  };
-  const out = {};
-  const epsilon = 1 / 1200;
-  for (const [bone, channels] of Object.entries(req.bones || {})) {
-    const values = out[bone] = {};
-    for (const [channel, keys] of Object.entries(channels)) {
-      if (!keys.length) continue;
-      const ordered = keys.slice().sort((a, b) => a.time - b.time);
-      let before, after;
-      for (const key of ordered) {
-        if (key.time < t) before = key;
-        else if (!after) after = key;
-      }
-      let first = before, second = after, alpha = 0;
-      if (before && Math.abs(before.time - t) < epsilon) second = undefined;
-      else if (after && Math.abs(after.time - t) < epsilon) { first = after; second = undefined; }
-      else if (before && before.interpolation === 'step') second = undefined;
-      else if (!before) { first = after; second = undefined; }
-      else if (!after) second = undefined;
-      else alpha = (t - before.time) / (after.time - before.time);
-      if (!first) continue;
-      const prior = [0, 0, 0];
-      const evaluate = (key, axis, usePost) => {
-        const raw = usePost && key.post ? key.post[axis] :
-          key.expr ? key.expr['xyz'[axis]] : key.value[axis];
-        const value = parser.parse(raw, {this: prior[axis], 'query.anim_time': t});
-        prior[axis] = value;
-        return value;
-      };
-      values[channel] = [0, 1, 2].map(axis => {
-        const a = evaluate(first, axis, !!second || t > first.time + epsilon);
-        return second ? a + (evaluate(second, axis, false) - a) * alpha : a;
-      });
-    }
+  if (!req.controller && signature === state.lastRequest) return state.lastAnswer;
+  if (lifeTime !== lastLifeTime) {
+    state.delta = lastLifeTime === -Infinity ? 0 : Math.min(Math.max(lifeTime - lastLifeTime, 0), 0.1);
   }
+  // A controller uses the state's timeline. Its monotonic playback clock
+  // still controls session resets and delta_time across transitions.
+  const timeline = req.controller || req.layer ? number(req.variables?.['query.state_time'], lifeTime) : lifeTime;
+  const aliases = req.variables || {};
+  ctx.frame(timeline, state.delta, aliases, req.camera, req.pivots);
+  ctx.locals = {'query.anim_time': t, 'query.state_time': number(aliases['query.state_time'], timeline)};
+  const scripts = lines => ctx.script(lines);
+  if (req.controller) {
+    state.lastRequest = "";
+    // Do not cache repeated clicks at the same playhead position.
+    if (req.reset) scripts(req.entry);
+    else {
+      const index = req.transitions.findIndex(edge => !!ctx.value(edge.condition));
+      if (index >= 0) {
+        scripts(req.exit);
+        ctx.locals['query.state_time'] = ctx.locals['query.anim_time'] = 0;
+        scripts(req.transitions[index].entry);
+      }
+      state.lastLifeTime = lifeTime;
+      return index;
+    }
+    state.lastLifeTime = lifeTime;
+    return -1;
+  }
+  const weight = (req.weight ? ctx.value(req.weight) : 1) *
+    (req.blend_weight ? Math.max(0, ctx.value(req.blend_weight)) : 1);
+  const out = sample(ctx, req, t);
+  if (req.layer && req.timeline) scripts(req.timeline);
   state.lastLifeTime = lifeTime;
   state.lastRequest = signature;
-  state.lastAnswer = out;
-  return out;
+  state.lastAnswer = req.layer ? {values:out, weight} : out;
+  return state.lastAnswer;
 }
 
 readline.createInterface({input: process.stdin}).on('line', line => {

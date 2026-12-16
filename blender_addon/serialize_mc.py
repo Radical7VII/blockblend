@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from . import anim_bake
+from . import anim_bake, cube_render
 from .coord import animation_length, effective_fps, frame_to_time, rotation_delta_near
 from .jsonimport import BONE_TAIL_LENGTH
 from .serializer import _cube_visible  # 可见性判据，与 watcher 轮询共用
@@ -89,7 +89,7 @@ def _dedupe_cube_identity(objects, arm):
         if not hasattr(o, "__setitem__"):
             continue  # read-only/offline fixtures
         metadata = _as_dict(o.get("blockblend_bb"))
-        if not metadata:
+        if not metadata or (metadata.get('native') and parent is None):
             continue
         bid = metadata.get("id")
         if not bid or bid in seen:
@@ -190,10 +190,10 @@ def _size_origin_from_verts(verts: List[Any], scale: Any,
     P = np.asarray(verts, dtype=float) * np.asarray(scale, dtype=float)
     mn, mx = P.min(axis=0), P.max(axis=0)
     rng = mx - mn
-    abs_size = [rng[0] * 16.0 - 2.0 * inflate,
-                rng[2] * 16.0 - 2.0 * inflate,
-                rng[1] * 16.0 - 2.0 * inflate]
-    size = [sign[i] * abs(abs_size[i]) for i in range(3)]
+    # BB expands the signed half-size. Reverse the absolute extent taken
+    # when constructing outward-facing vertices *before* removing inflate.
+    size = [float(sign[i] * rng[axis] * 16.0 - 2.0 * inflate)
+            for i, axis in enumerate((0, 2, 1))]
     center = (mn + mx) / 2.0
     # 盒中心（模型内部，相对 bone）= 翻 X(mc_vec⁻¹(center))：x 轴翻号
     c_model = [-float(center[0]) * 16.0, float(center[2]) * 16.0,
@@ -306,15 +306,37 @@ def set_cube_inflate(obj: Any, value: float) -> bool:
             center = [(mins[ax] + maxs[ax]) / 2.0 for ax in range(3)]
             shift = delta / 16.0
             bit_masks = (4, 2, 1)
+            size = (sv or {}).get("size") or [0.0] * 3
+            old_signs = cube_render.signs(size, old_val)
+            # Object-mode S keeps Blender's scale. Inflate is specified in
+            # model pixels, so compensate for that scale on each local axis.
+            scales = [abs(float(s)) or 1 for s in getattr(obj, 'scale', (1, 1, 1))]
+            if len(scales) != 3:
+                scales = (1, 1, 1)
+            if sv and any(abs(s-1) > 1e-6 for s in scales):
+                size = [old_signs[i]*(maxs[axis]-mins[axis])*scales[axis]*16-2*old_val
+                        for i, axis in enumerate((0, 2, 1))]
+                obj['blockblend_bb']['size'] = size
+            new_signs = cube_render.signs(size, new_val)
+            # At exactly zero thickness both coordinates coincide. Retain the
+            # original vertex order so a slider drag through zero is reversible.
+            initial = obj.get("blockblend_axis_order", old_signs)
+            if old_signs != new_signs:
+                obj["blockblend_axis_order"] = list(initial)
             for vi, (v, co) in enumerate(zip(verts, coords)):
                 new_co = []
                 for ax in range(3):
+                    index = (0, 2, 1)[ax]
                     if maxs[ax] - mins[ax] > 1e-9:
-                        sign = 1.0 if co[ax] >= center[ax] else -1.0
+                        sign = old_signs[index] * (1.0 if co[ax] >= center[ax] else -1.0)
                     else:
-                        sign = 1.0 if (vi & bit_masks[ax]) else -1.0
-                    new_co.append(co[ax] + shift * sign)
+                        sign = initial[index] * (1.0 if (vi & bit_masks[ax]) else -1.0)
+                    new_co.append(co[ax] + shift * sign / scales[ax])
                 v.co = tuple(new_co)
+            if hasattr(data, 'flip_normals') and old_signs != new_signs:
+                crossed = sum(a != b for a, b in zip(old_signs, new_signs)) % 2
+                cube_render.update_winding(
+                    obj, actual_inward=bool(obj.get(cube_render.INWARD)) ^ bool(crossed))
             if hasattr(data, "update"):
                 try:
                     data.update()
@@ -917,7 +939,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                                bone_id_by_name: Dict[str, str],
                                rest_rot: Dict[str, List[float]],
                                rest_pivot: Dict[str, List[float]],
-                               centered_grid: bool) -> Tuple[list, int]:
+                               centered_grid: bool, standalone=False,
+                               preview_channels=None, native=False) -> Tuple[list, int]:
     """armature pose 动画整库 → (animations, ignored_mesh)。
 
     BL→BB 要表示**整条动作库**而不是只有当前 active 那条，否则把当前切成
@@ -959,10 +982,15 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
     except Exception:
         _b = None
     from . import animlib as _al
-    registry_arm = _al.has_registry(arm) and _b is not None
+    registry_arm = not native and _al.has_registry(arm) and _b is not None
     pairs = []  # [(entry|None, action)]
     meta = {}   # id(action) -> entry
-    if registry_arm:
+    if native:
+        # A plain Blender armature has no BlockBlend action library. Its
+        # current Action/slot is authoritative, including in mixed scenes.
+        if active is not None:
+            pairs.append((None, active))
+    elif registry_arm:
         _al.reconcile_native_actions(_b.data, arm, scene)
         managed_active = active is not None and is_managed(active)
         seen = set()
@@ -1030,6 +1058,9 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                     seen.add(id(a))
         except Exception:
             pass
+    if preview_channels is not None:
+        pairs = [(entry, action) for entry, action in pairs
+                 if _anim_id(action) in preview_channels]
     if not pairs:
         result = ([], ignored_mesh)
         _anim_last_binding, _anim_last_result = None, None
@@ -1058,6 +1089,10 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
     def _cand_end(action: Any) -> float:
         if getattr(action, "use_frame_range", False) is True:
             return float(action.frame_end)
+        native_action = (_al._g(arm, 'blockblend_native_rig')
+                         and _al._g(action, 'blockblend_length') is None)
+        if (native or native_action) and action.frame_range[1] > 1:
+            return float(action.frame_range[1])
         _fs, fe = _cand_frames(action)
         return fe if fe is not None else float(getattr(scene, "frame_end", 250) or 250)
 
@@ -1071,6 +1106,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
     def sample_one(cand: Any, allow_empty: bool):
         curves = [fc for fc in _anim_fcurves(cand, arm) if anim_bake.active(fc)]
         chan_fcs = {}
+        native_curves = {}
         bone_frames = {}
         modifier_channels = set()
         non_euler_channels = set()
@@ -1084,6 +1120,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 continue
             prop_name = m.group(2)
             key = (bname, _pose_channel_map[prop_name])
+            native_curves.setdefault(key, []).append(fc)
             points = anim_bake.key_points(fc)
             if points:
                 channel_curves = chan_fcs.setdefault(key, [])
@@ -1131,6 +1168,13 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 if key in affected_channels:
                     bone_frames[key].update(dependency_jumps)
 
+        # The timeline already evaluates native F-Curves. On play, only
+        # sample numeric contributions to channels driven by this preview.
+        if preview_channels is not None:
+            needed = preview_channels[_anim_id(cand)]
+            if needed is not None:
+                bone_frames = {pair: frames for pair, frames in bone_frames.items() if pair in needed}
+
         # S2/S3：keyframe sidecar（post/expr）——BL 无法表达/不求值的 BB 内容
         sc = _al.kf_sidecar(cand)
         side_post = (sc or {}).get("post") or {}
@@ -1143,9 +1187,10 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         e_meta = meta.get(id(cand))
         extra = {k2: str(e_meta[k2]) for k2 in _al.ANIM_FIELDS
                  if e_meta is not None and e_meta.get(k2)}
+        action_id = _stable_id(cand.name, 'a') if native else _anim_id(cand)
         if not bone_frames and not expr_bones:
             return None if not allow_empty else {
-                "id": _anim_id(cand),
+                "id": action_id,
                 "name": getattr(cand, "name", "animation"),
                 "length": length,
                 "loop": loop,
@@ -1199,11 +1244,29 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
             return frame_cache[frame][key]
 
         per_bone = {}
+        preserved = {}
         try:
             for key, frames in bone_frames.items():
                 bname, chan = key
                 if bname not in pose_bones:
                     continue
+                if (key in native_curves and not strips
+                        and key not in affected_channels | modifier_channels):
+                    from .animation_curves import signature, authored_bezier
+                    expressions = side_expr.get(bname, {}).get(chan, {})
+                    source = sc.get("source", {}).get(bname, {}).get(chan)
+                    curves_for_channel = native_curves[key]
+                    exact = None
+                    if source and signature(curves_for_channel, pose_bones[bname], fps, loop, chan,
+                                            expressions) == source["signature"]:
+                        exact = source["keys"]
+                    elif (standalone and key not in non_euler_channels and not expressions
+                          and not side_post.get(bname, {}).get(chan)):
+                        exact = authored_bezier(curves_for_channel, pose_bones[bname], fps, chan)
+                    if exact:
+                        preserved[key] = exact
+                        per_bone[key] = {}
+                        continue
                 baked = anim_bake.bake_channel(
                     lambda frame: evaluate(frame, key), chan_fcs.get(key, ()), frames, chan,
                     affected=key in affected_channels, modifiers=key in modifier_channels,
@@ -1214,7 +1277,8 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                     jump_frames=dependency_jumps if key in affected_channels else (),
                     sample_frames=dependency_frames if key in affected_channels else (),
                     linear_extrapolation=linear_extrapolation.get(key, ()),
-                    authored_euler=bname in authored_euler,
+                    authored_euler=bname in authored_euler, file_export=standalone,
+                    file_fps=fps if standalone and not side_post.get(bname, {}).get(chan) else None,
                 )
                 rest = [1.0] * 3 if chan == "scale" else [0.0] * 3
                 if key not in auto_channels or any(
@@ -1230,30 +1294,38 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                 scene.frame_set(original_frame)
 
         bones_out: Dict[str, Any] = {}
+        digits = 7 if standalone else 4
         for bname in sorted({k[0] for k in per_bone} | expr_bones):
             if bname not in bone_id_by_name:
                 continue
             chans: Dict[str, List[Any]] = {}
             for chan in ("rotation", "position", "scale"):
+                if (bname, chan) in preserved:
+                    chans[chan] = preserved[bname, chan]
+                    continue
                 kfs: List[Any] = []
                 for f, (val, post, interp_out) in per_bone.get((bname, chan), {}).items():
                     t = frame_to_time(f, fps)
                     kf_out: Dict[str, Any] = {
-                        "time": round(t, 4),
-                        "value": [round(v, 4) for v in val],
+                        "time": round(t, digits),
+                        "value": [round(v, digits) for v in val],
                         "interpolation": interp_out,
                     }
                     # S2：2dp post 附带——仅当该帧数值仍等于导入的 pre
                     # （用户改过 pre → 解除 post 对）
                     post_rec = (side_post.get(bname, {})
                                 .get(chan, {}).get(_al.kf_time_key(t)))
+                    source = sc.get("source", {}).get(bname, {}).get(chan)
+                    if source and not side_expr.get(bname, {}).get(chan):
+                        # Edited numeric tracks have real outgoing subframe keys.
+                        post_rec = None
                     if post_rec and _near_eq(post if post is not None else val, post_rec.get("pre")):
                         if post is not None:
-                            kf_out["value"] = [round(v, 4) for v in post]
-                        kf_out["post"] = [round(v, 4) for v in
-                                          post_rec.get("post") or []]
+                            kf_out["value"] = [round(v, digits) for v in post]
+                        kf_out["post"] = [round(v, digits) if isinstance(v, (int, float)) else v
+                                          for v in post_rec.get("post") or []]
                     elif post is not None:
-                        kf_out["post"] = [round(v, 4) for v in post]
+                        kf_out["post"] = [round(v, digits) for v in post]
                     kfs.append(kf_out)
                 # S3：表达式帧并入（原样字符串，不 round）——同通道按秒排序
                 for t_key, rec in (side_expr.get(bname, {})
@@ -1262,8 +1334,10 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
                         t_expr = float(t_key)
                     except (TypeError, ValueError):
                         continue
+                    from .animation_project import KEY_FIELDS
                     kfs.append({
                         "time": round(t_expr, 4),
+                        **{field: rec[field] for field in KEY_FIELDS if field in rec},
                         "interpolation": rec.get("interpolation") or "linear",
                         "expr": {"x": rec.get("x"), "y": rec.get("y"),
                                  "z": rec.get("z")},
@@ -1275,7 +1349,7 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         if not bones_out and not allow_empty:
             return None
         return {
-            "id": _anim_id(cand),
+            "id": action_id,
             "name": getattr(cand, "name", "animation"),
             "length": length,
             "loop": loop,
@@ -1313,9 +1387,16 @@ def _serialize_pose_animations(scene: Any, arm: Any, scale: float,
         except (ImportError, AttributeError):
             pass
 
+    if native:
+        try:
+            clip = sample_one(active, allow_empty=False)
+            return ([clip] if clip else []), ignored_mesh
+        finally:
+            restore_pose()
+
     # 单条（只有 active 且带内容）走原懒缓存：指纹不变跳过重采样。
     # 注册表场景没有 active 单条(注册表在 → 至少按 entries 走整库)；
-    single_content = (not registry_arm and len(pairs) == 1
+    single_content = (preview_channels is None and not registry_arm and len(pairs) == 1
                       and pairs[0][1] is active)
     if single_content:
         bone_channels = set()
@@ -1393,7 +1474,9 @@ def _apply_rig_transform(payload, arm, centered_grid):
     def point(v):
         return [anchor[i] + (v[i]-anchor[i])*factor + translation[i] for i in range(3)]
     rid = arm.get("blockblend_rig_id")
-    if not rid:
+    if not rid and arm.get("blockblend_bb_bones") is None:
+        rid = _stable_id(arm.name, "rig_")
+    elif not rid:
         rid = "rig_" + uuid.uuid4().hex
         arm["blockblend_rig_id"] = rid
     for bone in payload["bones"]:
@@ -1426,12 +1509,16 @@ def _apply_rig_transform(payload, arm, centered_grid):
     if factor != 1.0:
         import copy
         payload['animations'] = copy.deepcopy(payload['animations'])
+        def scaled(v):
+            return f"({v})*{factor}" if isinstance(v, str) else v*factor
         for animation in payload['animations']:
             for channels in animation['bones'].values():
                 for key in channels.get('position', []):
-                    for side in ('value', 'post'):
+                    for side in ('value', 'post', 'bezier_left_value', 'bezier_right_value'):
                         if side in key:
-                            key[side] = [v*factor for v in key[side]]
+                            key[side] = [scaled(v) for v in key[side]]
+                    if 'expr' in key:
+                        key['expr'] = {axis: scaled(v) for axis, v in key['expr'].items()}
 
 
 def _select_armature(scene: Any, objects: Any, armatures: List[Any],
@@ -1562,14 +1649,15 @@ def _bb_cube_uv(obj: Any, tex_size: Any, scl: Tuple[float, float, float] = (1.0,
         mesh = getattr(obj, "data", None)
         polys = getattr(mesh, "polygons", None)
         verts = getattr(mesh, "vertices", None)
-        if not polys or not verts or len(polys) != 6:
+        if not polys or not verts or len(verts) != 8 or len(polys) > 6:
             return None
         materials = getattr(mesh, "materials", None)
         material_key = tuple(getattr(m, "name", "") for m in (materials or ()))
         mat_idx_key = tuple(int(getattr(p, "material_index", 0) or 0) for p in polys)
         scl_signs = tuple(-1 if float(s) < 0.0 else 1 for s in scl)
         sz_signs = tuple(-1 if int(s) < 0 else 1 for s in size_sign)
-        cache_key = ("bb", id(mesh), int(size[0]), int(size[1]),
+        winding = -1 if hasattr(obj, 'get') and obj.get(cube_render.INWARD) else 1
+        cache_key = ("bb", id(mesh), int(size[0]), int(size[1]), winding,
                      material_key, mat_idx_key, scl_signs, sz_signs)
         if cache_key in _mc_uv_cache:
             return _mc_uv_cache[cache_key]
@@ -1578,25 +1666,31 @@ def _bb_cube_uv(obj: Any, tex_size: Any, scl: Tuple[float, float, float] = (1.0,
         if not data:
             _mc_uv_cache[cache_key] = None
             return None
-        for poly in polys:
-            n = getattr(poly, "normal", None)
-            if n is None or len(getattr(poly, "vertices", ())) != 4:
-                _mc_uv_cache[cache_key] = None
-                return None
-            if max(abs(float(n[0])), abs(float(n[1])), abs(float(n[2]))) < 1.0 - 1e-4:
-                _mc_uv_cache[cache_key] = None
-                return None
         sx, sy, sz = (float(x) for x in scl)
         bb_co = [_coord.to_bb_vec((float(v.co[0]) * sx, float(v.co[1]) * sy, float(v.co[2]) * sz))
                  for v in verts]
         mins = [min(c[i] for c in bb_co) for i in range(3)]
         maxs = [max(c[i] for c in bb_co) for i in range(3)]
+        flat_bits = None
+        if any(mx-mn < 1e-8 for mn, mx in zip(mins, maxs)):
+            # Coincident corners on a zero-thickness cube still have distinct
+            # UVs. Normals on collapsed quads cannot identify the six sides.
+            from .model_uv import corner_bits, SIDES
+            flat_bits = corner_bits(obj, scl)
+        for poly in polys:
+            n = getattr(poly, "normal", None)
+            if n is None or len(getattr(poly, "vertices", ())) != 4:
+                _mc_uv_cache[cache_key] = None
+                return None
+            if flat_bits is None and max(abs(float(n[0])), abs(float(n[1])), abs(float(n[2]))) < 1.0 - 1e-4:
+                _mc_uv_cache[cache_key] = None
+                return None
         w, h = float(size[0]), float(size[1])
         # Combine BL object scale signs with BB size_sign (BL X=BB X, BL Y=BB Z, BL Z=BB Y)
         eff_bl_signs = (
-            scl_signs[0] * sz_signs[0],
-            scl_signs[1] * sz_signs[2],
-            scl_signs[2] * sz_signs[1],
+            winding * scl_signs[0] * sz_signs[0],
+            winding * scl_signs[1] * sz_signs[2],
+            winding * scl_signs[2] * sz_signs[1],
         )
         result: Dict[str, Any] = {}
         for poly in polys:
@@ -1607,6 +1701,8 @@ def _bb_cube_uv(obj: Any, tex_size: Any, scl: Tuple[float, float, float] = (1.0,
             side = _coord.face_from_local_normal(n_scaled)
             loops = list(getattr(poly, "loop_indices", ()) or ())
             pverts = list(getattr(poly, "vertices", ()) or ())
+            if flat_bits is not None:
+                side = SIDES[frozenset(flat_bits[vi] for vi in pverts)]
             if len(loops) != 4 or len(pverts) != 4:
                 _mc_uv_cache[cache_key] = None
                 return None
@@ -1621,7 +1717,7 @@ def _bb_cube_uv(obj: Any, tex_size: Any, scl: Tuple[float, float, float] = (1.0,
                     else 0
                     for i in range(3)
                 )
-                bits = tuple(
+                bits = flat_bits[vi] if flat_bits is not None else tuple(
                     (1 - gb) if sz_signs[i] < 0 else gb
                     for i, gb in enumerate(g_bits)
                 )
@@ -1865,11 +1961,160 @@ def _root_relative_transform(o: Any, arm: Any, centered_grid: bool,
     return pivot, rotation, scl
 
 
+def native_texture_size(objects):
+    """Use a shared logical UV grid even when not all boxes have a material."""
+    from . import model_uv
+    sizes = set()
+    edge = 16
+    for obj in objects:
+        meta = obj.get('blockblend_bb', {})
+        size = _mc_texture_size(obj, meta.get('texture_size'), meta.get('texture'))
+        if size:
+            sizes.add(tuple(size))
+        elif model_uv.is_cube(obj):
+            edge = max(edge, *model_uv.resolution(obj))
+    if len(sizes) > 1:
+        raise ValueError('所选方块的 UV 画布尺寸不同，请先统一贴图或分别导出')
+    return next(iter(sizes), (edge, edge))
+
+
+def native_cube_metadata(o, texture_size=None):
+    """Transient export defaults. Never write IDs to ordinary Blender objects."""
+    from . import box_uv, model_uv
+    sv = dict(_as_dict(o.get('blockblend_bb')) or {})
+    sv.update(id=_stable_id(o.name, 'c'), uv_convention='blockbench', native=True)
+    sv.setdefault('size', list(model_uv.dimensions(o)))
+    sv.setdefault('texture_size', _mc_texture_size(o) or texture_size or model_uv.resolution(o))
+    if o.data.uv_layers.active is None:
+        sv['box_uv'] = [0, 0]
+        sv['uv'] = box_uv.box_faces(model_uv.dimensions(o), mirror=sv.get('mirror', False))
+        sv.pop('uv_faces', None)
+    return sv
+
+
+def cube_snapshot(o, sv, pivot, rotation, scl, bone_ref, *, standalone):
+    """Shared signed geometry and UV conversion for bound and ordinary objects."""
+    inflate = get_cube_inflate(o)
+    size = [float(x) for x in (sv.get("size") or [0.0, 0.0, 0.0])]
+    size_sign = cube_render.signs(size, inflate)
+    origin = [float(x) for x in (sv.get("origin") or [0.0, 0.0, 0.0])]
+    key = None
+    try:
+        data = o.data
+        if data is not None and hasattr(data, "vertices"):
+            key = _size_cache_key(o, data, scl, size_sign, inflate)
+    except Exception:
+        data = None
+    cached = _size_cache.get(key) if key is not None else None
+    if cached is not None:
+        size = list(cached[0])
+        c_model = cached[1]
+        origin = [pivot[i] + c_model[i] - size[i] / 2.0
+                  for i in range(3)]
+    else:
+        verts = None
+        try:
+            if data is not None and hasattr(data, "vertices"):
+                verts = [v.co for v in data.vertices]
+        except Exception:
+            verts = None
+        if verts is not None and len(verts) >= 8:
+            try:
+                size, origin = _size_origin_from_verts(verts, scl, pivot,
+                                                       size_sign, inflate)
+                if key is not None:
+                    c_model = tuple(origin[i] - pivot[i] + size[i] / 2.0
+                                    for i in range(3))
+                    _size_cache[key] = (size, c_model)
+            except Exception:
+                pass
+    uv: Optional[Dict[str, Any]] = None
+    raw_uv = sv.get("uv")
+    raw_faces = sv.get("uv_faces")
+    # 优先从当前 Blender UV 层反推（BB 约定走 _bb_cube_uv，原版 mcblend 走 _mc_cube_uv）。
+    # 无法严格识别时回退导入存值，避免 UV 编辑异常把 Blockbench 面数据清空。
+    if sv.get("uv_convention") == "blockbench":
+        current_uv = _bb_cube_uv(
+            o, sv.get("texture_size"), scl=scl, stored_tex=sv.get("texture"),
+            size_sign=tuple(size_sign))
+    else:
+        current_uv = _mc_cube_uv(
+            o, sv.get("texture_size"), bool(sv.get("mirror", False)),
+            stored_tex=sv.get("texture"))
+    if standalone and sv.get('native') and current_uv is None and o.data.uv_layers.active:
+        raise ValueError(f'{o.name} 的 UV 无法表示为矩形，请整理 UV 或生成箱型 UV')
+    if current_uv is not None:
+        if isinstance(raw_faces, dict):
+            uv = {}
+            for side, orig_face in raw_faces.items():
+                if isinstance(orig_face, dict) and orig_face.get("enabled") is False:
+                    # Preserve explicit disabled metadata if caller provided it.
+                    uv[side] = dict(orig_face)
+                    continue
+                face = current_uv.get(side)
+                if face is None:
+                    continue
+                merged = dict(face)
+                if isinstance(orig_face, dict) and "enabled" in orig_face:
+                    merged["enabled"] = bool(orig_face["enabled"])
+                uv[side] = merged
+        else:
+            uv = current_uv
+    elif isinstance(raw_faces, dict):
+        uv = raw_faces
+    elif isinstance(raw_uv, dict) and raw_uv:
+        uv = {}
+        for side, rect in raw_uv.items():
+            uv[side] = {"uv": [float(x) for x in rect], "rotation": 0}
+    cube_tex = sv.get("texture")
+    try:
+        mats = getattr(data, "materials", None) if data is not None else None
+        if mats and len(mats) > 0:
+            mname = getattr(mats[0], "name", None)
+            if mname:
+                cube_tex = str(mname)
+    except Exception:
+        pass
+    if standalone:
+        image = texture_image(data)
+        if image is not None:
+            cube_tex = image.name
+    cube = {
+        "id": sv.get("id") or _stable_id(o.name, "c"),
+        "name": o.name,
+        "bone": bone_ref,
+        "origin": origin,
+        "size": size,
+        "pivot": pivot,
+        "rotation": rotation,
+        "inflate": inflate,
+        **({"mirror": bool(sv["mirror"])} if "mirror" in sv else {}),
+        "uv": uv,
+        "texture": cube_tex,
+        "texture_size": _mc_texture_size(o, sv.get("texture_size"), stored_tex=sv.get("texture")) or sv.get("texture_size"),
+        "visibility": _cube_visible(o),
+    }
+    if standalone and sv.get('box_uv') is not None:
+        from .bedrock_uv import grid_value, moved_box
+        box = moved_box(uv, size, sv.get('mirror'))
+        if box is not None:
+            cube['box_uv'] = box
+            # Keep the model center and the floored box layout consistent
+            # when Blender's rotation decomposition loses a fraction of a pixel.
+            stable = [grid_value(v) for v in size]
+            if stable != size:
+                cube['size'] = stable
+            cube['origin'] = [x+(before-after)*.5
+                              for x, before, after in zip(origin, size, stable)]
+    return cube
+
+
 def serialize_mc_scene(scene: Any, scale: float = 16.0,
                        anim_dirty: bool = True,
                        return_ignored: bool = False,
                        time_mode: Any = None, *, arm: Any = None,
-                       include_animations: bool = True, standalone: bool = False) -> Any:
+                       include_animations: bool = True, standalone: bool = False,
+                       preview_channels=None) -> Any:
     """mcblend 场景 → SyncPayload（从 Blender 当前状态反推 BB 值）。
 
     scene 兼容 dict 形式（{"objects": [...], "name": ...}，离线测试用）。
@@ -1888,8 +2133,15 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
     managed = [o for o in armatures if o.get("blockblend_bb_bones") is not None]
     if arm is None:
         arm = _select_armature(scene, objects, armatures, managed)
+    native = standalone and arm.get("blockblend_bb_bones") is None
+    plain_boxes = native or (standalone and arm.get('blockblend_native_rig'))
     stored_bones = _as_dict(arm.get("blockblend_bb_bones")) or {}
-    if managed or standalone:
+    if plain_boxes:
+        texture_size = native_texture_size(o for o in objects
+                                           if o.type == 'MESH' and o.parent is arm)
+    if native:
+        stored_bones = {b.name: {'id': _stable_id(b.name, 'b')} for b in _bones_of(arm)}
+    elif managed or standalone:
         stored_bones = _sync_bone_identity(arm, stored_bones)
         _dedupe_cube_identity(objects, arm)
     # F2.6（2026-08-23）：角点原点工程（Java）标记——jsonimport 建 armature
@@ -1932,11 +2184,13 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         if (getattr(o, 'type', None) == 'EMPTY' and getattr(o, 'parent', None) == arm
                 and o.get('blockblend_type') == 'locator' and o.parent_bone in by_name):
             bone = by_name[o.parent_bone]
-            if 'locators' not in bone:
+            if 'locators' not in bone and not native:
                 arm['blockblend_bb_bones'][o.parent_bone]['has_locators'] = True
-                bone['locators'] = []
+            bone.setdefault('locators', [])
             uid = o.get('blockblend_id')
-            if not uid or uid in loc_ids:
+            if native:
+                uid = _stable_id(o.name, 'locator_')
+            elif not uid or uid in loc_ids:
                 uid = str(uuid.uuid4())
                 o['blockblend_id'] = uid
             loc_ids.add(uid)
@@ -1953,6 +2207,11 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         parent_type = getattr(o, "parent_type", None)
         sv = _as_dict(o.get("blockblend_bb"))
         is_bone_child = (parent_type == 'BONE' and parent_obj is arm)
+        if plain_boxes and parent_obj is not arm:
+            continue
+        if sv and sv.get('native') and parent_obj is None:
+            # A standalone UV edit must never attach an unrelated box to a rig.
+            continue
         # Managed cube/mesh unparented (Alt+P) or parented to arm as OBJECT -> move cleanly to bb_root.
         is_root_managed = (
             bool(sv) and (
@@ -1960,9 +2219,14 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
                 or (parent_obj is arm and parent_type != 'BONE')
             )
         )
-        if not is_bone_child and not is_root_managed:
+        if not is_bone_child and not is_root_managed and not (plain_boxes and parent_obj is arm):
             continue
-        if not sv:
+        if plain_boxes:
+            from . import model_uv
+            if not model_uv.is_cube(o):
+                raise ValueError(f'{o.name} 不是规则立方体。原生骨架导出需要刚性绑定的方块')
+            sv = native_cube_metadata(o, texture_size)
+        elif not sv:
             # 绑定到已管理 armature 骨骼的新 Blender 网格：严格轴对齐 6 面盒子识别为
             # cube（基岩版无需 MesHY 即可同步），其余自由拓扑识别为 poly mesh。
             if not managed:
@@ -2002,110 +2266,7 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
             element["visibility"] = _cube_visible(o)
             meshes.append(element)
             continue
-        size_sign = [1 if float(x) >= 0 else -1
-                     for x in (sv.get("size") or [0.0, 0.0, 0.0])]
-        inflate = get_cube_inflate(o)
-        size = [float(x) for x in (sv.get("size") or [0.0, 0.0, 0.0])]
-        origin = [float(x) for x in (sv.get("origin") or [0.0, 0.0, 0.0])]
-        key = None
-        try:
-            data = o.data
-            if data is not None and hasattr(data, "vertices"):
-                key = _size_cache_key(o, data, scl, size_sign, inflate)
-        except Exception:
-            data = None
-        cached = _size_cache.get(key) if key is not None else None
-        if cached is not None:
-            size = list(cached[0])
-            c_model = cached[1]
-            origin = [pivot[i] + c_model[i] - size[i] / 2.0
-                      for i in range(3)]
-        else:
-            verts = None
-            try:
-                if data is not None and hasattr(data, "vertices"):
-                    verts = [v.co for v in data.vertices]
-            except Exception:
-                verts = None
-            if verts is not None and len(verts) >= 8:
-                try:
-                    size, origin = _size_origin_from_verts(verts, scl, pivot,
-                                                           size_sign, inflate)
-                    if key is not None:
-                        c_model = tuple(origin[i] - pivot[i] + size[i] / 2.0
-                                        for i in range(3))
-                        _size_cache[key] = (size, c_model)
-                except Exception:
-                    pass
-        uv: Optional[Dict[str, Any]] = None
-        raw_uv = sv.get("uv")
-        raw_faces = sv.get("uv_faces")
-        # 优先从当前 Blender UV 层反推（BB 约定走 _bb_cube_uv，原版 mcblend 走 _mc_cube_uv）。
-        # 无法严格识别时回退导入存值，避免 UV 编辑异常把 Blockbench 面数据清空。
-        if sv.get("uv_convention") == "blockbench":
-            current_uv = _bb_cube_uv(
-                o, sv.get("texture_size"), scl=scl, stored_tex=sv.get("texture"),
-                size_sign=tuple(size_sign))
-        else:
-            current_uv = _mc_cube_uv(
-                o, sv.get("texture_size"), bool(sv.get("mirror", False)),
-                stored_tex=sv.get("texture"))
-        if current_uv is not None:
-            if isinstance(raw_faces, dict):
-                uv = {}
-                for side, orig_face in raw_faces.items():
-                    if isinstance(orig_face, dict) and orig_face.get("enabled") is False:
-                        # Preserve explicit disabled metadata if caller provided it.
-                        uv[side] = dict(orig_face)
-                        continue
-                    face = current_uv.get(side)
-                    if face is None:
-                        continue
-                    merged = dict(face)
-                    if isinstance(orig_face, dict) and "enabled" in orig_face:
-                        merged["enabled"] = bool(orig_face["enabled"])
-                    uv[side] = merged
-            else:
-                uv = current_uv
-        elif isinstance(raw_faces, dict):
-            uv = raw_faces
-        elif isinstance(raw_uv, dict) and raw_uv:
-            uv = {}
-            for side, rect in raw_uv.items():
-                uv[side] = {"uv": [float(x) for x in rect], "rotation": 0}
-        cube_tex = sv.get("texture")
-        try:
-            mats = getattr(data, "materials", None) if data is not None else None
-            if mats and len(mats) > 0:
-                mname = getattr(mats[0], "name", None)
-                if mname:
-                    cube_tex = str(mname)
-        except Exception:
-            pass
-        if standalone:
-            image = texture_image(data)
-            if image is not None:
-                cube_tex = image.name
-        cubes.append({
-            "id": sv.get("id") or _stable_id(o.name, "c"),
-            "name": o.name,
-            "bone": bone_ref,
-            "origin": origin,
-            "size": size,
-            "pivot": pivot,
-            "rotation": rotation,
-            "inflate": inflate,
-            **({"mirror": bool(sv["mirror"])} if "mirror" in sv else {}),
-            "uv": uv,
-            "texture": cube_tex,
-            "texture_size": _mc_texture_size(o, sv.get("texture_size"), stored_tex=sv.get("texture")) or sv.get("texture_size"),
-            "visibility": _cube_visible(o),
-        })
-        if standalone and sv.get('box_uv') is not None:
-            from .bedrock_uv import faces, matches
-            box = sv['box_uv']
-            if matches(uv, faces(box, size, sv.get('mirror'))):
-                cubes[-1]['box_uv'] = box
+        cubes.append(cube_snapshot(o, sv, pivot, rotation, scl, bone_ref, standalone=standalone))
 
     # 动画（阶段 3）：pose bone 通道 → keyframe delta（F3，2026-08-23）
     from . import molang_preview
@@ -2114,11 +2275,12 @@ def serialize_mc_scene(scene: Any, scale: float = 16.0,
         with molang_preview.pause(), molang_preview.authored_pose(scene, arm):
             animations, ignored_mesh = _serialize_pose_animations(
                 scene, arm, scale, anim_dirty,
-                bone_id_by_name, rest_rot, rest_pivot_local, centered_grid)
+                bone_id_by_name, rest_rot, rest_pivot_local, centered_grid, standalone=standalone,
+                preview_channels=preview_channels, native=native)
 
     payload = {
         "protocol": "blockblend", "version": 3, "source": "blender",
-        "scene_id": _scene_id(scene), "scale": float(scale),
+        "scene_id": scene.name if native else _scene_id(scene), "scale": float(scale),
         "bones": bones, "cubes": cubes, "meshes": meshes,
         "animations": animations,
     }

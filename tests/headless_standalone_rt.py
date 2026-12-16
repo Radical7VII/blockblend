@@ -8,7 +8,7 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import blender_addon
-from blender_addon import animlib, asset_io, live_apply, exporter_anim, exporter_geo, jsonimport, loader
+from blender_addon import animlib, asset_io, live_apply, exporter_anim, exporter_geo, importer, jsonimport, loader
 
 
 def near(actual, expected):
@@ -127,6 +127,25 @@ with TemporaryDirectory() as tmp:
     cube = asset_io.load_model(path)['minecraft:geometry'][0]['bones'][0]['cubes'][0]
     near(cube['size'], [-4, 5, 2])
     assert cube['uv'] == rotated, cube['uv']
+
+# Exercise both the Blender six-face solver and the disabled-face path on
+# real Mesh data. Replacing geometry must leave only one active UV layer.
+mesh = bpy.data.meshes.new("UV test")
+obj = bpy.data.objects.new("UV test", mesh)
+scene.collection.objects.link(obj)
+faces = {name: {'uv': [i*4, 0, i*4+4, 4]} for i, name in enumerate(importer._MC_SIDES)}
+data = dict(size=[4, 4, 4], origin=[0]*3, pivot=[0]*3, texture_size=[32, 16], uv=faces)
+for count in (6, 6, 5, 5, 6):
+    if count == 5:
+        faces.pop('north', None)
+    else:
+        faces.setdefault('north', {'uv': [0, 0, 4, 4]})
+    importer._rebuild_mesh(mesh, obj, data, 16)
+    assert len(mesh.polygons) == count and len(mesh.uv_layers) == 1
+    coords = mesh.uv_layers.active.data
+    assert len(coords) == count*4
+    assert min(uv.uv.x for uv in coords) == (0 if count == 6 else 4/32)
+    assert {uv.uv.y for uv in coords} == {.75, 1}
 
 blender_addon.unregister()
 print('STANDALONE OK')

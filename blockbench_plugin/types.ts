@@ -81,6 +81,7 @@ export interface TexturePayload {
   height: number;
   /** PNG 位图 base64（data URL 或纯 base64）。可选：位图不过协议时 BL 端用户手动指定 */
   source?: string;
+  render_sides?: 'front' | 'double' | 'auto';
   fingerprint?: string;
 }
 
@@ -182,11 +183,16 @@ export interface KeyframePayload {
   value?: [number, number, number];
   /** dp1(post) 数值三元组——BB 2dp 关键帧（pre≠post）才有（S2）。Blender
    *  单值 fcurve 只能存 pre；post 侧存 BL action sidecar 原样回推。 */
-  post?: [number, number, number];
+  post?: [number | string, number | string, number | string];
   /** dp0 原样值——任一轴为 Molang 表达式（非数值）时整帧走这里（S3）。
    *  字符串原样透传（BB 内部存储形态），BL 不求值、不数值化。与 value 互斥。 */
   expr?: { x: string | number; y: string | number; z: string | number };
-  interpolation: 'linear' | 'step' | 'catmullrom';
+  interpolation: 'linear' | 'step' | 'catmullrom' | 'bezier';
+  bezier_linked?: boolean;
+  bezier_left_time?: [number, number, number];
+  bezier_right_time?: [number, number, number];
+  bezier_left_value?: [number, number, number];
+  bezier_right_value?: [number, number, number];
 }
 
 export interface BoneChannel {

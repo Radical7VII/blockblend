@@ -258,6 +258,8 @@ def test_size_origin_from_verts_roundtrip():
          "rotation": [10, 20, 30], "inflate": 0.5},
         {"origin": [2, 0, 0], "size": [-6, 3, 4], "pivot": [-1, 2, 0],
          "rotation": [0, 0, 0], "inflate": 0.0},
+        {"origin": [2, 0, 0], "size": [-1.25, -1.25, -3], "pivot": [-1, 2, 0],
+         "rotation": [0, 0, 0], "inflate": -0.1},
     ):
         loc, _e, verts = _build_cube(c)
         # 与 serialize_mc 相同的补偿：location 含 jsonimport 校正残留

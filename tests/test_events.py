@@ -138,7 +138,7 @@ def _exercise_dispatch(monkeypatch, watcher, bpy, scene, arm, active, action, ov
         assert arm.data.pose_position == "POSE"
         assert active["id"] == "walk"
         overlays.assert_called_once_with(arm, {"over": overlay})
-        variables.assert_called_once_with(scene, "v.x = 1")
+        variables.assert_called_once_with(scene, "v.x = 1", arm)
         refresh.assert_called_once_with(scene, arm)
         scene.frame_set.assert_called_once_with(8, subframe=0.5)
         assert watcher._suspend_depth == 0

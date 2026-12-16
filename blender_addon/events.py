@@ -239,7 +239,7 @@ def dispatch(scene, events):
             if current != expected:
                 molang_preview.sync_preview_overlay_tracks(arm, overlays)
             if "molang_variables" in animation:
-                molang_preview.set_variables(scene, animation["molang_variables"])
+                molang_preview.set_variables(scene, animation["molang_variables"], arm)
 
         timeline = events.get("timeline_changed")
         seconds = timeline["time"] if timeline else (mode or {}).get("timeline_time")

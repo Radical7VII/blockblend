@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 
-from . import animlib, exporter_geo
+from . import animlib, exporter_geo, animation_project, bedrock_uv
 from .exporter_anim import key_value
 
 
@@ -37,9 +37,14 @@ def _png(image):
 
 
 def textures(arm, aliases=None):
+    return textures_for((obj for obj in arm.children
+                         if obj.get('blockblend_bb') or getattr(obj, 'parent_type', None) == 'BONE'), aliases)
+
+
+def textures_for(objects, aliases=None):
     result = {}
-    for obj in arm.children:
-        if obj.type == 'MESH' and obj.get('blockblend_bb'):
+    for obj in objects:
+        if obj.type == 'MESH':
             for mat in obj.data.materials:
                 tree = getattr(mat, 'node_tree', None)
                 for node in getattr(tree, 'nodes', ()):
@@ -71,8 +76,16 @@ def export_png(images, directory):
 
 def _animation(anim, groups):
     animators = {}
+    metadata = anim.get('metadata', {})
+    fields = metadata.get('fields', {})
     for bid, channels in anim['bones'].items():
-        group = groups[bid]
+        group = groups.get(bid)
+        if group is None:
+            # BB accepts a BoneAnimator without a matching scene node.
+            # Keep variant-only tracks without manufacturing extra bones.
+            name = anim['unbound_names'][bid]
+            uid = metadata.get('unbound_ids', {}).get(name) or bid
+            group = dict(name=name, uuid=_uuid(uid))
         frames = []
         for channel, keys in channels.items():
             for key in keys:
@@ -81,10 +94,18 @@ def _animation(anim, groups):
                     values.append(key['post'])
                 frames.append(dict(uuid=str(uuid4()), channel=channel, time=key['time'],
                                    interpolation=key.get('interpolation', 'linear'),
-                                   data_points=[dict(zip('xyz', map(str, v))) for v in values]))
+                                   data_points=[dict(zip('xyz', map(str, v))) for v in values],
+                                   **{k: key[k] for k in animation_project.KEY_FIELDS if k in key}))
         animators[group['uuid']] = dict(name=group['name'], type='bone', keyframes=frames)
+        options = metadata.get('bone_fields', {}).get(group['name'], {})
+        if options.get('relative_to', {}).get('rotation') == 'entity':
+            animators[group['uuid']]['rotation_global'] = True
+    effects = animation_project.write_effects(fields)
+    if effects:
+        animators['effects'] = dict(type='effect', name='Effects', keyframes=effects)
     return dict(uuid=_uuid(anim['id']), name=anim['name'], loop=anim['loop'],
-                length=anim['length'], snapping=round(anim['fps']), animators=animators,
+                override=fields.get('override_previous_animation', False),
+                length=anim['length'], snapping=metadata.get('snapping') or round(anim['fps']), animators=animators,
                 **{k: anim[k] for k in animlib.ANIM_FIELDS if k in anim})
 
 
@@ -118,10 +139,20 @@ def project(payload, name, images, identifier='', texture_size=(16, 16), *, alia
     for c in payload['cubes']:
         uid = _uuid(c['id'])
         tree[c['bone']]['children'].append(uid)
-        texture = indices.get(c.get('texture'))
-        faces = {side: dict(uv=f['uv'], rotation=f.get('rotation', 0),
-                            texture=indices.get(f.get('texture'), texture) if f.get('enabled', True) else None)
-                 for side, f in (c.get('uv') or {}).items()}
+        # CubeFace uses false for an enabled face without a texture and
+        # null for an explicitly deleted face. Texture index zero is valid.
+        texture = indices.get(c.get('texture'), False)
+        # Blockbench derives the signed rectangles from a validated box offset.
+        # Write the same canonical corners for readers that consume faces
+        # directly, including reversed top faces and non-power-of-two atlases.
+        mapping = c.get('uv') or {}
+        rects = (bedrock_uv.faces(c['box_uv'], c['size'], c.get('mirror', False))
+                 if 'box_uv' in c else mapping)
+        faces = {}
+        for side, rect in rects.items():
+            info = mapping.get(side, {})
+            index = indices.get(info.get('texture'), texture) if info.get('enabled', True) else None
+            faces[side] = dict(uv=rect['uv'], rotation=rect.get('rotation', 0), texture=index)
         elements.append({'uuid': uid, 'type': 'cube', 'name': c['name'], 'from': c['origin'],
                          'to': [a+b for a, b in zip(c['origin'], c['size'])], 'origin': c['pivot'],
                          'rotation': c['rotation'], 'inflate': c.get('inflate', 0),
@@ -137,12 +168,6 @@ def project(payload, name, images, identifier='', texture_size=(16, 16), *, alia
                              rotation=mesh['rotation'], vertices=mesh['vertices'], faces=faces,
                              shading=mesh.get('shading', 'flat'), seams=mesh.get('seams', {}),
                              visibility=mesh.get('visibility', True)))
-    # Give variant-only tracks a real animator target, not a dangling UUID.
-    for anim in payload['animations']:
-        for bid, bone_name in anim.get('unbound_names', {}).items():
-            if bid not in groups:
-                groups[bid] = dict(uuid=_uuid(bid), name=bone_name, export=False, origin=[0, 0, 0])
-                roots.append(dict(uuid=_uuid(bid), children=[]))
     return dict(meta=dict(format_version='5.0', model_format='bedrock', box_uv=False),
                 name=name, model_identifier=(identifier or name).removeprefix('geometry.'),
                 resolution=dict(width=width, height=height), textures=textures,

@@ -7,11 +7,15 @@
   "scripts": {
     "test": "node --test",
     "build": "node build.mjs",
-    "dev": "node build.mjs --watch"
+    "dev": "node build.mjs --watch",
+    "build:preview": "node build-preview.mjs"
   },
   "devDependencies": {
     "blockbench-types": "^5.0.6",
+    "esbuild": "^0.25.0",
+    "molangjs": "1.7.1",
+    "three": "0.129.0",
     "typescript": "^5.9.3",
-    "esbuild": "^0.25.0"
+    "wintersky": "1.4.0"
   }
 }

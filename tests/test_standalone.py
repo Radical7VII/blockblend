@@ -88,7 +88,7 @@ def test_grouped_subframes_and_steps(model, tmp_path, loop):
         result = json.loads(out.read_text())['animations']
         assert list(result) == ['b'] and result['b']['loop'] == loop
         assert result['b']['bones']['arm']['rotation'] == {
-            '0.0': [1, 2, 3], '0.375': [1, 2, 3], '0.6249': [1, 2, 3],
+            '0.0': [1, 2, 3], '0.375': [1, 2, 3], '0.624': [1, 2, 3],
             '0.625': [4, 5, 6], '0.8999': [5, 5, 5], '0.9': [2, 2, 2]}
     with pytest.raises(ValueError):
         anim.export(model, tmp_path, {'one': '../bad'}, batch=True)
@@ -106,6 +106,13 @@ def test_molang_modes(model):
     assert list(numeric['bones']['arm']['position'].values()) == [[0, 0, 2], [2, 0, 2], [4, 0, 2]]
 
 
+def test_whole_second_timecodes_survive_project_reimport():
+    keys = [dict(time=t, value=[0, 0, 0], interpolation='catmullrom') for t in (0, 1)]
+    result = anim._timeline('rotation', keys, False)
+    assert list(result) == ['0.0', '1.0']
+    assert anim._timeline('rotation', anim.parse_track('rotation', result), False) == result
+
+
 def test_bb5_hierarchy_embedded_texture_track_and_locator(model):
     model['animations'] = [dict(id='walk', name='walk', length=1, fps=24, loop='loop',
         bones={'b': {'scale': anim.parse_track('scale', 1.5)}})]
@@ -121,3 +128,47 @@ def test_bb5_hierarchy_embedded_texture_track_and_locator(model):
     assert arm['parent'] == root['name'] == 'root'
     assert arm['locators']['tip']['offset'] == [7, 9, 4]
     assert arm['cubes'][0]['uv'] == [2, 3]
+
+
+def test_signed_box_uv_round_down_and_avoid_double_rotation(model):
+    size = [-3.45, -4, -4]
+    faces = bedrock_uv.faces([24, 20], size)
+    assert faces['north']['uv'] == [20, 16, 16, 12]
+    assert faces['up']['uv'] == [16, 16, 20, 20]
+    assert bedrock_uv.faces([24, 20], size, True)['west']['uv'] == [20, 16, 24, 12]
+    cube = model['cubes'][0]
+    cube.update(size=size, uv=faces, box_uv=[24, 20], mirror=False)
+    faces['north'].update(uv=[16, 12, 20, 16], rotation=180)
+    project = bb.project(model, 'test', {})
+    element = next(e for e in project['elements'] if e['type'] == 'cube')
+    assert element['box_uv'] and element['faces']['north']['rotation'] == 0
+    assert element['faces']['north']['uv'] == [20, 16, 16, 12]
+
+
+def test_bbmodel_emits_canonical_box_faces_with_fractional_offset(model):
+    cube = model['cubes'][0]
+    offset = [4.5, 7.5]
+    cube.update(box_uv=offset, texture_size=[80, 80],
+                uv=bedrock_uv.faces(offset, cube['size'], True))
+    up = cube['uv']['up']
+    up.update(uv=up['uv'][2:] + up['uv'][:2], rotation=180, texture='alt')
+    cube['uv']['north']['uv'][0] -= .000002
+    project = bb.project(model, 'test', {'alt': (b'', 160, 160)})
+    item = next(e for e in project['elements'] if e['type'] == 'cube')
+    assert item['faces']['up']['texture'] == 0
+    for side, face in bedrock_uv.faces(offset, cube['size'], True).items():
+        assert item['faces'][side]['uv'] == face['uv']
+        assert item['faces'][side]['rotation'] == 0
+
+
+def test_bbmodel_distinguishes_deleted_faces_from_unpainted_ones(model):
+    cube = model['cubes'][0]
+    del cube['box_uv']
+    cube['uv']['east']['enabled'] = False
+    project = bb.project(model, 'test', {})
+    element = next(e for e in project['elements'] if e['type'] == 'cube')
+    assert element['faces']['east']['texture'] is None
+    assert element['faces']['west']['texture'] is False
+    raw = loader._bbmodel_to_geometry(project)
+    restored = next(c for b in raw['bones'] for c in b.get('cubes', []))
+    assert 'east' not in restored['uv'] and 'west' in restored['uv']

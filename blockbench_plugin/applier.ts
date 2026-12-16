@@ -8,6 +8,7 @@ import type {
   KeyframePayload, Diff, PosePayload, PoseBone, SyncResult, ControlResult, StateResponse, SelectionPayload,
   HealthResponse, ProjectBindingMeta, CameraPayload,
 } from './types.ts';
+import { animationItems, handles } from './animation.ts';
 import { computeDiff } from './diff.ts';
 import { dbg, fmt, maxCubes } from './log.ts';
 
@@ -242,7 +243,7 @@ class Applier {
       ...info,
       mode: typeof Modes !== 'undefined' && Modes.animate ? 'animate' : 'edit',
       active_animation_id: animation ? this.getAnimId(animation) ?? animation.uuid : null,
-      playing_animation_ids: (typeof AnimationItem === 'undefined' ? [] : AnimationItem.all)
+      playing_animation_ids: animationItems()
         .filter(a => a.playing).map(a => this.getAnimId(a as Animation) ?? a.uuid),
       timeline_time: typeof Timeline === 'undefined' ? 0 : Number(Timeline.time || 0),
       molang_variables: typeof Project === 'undefined' ? '' : String(Project?.variable_placeholders ?? ''),
@@ -406,7 +407,7 @@ class Applier {
   selectAnimation(id: string, targetProjectId?: string): ControlResult {
     const mismatch = this.checkTargetProject(targetProjectId);
     if (mismatch) return mismatch;
-    const items = typeof AnimationItem !== 'undefined' ? AnimationItem.all : [];
+    const items = animationItems();
     const cached = this.animNodes[id];
     const anim = (cached && items.includes(cached) ? cached : undefined)
       ?? this.findAnimById(id)
@@ -577,7 +578,7 @@ class Applier {
   private findAnimById(id: string): Animation | undefined {
     // Animation 不在 Outliner 树里(AnimationItem.all 全量索引);测试/异常环境
     // 可能无 AnimationItem 全局,typeof 短路防御
-    const items = typeof AnimationItem !== 'undefined' ? AnimationItem.all : [];
+    const items = animationItems();
     const bindings = { ...this.persistedTable().anims, ...this.idMap.anims };
     for (const uuid of Object.keys(bindings)) {
       if (bindings[uuid] === id) {
@@ -703,8 +704,6 @@ class Applier {
     let uuidBones = this.indexUuidBones();
     let uuidCubes = this.indexUuidCubes();
     let uuidMeshes = this.indexUuidMeshes();
-    const animationItems = () => typeof AnimationItem !== 'undefined'
-      ? [...AnimationItem.all] as Animation[] : [];
     const allElements = () => [
       ...(typeof Cube !== 'undefined' && Array.isArray(Cube.all) ? [...Cube.all] : []),
       ...(typeof Mesh !== 'undefined' && Array.isArray(Mesh.all) ? [...Mesh.all] : []),
@@ -1237,7 +1236,7 @@ class Applier {
   }
 
   private applyAnimations(diff: Diff, uuidBones: Map<string, Group>): number {
-    const items = () => (typeof AnimationItem !== 'undefined' ? AnimationItem.all : []);
+    const items = animationItems;
     const prevSelected = (typeof Animation !== 'undefined' && (Animation as unknown as { selected?: Animation | null }).selected)
       ? (Animation as unknown as { selected: Animation }).selected
       : null;
@@ -1308,7 +1307,7 @@ class Applier {
   }
 
   private addAnimation(a: AnimationPayload, uuidBones: Map<string, Group>): Animation {
-    const items = typeof AnimationItem !== 'undefined' ? AnimationItem.all : [];
+    const items = animationItems();
     const cached = this.animNodes[a.id];
     const existing = (cached && items.includes(cached) ? cached : undefined)
       ?? this.findAnimById(a.id)
@@ -1342,11 +1341,14 @@ class Applier {
   }
 
   private updateAnimation(a: AnimationPayload, uuidBones: Map<string, Group>): Animation {
-    const items = typeof AnimationItem !== 'undefined' ? AnimationItem.all : [];
+    const items = animationItems();
     const cached = this.animNodes[a.id];
     const anim = cached && items.includes(cached) ? cached : undefined;
     if (!anim) return this.addAnimation(a, uuidBones);
-    for (const uuid of Object.keys(anim.animators)) anim.removeAnimator(uuid);
+    // The effect animator has no matching bone track in this protocol.
+    for (const uuid of Object.keys(anim.animators)) {
+      if (uuid !== 'effects') anim.removeAnimator(uuid);
+    }
     const snapping = Number.isFinite(a.fps) && a.fps > 0 ? Math.round(a.fps) : 24;
     anim.extend({ name: a.name, length: a.length, loop: a.loop, snapping });
     this.applyAnimFields(anim, a);
@@ -1380,30 +1382,11 @@ class Applier {
     }
     const sorted = [...kfs].sort((a, b) => a.time - b.time);
     for (const k of sorted) {
-      if (k.expr) {
-        // S3：表达式帧——原样透传（BL 不求值、不数值化）。数值轴保留 BB
-        // 存储形态（字符串/数值），BB MolangParser 原生求值。
-        animator.addKeyframe({
-          channel,
-          time: k.time,
-          data_points: [{ x: k.expr.x, y: k.expr.y, z: k.expr.z }],
-          interpolation: k.interpolation,
-        });
-        continue;
-      }
-      const pre = k.value ?? [0, 0, 0];
-      // S2：2dp（pre≠post，BB 出入值对）→ 双 data point；普通帧单 dp
-      const data_points = k.post
-        ? [
-            { x: pre[0], y: pre[1], z: pre[2] },
-            { x: k.post[0], y: k.post[1], z: k.post[2] },
-          ]
-        : [{ x: pre[0], y: pre[1], z: pre[2] }];
+      const [x, y, z] = k.value ?? [0, 0, 0];
+      const data_points = [k.expr ?? { x, y, z }];
+      if (k.post) data_points.push({ x: k.post[0], y: k.post[1], z: k.post[2] });
       animator.addKeyframe({
-        channel,
-        time: k.time,
-        data_points,
-        interpolation: k.interpolation,
+        channel, time: k.time, data_points, interpolation: k.interpolation, ...handles(k),
       });
     }
   }

@@ -85,8 +85,9 @@ def _mc_set_size_positions_outward(size: Collection[float],
 def _bb_default_uv_for(size: Collection[float], mirror: bool = False,
                        *, fractional: bool = False) -> Dict[str, Any]:
     """Blockbench exact box_uv layout (04-uv.md §6.1) in CubeFace.UVToLocal convention."""
-    unit = float if fractional else int
-    s0, s1, s2 = (unit(abs(float(n))) for n in size)
+    # Cube.size(axis, true) floors each signed extent. In particular a
+    # negative fractional extent is rounded away from zero, not truncated.
+    s0, s1, s2 = (float(n) if fractional else math.floor(float(n)+1e-7) for n in size)
     faces = {
         "east":  {"uv": [0.0, float(s2)],               "uv_size": [float(s2), float(s1)]},
         "north": {"uv": [float(s2), float(s2)],         "uv_size": [float(s0), float(s1)]},
@@ -409,10 +410,8 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
     fcurve 值 = BB delta 直接映射（pose bone basis，rest 隐式 0/0/1，不加
     rest）。返回 True 表示写了任一数值通道。bone 不存在时跳过并记 warning。
 
-    S2/S3（2026-09-06，sidecar）：数值帧照旧落 fcurve；2dp 关键帧的 post
-    与 Molang 表达式帧（BL 无法数值化/不求值）不建 fcurve，写进 sidecar
-    （animlib.kf_sidecar 结构），导出时原样合并回 payload。数值轴混入
-    表达式（旧 BL 载荷）→ 该 kf 跳过并记 warning，绝不抛。
+    数值曲线的双值关键帧使用相邻子帧表示跳变，源轨道保存在 sidecar。
+    Molang 表达式留在 sidecar 供本地预览求值，导出时按轨道合并。
     """
     try:
         pb = arm.pose.bones[bone_name]
@@ -426,7 +425,16 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
     # 更新场景：清空该 bone 旧 fcurve，避免 keyframe 堆积（新 action 无操作）
     _anim_clear_bone_fcurves(action, arm, bone_name)
 
-    from . import animlib as _al
+    from . import animlib as _al, animation_curves, animation_project
+    rest = getattr(getattr(pb, "bone", None), "matrix_local", None)
+    rotated = False
+    if rest is not None:
+        parent = pb.bone.parent
+        local_rest = parent.matrix_local.inverted() @ rest if parent else rest
+        rest_rotation = local_rest.to_3x3().normalized()
+        rotated = any(abs(rest_rotation[i][j] - int(i == j)) > 1e-6
+                      for i in range(3) for j in range(3))
+    loop = _al._g(action, 'blockblend_loop', 'once')
     wrote = False
     for channel, path in (("rotation", "rotation_euler"),
                           ("position", "location"),
@@ -434,10 +442,23 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
         keys = (channels.get(channel) or []) if isinstance(channels, dict) else []
         if not keys:
             continue
+        native_basis = None
+        previous_basis = None
         if channel == "rotation":
-            # 与 _anim_rotation_to_bl / serialize_mc 正读欧拉序一致；pose bone
-            # 默认 QUATERNION，写 rotation_euler fcurve 必须切欧拉模式才生效。
-            pb.rotation_mode = 'XZY'
+            # A native rig may already have quaternion or XYZ Actions. Changing
+            # its rotation mode here would break them when switching back.
+            if rest is not None and arm.get('blockblend_native_rig'):
+                if pb.rotation_mode != 'XZY':
+                    native_basis = pb.rotation_mode
+                    path = {'QUATERNION': 'rotation_quaternion',
+                            'AXIS_ANGLE': 'rotation_axis_angle'}.get(native_basis, path)
+            else:
+                pb.rotation_mode = 'XZY'
+        data_path = (pb.path_from_id(path) if hasattr(pb, 'path_from_id')
+                     else f'pose.bones["{bone_name}"].{path}')
+        source = keys
+        if rest is not None:
+            keys = animation_curves.native_keys(source, channel, loop, rotated or bool(native_basis))
         interp_by_frame: Dict[float, str] = {}
         prev_rot_euler = None
         for k in keys:
@@ -453,6 +474,7 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
                         "z": expr.get("z"),
                         "interpolation": k.get("interpolation") or "linear",
                         **({"post": k["post"]} if "post" in k else {}),
+                        **{field: k[field] for field in animation_project.KEY_FIELDS if field in k},
                     }
                 continue
             v = k.get("value")
@@ -475,18 +497,10 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
             frame = _anim_frame_of(scene, float(k["time"]), fps)
             # BB adds Euler deltas in parent space; Blender applies basis
             # after the bone rest transform. Remove that rest rotation first.
-            rest = getattr(getattr(pb, "bone", None), "matrix_local", None)
             if rest is not None and channel in ("rotation", "position"):
                 from mathutils import Euler, Vector
-                parent = getattr(pb.bone, "parent", None)
-                local_rest = (parent.matrix_local.inverted() @ rest
-                              if parent is not None else rest)
-                rest_rotation = local_rest.to_3x3().normalized()
-                is_ident = all(
-                    abs(rest_rotation[i][j] - (1.0 if i == j else 0.0)) < 1e-6
-                    for i in range(3) for j in range(3))
                 if channel == "rotation":
-                    if is_ident:
+                    if not rotated:
                         # Zero-rest bone: preserve exact multi-turn Euler angles directly.
                         prev_rot_euler = Euler(val, 'XZY')
                     else:
@@ -495,20 +509,34 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
                         compat = prev_rot_euler if prev_rot_euler is not None else Euler(val, 'XZY')
                         val = (rest_rotation.inverted() @ target.to_matrix()).to_euler('XZY', compat)
                         prev_rot_euler = val.copy()
-                elif not is_ident:
+                elif rotated:
                     val = rest_rotation.inverted() @ Vector(val)
-            if channel == "rotation":
+            if native_basis:
+                q = prev_rot_euler.to_quaternion()
+                if native_basis in {'QUATERNION', 'AXIS_ANGLE'}:
+                    if previous_basis is not None and q.dot(previous_basis) < 0:
+                        q.negate()
+                    previous_basis = q
+                    if native_basis == 'QUATERNION':
+                        pb.rotation_quaternion = q
+                    else:
+                        axis, angle = q.to_axis_angle()
+                        pb.rotation_axis_angle = (angle, *axis)
+                else:
+                    previous_basis = (q.to_euler(native_basis, previous_basis)
+                                      if previous_basis is not None else q.to_euler(native_basis))
+                    pb.rotation_euler = previous_basis
+            elif channel == "rotation":
                 pb.rotation_euler = val
             elif channel == "position":
                 pb.location = val
             else:
                 pb.scale = val
-            arm.keyframe_insert(
-                data_path=f'pose.bones["{bone_name}"].{path}', frame=frame)
+            arm.keyframe_insert(data_path=data_path, frame=frame)
             interp_by_frame[float(np.float32(frame))] = _ANIM_INTERP.get(
                 k.get("interpolation"), "LINEAR")
             wrote = True
-            # S2：2dp（pre≠post）→ post 侧存 sidecar；fcurve 只存 pre
+            # 兼容旧文件和含表达式的混合轨道。
             post = k.get("post")
             if (post is not None and sidecar is not None
                     and list(post) != list(v)):
@@ -522,14 +550,38 @@ def _anim_write_bone(scene: Any, arm: Any, action: Any, bone_name: str,
         # 设插值：该通道全部 fcurve 按帧匹配（data_path 前缀同 serialize_mc）
         fcs = _anim_fcurves_for(action, arm)
         if fcs is not None:
-            prefix = f'pose.bones["{bone_name}"].{path}'
-            for fc in fcs:
-                if str(getattr(fc, "data_path", "")) != prefix:
-                    continue
+            selected = [fc for fc in fcs if fc.data_path == data_path]
+            for fc in selected:
                 for kp in getattr(fc, "keyframe_points", []):
                     interp = interp_by_frame.get(kp.co[0])
                     if interp is not None:
                         kp.interpolation = interp
+                if rest is None:
+                    continue
+                axis = fc.array_index
+                convert = {"rotation": _anim_rotation_to_bl, "position": _anim_position_to_bl,
+                           "scale": _anim_scale_to_bl}[channel]
+                for i, k in enumerate(keys):
+                    if "_handles" not in k or i+1 >= len(fc.keyframe_points):
+                        continue
+                    left, right = fc.keyframe_points[i], fc.keyframe_points[i+1]
+                    for point, side, (times, values) in zip(
+                            (left, right), ("right", "left"), k["_handles"]):
+                        vector = convert(values)
+                        if channel == "position" and rotated:
+                            vector = rest_rotation.inverted() @ Vector(vector)
+                        frame = _anim_frame_of(scene, times[(0, 2, 1)[axis]], fps)
+                        setattr(point, f"handle_{side}_type", 'FREE')
+                        setattr(point, f"handle_{side}", (frame, vector[axis]))
+                fc.update()
+            if rest is not None and sidecar is not None and (rotated or native_basis or any(
+                    'post' in k or k.get('interpolation') in ('bezier', 'catmullrom')
+                    for k in source)):
+                expressions = sidecar.get("expr", {}).get(bone_name, {}).get(channel, {})
+                sidecar.setdefault("source", {}).setdefault(bone_name, {})[channel] = {
+                    "keys": source,
+                    "signature": animation_curves.signature(selected, pb, fps, loop, channel, expressions),
+                }
     return wrote
 
 
@@ -602,6 +654,18 @@ _CUBE_VERTS = [(-0.5, -0.5, -0.5), (-0.5, -0.5, 0.5), (-0.5, 0.5, -0.5),
                (0.5, 0.5, -0.5), (0.5, 0.5, 0.5)]
 _CUBE_FACES = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1),
                (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+
+
+def _visible_cube_faces(faces, signs):
+    """Keep all eight corners for signed size edits, omit explicitly hidden quads."""
+    hidden = {key for key, item in (faces or {}).items()
+              if isinstance(item, dict) and item.get('enabled') is False}
+    if not hidden:
+        return _CUBE_FACES
+    from .coord import BL_AXIS_TO_FACE
+    bl_sign = (signs[0], signs[2], signs[1])
+    return [face for i, face in enumerate(_CUBE_FACES)
+            if BL_AXIS_TO_FACE[(i//2, (1 if i%2 else -1)*bl_sign[i//2])] not in hidden]
 
 
 def create_locator(scene, arm, bone, name, relative=(0, 0, 0), rotation=(0, 0, 0), uid=None, *, obj=None):
@@ -687,11 +751,19 @@ class GeometryImport:
         # 动画（BB→BL，2026-08-24：F3.1 反向）。拉取/导入的 SyncPayload
         # animations → armature action（_P_ANIMATIONS 阶段，_P_FINISH 前）。
         self.animations = list(animations or [])
+        model = _geometry(geometry)
+        self._clips = model.get("_blockblend_clips", []) if animations is None else []
+        self._controllers = model.get("_blockblend_controllers")
+        self._project_variables = model.get("_blockblend_variables")
+        self._buttons = model.get('_blockblend_buttons', [])
+        self._effect_files = model.get('_blockblend_effect_files', [])
+        self._offline_job = None
+        self._created_trees = []
         self.active_animation_id = active_animation_id
         self.playing_animation_ids = list(dict.fromkeys(playing_animation_ids or []))
         self.timeline_time = timeline_time
         self.molang_variables = molang_variables
-        self.stats["animations"] = len(self.animations)
+        self.stats["animations"] = len(self.animations) + len(self._clips)
         # 运行状态
         self._phase = self._P_TEXTURES
         self._idx = 0
@@ -704,6 +776,7 @@ class GeometryImport:
             "edit_parents", "keep_transform", "locators"))
         self.total_units += sum(max(1, len(a.get("bones") or {}))
                                 for a in self.animations)
+        self.total_units += sum(1 + len(a["bones"]) for a in self._clips)
         # 构建产物
         self.bone_objs: Dict[str, Any] = {}
         self.bb_bones: Dict[str, Dict[str, Any]] = {}
@@ -754,6 +827,10 @@ class GeometryImport:
                 bpy.ops.object.mode_set(mode='OBJECT')
         except Exception:
             pass
+        for tree in self._created_trees:
+            bpy.data.node_groups.remove(tree)
+        if self._offline_job:
+            self._offline_job.cancel()
         for obj in reversed(self._created):
             try:
                 bpy.data.objects.remove(obj, do_unlink=True)
@@ -864,6 +941,19 @@ class GeometryImport:
         elif p == self._P_LOCATORS:
             self._items = plan["locators"]
         elif p == self._P_ANIMATIONS:
+            if self.with_armature and self._project_variables is not None:
+                self.armature['blockblend_project_variables'] = str(self._project_variables)
+                if self._buttons:
+                    import json
+                    self.armature['blockblend_placeholder_buttons'] = json.dumps(self._buttons)
+                if self._effect_files:
+                    from . import preview_assets
+                    preview_assets.install(self.armature, self._effect_files)
+            if self.with_armature and self._clips:
+                from .exporter_anim import AnimationImport
+                self._offline_job = AnimationImport(self.scene, self.armature, self._clips)
+                self._items = range(self._offline_job.total_units)
+                return
             if not self.with_armature or not self.animations:
                 return  # 空阶段：_step_phase 返回 0，继续推进
             # bone id → 名反查（bb_bones 在 _P_BONES 已填满）
@@ -877,7 +967,19 @@ class GeometryImport:
             if self.armature is not None:
                 for name, bone in self.bb_bones.items():
                     self._arm_data.bones[name].hide = not bone["visibility"]
-            self._finish_animations()
+            if self._offline_job:
+                self._offline_job.step(1)
+                self._anim_warnings.extend(self._offline_job.warnings)
+            else:
+                self._finish_animations()
+            if self.armature and self._controllers:
+                from .controller_nodes import import_document
+                document, refs = self._controllers
+                actions = {clip.get('project_id'): action for clip, action in
+                           zip(self._clips, self._offline_job.created if self._offline_job else [])}
+                targets = {key: uid if uid in document['animation_controllers'] else actions.get(uid)
+                           for key, uid in refs.items()}
+                self._created_trees = import_document(self.armature, document, targets)
             # Flush _P_CORRECT location adjustments so matrix_world is fresh immediately.
             if self.with_armature:
                 bpy.context.view_layer.update()
@@ -941,6 +1043,9 @@ class GeometryImport:
             obj = import_locator(self.scene, self.armature, bone, pivot, name, raw)
             self._created.append(obj)
         elif p == self._P_ANIMATIONS:
+            if self._offline_job:
+                self._offline_job.step(1)
+                return
             anim, bone_id = item
             if bone_id is None:
                 self._anim_action_for(anim)
@@ -1169,7 +1274,11 @@ class GeometryImport:
         uv, tex = c["uv"], c["texture"]
 
         existing = obj is not None
-        obj = self._mesh_object(cname, _CUBE_VERTS, _CUBE_FACES, obj)
+        from . import cube_render
+        # Apply inflate before deciding which end is the logical "from" corner.
+        size_sign = cube_render.signs(size, inflate)
+        faces = _visible_cube_faces(c.get('_blockblend_faces'), size_sign)
+        obj = self._mesh_object(cname, _CUBE_VERTS, faces, obj)
         mesh = obj.data
         mesh.update()
         # rotation_mode='XZY'（与 _mc_rotation 的欧拉序一致）：后续
@@ -1194,7 +1303,6 @@ class GeometryImport:
         if box_uv is not None or (self.uv_space != "blockbench" and uv):
             from .bedrock_uv import face_data
             uv = face_data(uv, size, mirror)
-        size_sign = tuple(-1 if float(s) < 0.0 else 1 for s in size)
         cp = None
         if existing and c.get("_blockblend_faces") is None:
             pass
@@ -1217,11 +1325,7 @@ class GeometryImport:
                 _set_uv(conv, cp, default_uv_for(uv_size, mirror), layer)
 
         # 几何：set_size → pivot(location) → translate(verts)
-        # Keep outward vertex order for negative-size mirrored cubes so Blender normals stay outward.
-        if any(float(s) < 0.0 for s in size):
-            positions = _mc_set_size_positions_outward(size, inflate)
-        else:
-            positions = _mc_set_size_positions(size, inflate)
+        positions = _mc_set_size_positions_outward(size, inflate)
         for vi, p in enumerate(positions):
             mesh.vertices[vi].co = p
         obj.location = _mc_vec(pivot)
@@ -1311,6 +1415,9 @@ class GeometryImport:
                             poly.material_index = mat_list.index(mat)
             except Exception:
                 pass  # 离线/异常环境（fake bpy）不崩，纹理名已在存值
+        if existing and 'blockblend_axis_order' in obj:
+            del obj['blockblend_axis_order']
+        cube_render.update_winding(obj, actual_inward=False)
         self.cube_objs.append((obj, bname, rotation))
         if existing:
             mesh.update()

@@ -15,7 +15,7 @@ def snapshot(scene, arm, animations=False):
     serialize_mc.clear_size_cache()
     payload = serialize_mc.serialize_mc_scene(scene, arm=arm, standalone=True,
                                               include_animations=animations)
-    if animations:
+    if animations and arm.get('blockblend_bb_bones') is not None:
         import bpy
         from . import animlib
         actions = {e['id']: a for e, a in animlib.action_entries(bpy.data, arm)}
@@ -23,7 +23,7 @@ def snapshot(scene, arm, animations=False):
         detached = False
         for i, anim in enumerate(payload['animations']):
             action = actions.get(anim['id'])
-            if not action or not action.get('blockblend_unbound'):
+            if not action or not (action.get('blockblend_unbound') or action.get('blockblend_metadata')):
                 continue
             # A single active Action can be shared with the live preview cache.
             # Variant-only channels belong to files, never the next /sync.
@@ -31,7 +31,10 @@ def snapshot(scene, arm, animations=False):
                 payload['animations'] = list(payload['animations'])
                 detached = True
             anim = payload['animations'][i] = dict(anim, bones=dict(anim['bones']))
-            for name, channels in json.loads(action['blockblend_unbound']).items():
+            meta = anim['metadata'] = json.loads(action.get('blockblend_metadata', '{}'))
+            if meta.get('assigned') == action.name:
+                anim['name'] = meta['original']
+            for name, channels in json.loads(action.get('blockblend_unbound', '{}')).items():
                 uid = ids.get(name)
                 if not uid:
                     uid = 'unbound:' + name

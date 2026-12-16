@@ -1,5 +1,6 @@
 """Local MolangJS preview protocol; run with python -m unittest tests.test_molang_preview."""
 import unittest
+from types import SimpleNamespace
 
 from blender_addon import molang_preview
 
@@ -42,6 +43,22 @@ class MolangPreviewTests(unittest.TestCase):
         self.assertEqual(molang_preview._evaluate(first)["Bone"]["rotation"][0], 1)
         self.assertEqual(molang_preview._evaluate(request(.25, keys))["Bone"]["rotation"][0], 2)
         self.assertEqual(molang_preview._evaluate(request(0, keys))["Bone"]["rotation"][0], 1)
+
+    def test_splines_and_local_test_inputs(self):
+        scene = SimpleNamespace(blockblend_molang_variables='q.speed = 1; v.turn = 3\n// test')
+        variables = molang_preview._parameters(scene)
+        self.assertEqual(variables, {"query.speed": "1", "variable.turn": "3"})
+        arm = {'blockblend_project_variables': 'q.speed = 5'}
+        self.assertEqual(molang_preview._parameters(scene, arm), {"query.speed": "5"})
+        keys = [dict(time=i, value=[v]*3, interpolation='catmullrom')
+                for i, v in enumerate([0, 1, 1, 0])]
+        self.assertEqual(molang_preview._evaluate(request(1.5, keys))["Bone"]["rotation"], [1.125]*3)
+        keys = [dict(time=0, value=[0]*3, interpolation='bezier',
+                     bezier_right_time=[.25]*3, bezier_right_value=[4]*3),
+                dict(time=1, value=[0]*3, interpolation='bezier',
+                     bezier_left_time=[-.25]*3, bezier_left_value=[4]*3)]
+        layer = dict(request(.5, keys), variables=variables, layer=True, weight='v.turn * q.speed')
+        self.assertEqual(molang_preview._evaluate(layer), {"values": {"Bone": {"rotation": [3]*3}}, "weight": 3})
 
     def test_loop_keeps_variables_when_life_time_advances(self):
         keys = [{"time": 0, "expr": {

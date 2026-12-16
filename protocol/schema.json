@@ -205,7 +205,8 @@
         "width": { "type": "number", "minimum": 1 },
         "height": { "type": "number", "minimum": 1 },
         "source": { "type": "string", "description": "PNG data URL 或纯 base64" },
-        "fingerprint": { "type": "string", "description": "源 PNG 内容指纹" }
+        "render_sides": { "enum": ["auto", "front", "double"] },
+        "fingerprint": { "type": "string", "description": "源 PNG 内容及面向设置指纹" }
       }
     },
     "cameraPayload": {
@@ -386,7 +387,7 @@
       "properties": {
         "time": { "type": "number", "minimum": 0 },
         "value": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-        "post": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+        "post": { "type": "array", "items": { "type": ["number", "string"] }, "minItems": 3, "maxItems": 3 },
         "expr": {
           "type": "object",
           "required": ["x", "y", "z"],
@@ -396,7 +397,12 @@
             "z": { "type": ["string", "number"] }
           }
         },
-        "interpolation": { "enum": ["linear", "step", "catmullrom"] }
+        "interpolation": { "enum": ["linear", "step", "catmullrom", "bezier"] },
+        "bezier_linked": { "type": "boolean" },
+        "bezier_left_time": { "$ref": "#/$defs/keyframe/properties/value" },
+        "bezier_right_time": { "$ref": "#/$defs/keyframe/properties/value" },
+        "bezier_left_value": { "$ref": "#/$defs/keyframe/properties/value" },
+        "bezier_right_value": { "$ref": "#/$defs/keyframe/properties/value" }
       }
     }
   }

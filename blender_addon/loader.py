@@ -17,7 +17,7 @@ geometry dict → `jsonimport.import_geometry`（mcblend 原版构建，不翻 X
   Bedrock 格式无此字段，转换时丢弃。
 - .bbmodel 自动 UV（autouv）元素不带显式 faces，转换后 uv=None → jsonimport
   用 Bedrock 默认 box UV 展开。
-- .bbmodel 的动画 / 纹理位图 / 材质不转换（几何导入）。
+- .bbmodel 的骨骼动画、状态机和内嵌 PNG 由离线导入阶段处理。
 """
 import json
 import os
@@ -99,8 +99,12 @@ def _element_to_cube(el: Dict[str, Any], centered: bool = True) -> Dict[str, Any
         origin = _center_offset(origin)
         pivot = _center_offset(pivot)
     uv = {}
+    disabled = set()
     for d in _FACE_DIRS:
         face = (el.get("faces") or {}).get(d)
+        if face and (face.get("texture", False) is None or face.get("enabled") is False):
+            disabled.add(d)
+            continue
         if face and face.get("enabled", True):
             fuv = face.get("uv")
             if isinstance(fuv, (list, tuple)) and len(fuv) >= 4:
@@ -115,6 +119,7 @@ def _element_to_cube(el: Dict[str, Any], centered: bool = True) -> Dict[str, Any
                 uv[d] = entry
     return {
         "name": str(el.get("name") or ""),
+        "id": el.get("uuid"),
         # origin/pivot 转 bedrock 约定（X 翻号，模拟 compileCube 导出）
         "origin": _flip_origin(origin, size),
         "size": size,
@@ -123,6 +128,11 @@ def _element_to_cube(el: Dict[str, Any], centered: bool = True) -> Dict[str, Any
         "inflate": float(el.get("inflate") or 0.0),
         "mirror": bool(el.get("mirror_uv") or False),
         "uv": el.get("uv_offset", [0, 0]) if el.get("box_uv") else uv or None,
+        **({"_blockblend_faces": {
+            side: dict(uv=face.get('uv', [0]*4), rotation=face.get('rotation', 0),
+                       enabled=side not in disabled)
+            for side, face in el['faces'].items() if isinstance(face, dict)
+        }} if disabled else {}),
         "_blockblend_visibility": el.get("visibility", True),
     }
 
@@ -190,6 +200,7 @@ def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
                 pivot = group.get("origin") or [0, 0, 0]
                 bone = {
                     "name": group.get("name") or el.get("uuid") or "group",
+                    "id": el.get("uuid"),
                     "parent": parent["name"] if parent else None,
                     "pivot": _flip_pivot(pivot if centered else _center_offset(pivot)),
                     "rotation": _flip_rotation(group.get("rotation")),
@@ -224,8 +235,18 @@ def _bbmodel_to_geometry(data: Dict[str, Any]) -> Dict[str, Any]:
                 walk(node["children"], owner)
 
     walk(data.get("outliner"), None)
+    from . import animation_project, controllers
     name = data.get("name") or "bbmodel"
+    project = {"_blockblend_variables": data.get("animation_variable_placeholders") or
+               data.get("variable_placeholders", "")}
+    if data.get("variable_placeholder_buttons"):
+        project["_blockblend_buttons"] = data["variable_placeholder_buttons"]
+    if data.get("animations"):
+        project["_blockblend_clips"] = animation_project.parse_animations(data)
+    if data.get("animation_controllers"):
+        project["_blockblend_controllers"] = controllers.from_project(data["animation_controllers"])
     return {
+        **project,
         "description": {
             "identifier": f"geometry.{name}",
             "texture_width": tex_w,
@@ -470,5 +491,11 @@ def load_geometry_dict(path: str) -> Tuple[Optional[Dict[str, Any]], str]:
     if "minecraft:geometry" in data:
         return data, ""  # Bedrock geometry json 直接透传
     if "outliner" in data or "elements" in data:
-        return _bbmodel_to_geometry(data), ""  # .bbmodel 转换
+        from pathlib import Path
+        from .preview_assets import project_files
+        assets = project_files(data, Path(path).resolve().parent)
+        geometry = _bbmodel_to_geometry(data)
+        if assets:
+            geometry['_blockblend_effect_files'] = assets
+        return geometry, ""
     return None, "无法识别的模型格式（需要 Bedrock geometry json 或 .bbmodel）"

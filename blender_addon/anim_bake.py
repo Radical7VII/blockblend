@@ -315,7 +315,7 @@ def bake_channel(evaluate, curves, frames, channel, *, affected=False,
                  modifiers=False, rotation_mode="XZY", rest_rotation=(),
                  non_euler=False, subframes=True, loop_end=None,
                  jump_frames=(), sample_frames=(), linear_extrapolation=(),
-                 authored_euler=False):
+                 authored_euler=False, file_export=False, file_fps=None):
     """Return frame -> (incoming value, optional outgoing value, interpolation)."""
     rotation = channel == "rotation"
     position = channel == "position"
@@ -325,6 +325,12 @@ def bake_channel(evaluate, curves, frames, channel, *, affected=False,
     # Reserve error budget for RDP and the wire format's time/value rounding.
     probe_tol = min(tolerance, {"rotation": 0.035, "position": 0.003,
                                 "scale": 0.001}[channel])
+    if file_export:
+        # A small angular simplification error at the root becomes visibly
+        # larger at the tip of a long chain. Keep sampled frames effectively
+        # exact in files, without inflating the live sync stream.
+        rdp_tolerance = {"rotation": .0001, "position": .00001, "scale": .000005}[channel]
+        probe_tol = {"rotation": .01, "position": .001, "scale": .00025}[channel]
     ordered = sorted(frames)
     if not ordered:
         return {}
@@ -382,7 +388,20 @@ def bake_channel(evaluate, curves, frames, channel, *, affected=False,
         post = evaluate(right)
         pre = None
         if subframes and jump_at_right and post is not None:
-            pre = constant_jump(evaluate, right, post, probe_tol, rotation=rotation)
+            if file_fps:
+                # Blender can round a probe 0.0001 frames before the final
+                # key to that key. Extrapolate the incoming limit instead.
+                gap = min(.001, (right-left)/4)
+                p, q = evaluate(right-gap), evaluate(right-2*gap)
+                if p is not None and q is not None:
+                    if rotation:
+                        p = continuous_rotation(p, post)
+                        q = continuous_rotation(q, p)
+                    limit = [2*a-b for a, b in zip(p, q)]
+                    if _distance(limit, post) > probe_tol:
+                        pre = limit
+            else:
+                pre = constant_jump(evaluate, right, post, probe_tol, rotation=rotation)
 
         def segment_eval(f):
             return pre if f == right and pre is not None else evaluate(f)
@@ -400,8 +419,28 @@ def bake_channel(evaluate, curves, frames, channel, *, affected=False,
         previous = samples[right]
         if pre is not None:
             post = continuous_rotation(post, previous, rotation_rest) if rotation else post
-            output[right] = (previous, post, "linear")
+            if file_fps:
+                # BB displays the first point of a pre/post key at its exact
+                # time. Blender CONSTANT switches on that key. Use an outgoing
+                # step, retaining motion on the other axes up to the switch.
+                last = max(f for f in samples if f < right)
+                if _distance(samples[last], previous) > probe_tol:
+                    # BB prefers a previous key within 1/1200 s. Stay outside
+                    # that window even on a mixed continuous/stepped track.
+                    last = max((last+right)/2, right-file_fps*.001)
+                    value = evaluate(last)
+                    if rotation:
+                        value = continuous_rotation(value, previous, rotation_rest)
+                    output[last] = (value, None, 'step')
+                else:
+                    value, outgoing, _ = output[last]
+                    output[last] = (value, outgoing, 'step')
+                output[right] = (post, None, 'linear')
+            else:
+                output[right] = (previous, post, "linear")
             previous = post
+    if file_fps:
+        output = dict(sorted(output.items()))
     if not output and ordered:
         f = ordered[0]
         raw = evaluate(f)

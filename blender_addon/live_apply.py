@@ -67,6 +67,13 @@ def apply_textures_inplace(bpy_data, textures):
                 finally:
                     image.filepath = filepath
             image.update()
+            mode = texture.get("render_sides")
+            if mode in ('auto', 'front', 'double'):
+                from . import cube_render
+                mat = bpy_data.materials.get(name)
+                if mat and mat.node_tree and mat.get(cube_render.SIDES) != mode:
+                    cube_render.change_sides(bpy_data.objects, mat, mode)
+                image[cube_render.SIDES] = mode
             count += 1
     if count:
         redraw_viewports(bpy.context)

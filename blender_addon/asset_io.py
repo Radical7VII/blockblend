@@ -40,6 +40,36 @@ def export(scene, arm, kind, path, *, group=None, numeric=True, identifier='', b
         aliases = {}
         images = exporter_bbmodel.textures(arm, aliases)
         content = exporter_bbmodel.project(payload, arm.name, images, identifier, size, aliases=aliases)
+        from .cube_render import SIDES
+        for texture in content['textures']:
+            image = bpy.data.images.get(texture['name'])
+            if image and image.get(SIDES) in ('front', 'double'):
+                texture['render_sides'] = image[SIDES]
+        variables = molang_preview.variable_text(scene, arm)
+        if variables:
+            content['animation_variable_placeholders'] = variables
+            content['variable_placeholders'] = variables
+        if getattr(arm, 'blockblend_inputs', ()):
+            from .preview_ui import button_data
+            content['variable_placeholder_buttons'] = button_data(arm)
+        elif arm.get('blockblend_placeholder_buttons'):
+            import json
+            content['variable_placeholder_buttons'] = json.loads(arm['blockblend_placeholder_buttons'])
+        group_names = {e['id']: a.get('export_group') for e, a in animlib.action_entries(bpy.data, arm) if a}
+        for source, animation in zip(payload['animations'], content['animations']):
+            group_name = group_names.get(source['id'])
+            if group_name:
+                animation['group_name'] = group_name
+        from . import controller_nodes, controllers
+        groups = controller_nodes.trees(arm)
+        if groups:
+            content['animation_controllers'] = controllers.to_project(*controller_nodes.export_document(groups))
+        if getattr(arm, 'blockblend_write_effect_paths', False):
+            from .preview_assets import export_paths, write_project_files
+            paths = {(a.kind, a.alias): bpy.path.abspath(a.path)
+                     for a in arm.blockblend_effect_files if a.path}
+            write_project_files(content, export_paths(
+                paths, path, getattr(arm, 'blockblend_relative_effect_paths', False)))
     else:
         actions = {e['id']: a for e, a in animlib.action_entries(bpy.data, arm) if a is not None}
         groups = {uid: a.get('export_group', 'default') for uid, a in actions.items()}
@@ -74,8 +104,10 @@ def export(scene, arm, kind, path, *, group=None, numeric=True, identifier='', b
                     exporter_geo.write_json(*extra)
                     files.append(target)
             return files
+        from .controller_preview import entity_context
         return exporter_anim.export(payload, path, groups, **selection, numeric=numeric,
-                                    variables=molang_preview._parameters(scene) if numeric else None,
+                                    context=entity_context(arm) if numeric else None,
+                                    variables=molang_preview._parameters(scene, arm) if numeric else None,
                                     sidecar=sidecar if markers else None)
     exporter_geo.write_json(path, content)
     return [Path(path)]

@@ -172,6 +172,23 @@ globalThis.AnimationItem = { all: [] as any[] };
 const { serializeProject, projectFingerprint, decidePush, objectFingerprints, serializeIncremental, QUIET_MS } = await import('./snapshot.ts');
 const { applier } = await import('./applier.ts');
 
+test('贴图面向改变也应触发负尺寸外壳刷新', async () => {
+  const { serializeTextures } = await import('./snapshot.ts');
+  const previous = Project.textures;
+  const image = { name: 'shell.png', width: 16, height: 16, source: 'data:image/png;base64,AAAA', render_sides: 'double' };
+  try {
+    Project.textures = [image as any];
+    const [outer] = serializeTextures();
+    assert.equal(outer.render_sides, 'double');
+    image.render_sides = 'front';
+    const [inner] = serializeTextures();
+    assert.equal(inner.render_sides, 'front');
+    assert.notEqual(inner.fingerprint, outer.fingerprint);
+  } finally {
+    Project.textures = previous;
+  }
+});
+
 // 清理:每次测试前重置工程与 applier 反查映射(避免跨测试串扰)
 function reset() {
   Outliner.root = [];
@@ -557,7 +574,7 @@ test('动画三通道 + 空通道输出空数组', () => {
   assert.equal(ch.scale[0].time, 0.5);
 });
 
-test('S2/S3:loop hold 直通、bezier→catmullrom、molang 表达式帧原样保留、2dp post', () => {
+test('S2/S3:loop hold 直通、保留贝塞尔手柄、molang 表达式帧原样保留、2dp post', () => {
   reset();
   const g = new MockGroup({ name: 'Bone' });
   Outliner.root = [g];
@@ -593,7 +610,8 @@ test('S2/S3:loop hold 直通、bezier→catmullrom、molang 表达式帧原样�
   assert.equal(a.anim_time_update, 'query.anim_time * 2');
   assert.equal(a.blend_weight, '0.5');
   const ch = a.bones[g.uuid];
-  assert.equal(ch.rotation[0].interpolation, 'catmullrom', 'bezier→catmullrom');
+  assert.equal(ch.rotation[0].interpolation, 'bezier');
+  assert.deepEqual(ch.rotation[0].bezier_right_time, [.1, .1, .1]);
   assert.deepEqual(ch.rotation[0].value, [1, 2, 3]);
   // molang 表达式帧：原样 expr 载体，不再跳过
   assert.equal(ch.rotation.length, 3, 'molang 表达式帧保留');
@@ -1016,4 +1034,29 @@ test('snapshot expands uniform numeric strings, preserves expressions and sends 
     globalThis.Timeline = savedTimeline;
     delete (Project as any).variable_placeholders;
   }
+});
+
+test('状态机不进入动作列表，手柄单独变化会推送，post 表达式不丢失', () => {
+  reset();
+  const g = new MockGroup({name: 'arm'});
+  Outliner.root = [g];
+  const k = new MockKeyframe({time: 0, interpolation: 'bezier', data_points: [
+    {x: 1, y: 2, z: 3}, {x: 'q.anim_time', y: 2, z: 3},
+  ]});
+  k.bezier_right_time = [.23, .2, .17];
+  const clip = new MockAnimation({animators: {
+    arm: new MockBoneAnimator({group:g, rotation:[k]}),
+  }});
+  AnimationItem.all = [clip, {states: [], playing: true, uuid:'state-machine'}];
+  const r = serializeProject();
+  assert.equal(r.ok, true);
+  assert.equal(r.payload.animations.length, 1);
+  assert.deepEqual(r.payload.playing_animation_ids, []);
+  const frame = r.payload.animations[0].bones[g.uuid].rotation[0];
+  assert.deepEqual(frame.expr, {x:1, y:2, z:3});
+  assert.deepEqual(frame.post, ['q.anim_time', 2, 3]);
+  const before = projectFingerprint();
+  k.bezier_right_time[0] = .3;
+  assert.notEqual(before, projectFingerprint());
+  assert.deepEqual(frame.bezier_right_time, [.23, .2, .17]);
 });

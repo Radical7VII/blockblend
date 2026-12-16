@@ -133,6 +133,7 @@ class MockKeyframe {
     this.channel = data.channel;
     this.time = data.time;
     this.interpolation = data.interpolation;
+    this.bezier_right_value = data.bezier_right_value;
     this.data_points = data.data_points ?? [{ x: 0, y: 0, z: 0 }];
   }
   set(axis, value) {
@@ -452,7 +453,7 @@ test('S2/S3:loop hold + expr/post keyframes + 动画级 Molang 字段落 BB', ()
     anim_time_update: 'query.anim_time + 1',
     bones: { uE: { rotation: [
       { time: 0, value: [0, 45, 0], interpolation: 'linear' },
-      { time: 1, expr: { x: 'query.anim_time', y: '0', z: '0' }, interpolation: 'linear' },
+      { time: 1, expr: { x: 'query.anim_time', y: '0', z: '0' }, post: ['q.speed', 0, 0], interpolation: 'bezier', bezier_right_value: [4, 1, 0] },
       { time: 2, value: [0, 0, 0], post: [0, 90, 0], interpolation: 'step' },
     ], position: [], scale: [] } },
   }];
@@ -465,6 +466,8 @@ test('S2/S3:loop hold + expr/post keyframes + 动画级 Molang 字段落 BB', ()
   assert.deepEqual(animator.keyframes[0].data_points[0], { x: 0, y: 45, z: 0 });
   const exprKf = animator.keyframes[1];
   assert.equal(exprKf.data_points[0].x, 'query.anim_time', 'molang 表达式原样透传');
+  assert.equal(exprKf.data_points[1].x, 'q.speed');
+  assert.deepEqual(exprKf.bezier_right_value, [4, 1, 0]);
   const postKf = animator.keyframes[2];
   assert.equal(postKf.data_points.length, 2, '2dp = pre + post 双 data point');
   assert.deepEqual(postKf.data_points[0], { x: 0, y: 0, z: 0 });

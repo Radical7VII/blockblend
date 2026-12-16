@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_addon
 from blender_addon import animlib, asset_io, exporter_anim, exporter_geo, jsonimport
 
@@ -16,8 +17,9 @@ from blender_addon import animlib, asset_io, exporter_anim, exporter_geo, jsonim
 def arguments(argv):
     parser = argparse.ArgumentParser(prog='blockblend')
     commands = parser.add_subparsers(dest='command', required=True)
-    for command in ('import-geo', 'import-anim', 'export-geo', 'export-anim', 'export-hitbox', 'export-bbmodel',
-                    'export-png', 'roundtrip-check'):
+    for command in ('import-geo', 'import-anim', 'import-controllers', 'export-geo', 'export-anim',
+                    'export-controllers', 'export-hitbox', 'export-bbmodel', 'export-png',
+                    'compare-pose', 'roundtrip-check'):
         sub = commands.add_parser(command)
         if command in ('import-geo', 'roundtrip-check'):
             sub.add_argument('model', type=Path)
@@ -26,6 +28,13 @@ def arguments(argv):
             sub.add_argument('--armature')
         if command in ('import-anim', 'roundtrip-check'):
             sub.add_argument('animations', type=Path, nargs='+' if command == 'import-anim' else '*')
+        if command == 'import-controllers':
+            sub.add_argument('controllers', type=Path, nargs='+')
+        if command == 'export-controllers':
+            sub.add_argument('--controller', help='Export this controller and its nested controllers')
+        if command == 'compare-pose':
+            sub.add_argument('reference', type=Path, help='Blockbench .bbpose.json sample')
+            sub.add_argument('--action', help='Blender action to compare, defaults to the sampled name')
         if command != 'roundtrip-check':
             sub.add_argument('-o', '--output', type=Path, required=True)
         if command in ('export-anim', 'export-hitbox'):
@@ -128,7 +137,7 @@ def verify(source, actual, animations, directory, project, texture):
     ids = {g['uuid'] for g in project['groups']}
     elements = {el['uuid'] for el in project['elements']}
     stats['unbound_bones'] = sorted(targets - by_name.keys())
-    assert {g['name'] for g in project['groups']} == by_name.keys() | targets
+    assert {g['name'] for g in project['groups']} == by_name.keys()
     assert len(ids) == len(project['groups']) and len(elements) == len(project['elements'])
     assert sum(el['type'] == 'locator' for el in project['elements']) == stats['locators']
     assert sum(el['type'] == 'cube' for el in project['elements']) == stats['cubes']
@@ -146,7 +155,9 @@ def verify(source, actual, animations, directory, project, texture):
         seen.add(item)
     assert seen == ids | elements
     assert len(project['animations']) == stats['animations']
-    assert all(set(a['animators']) <= ids for a in project['animations'])
+    for animation in project['animations']:
+        for uid, track in animation['animators'].items():
+            assert uid in ids or track['name'] in stats['unbound_bones'] or uid == 'effects'
     if texture:
         encoded = project['textures'][0]['source'].split(',', 1)[1]
         assert base64.b64decode(encoded, validate=True) == texture.read_bytes()
@@ -184,9 +195,32 @@ def main(args):
         if job.warnings:
             raise ValueError(job.warnings)
         print('ACTIONS', file.name, len(job.created))
+    if args.command == 'import-controllers':
+        from blender_addon import controller_nodes, controllers
+        for file in args.controllers:
+            document = controllers.loads(file.read_text(encoding='utf-8-sig'))
+            trees = controller_nodes.import_document(arm, document)
+            print('CONTROLLERS', file.name, len(trees))
     if args.command.startswith('import-'):
         args.output.parent.mkdir(parents=True, exist_ok=True)
         bpy.ops.wm.save_as_mainfile(filepath=str(args.output.resolve()))
+    elif args.command == 'export-controllers':
+        from blender_addon import controller_nodes
+        trees = controller_nodes.trees(arm)
+        if args.controller:
+            trees = [t for t in trees if t.identifier == args.controller]
+        if not trees:
+            raise ValueError('No matching controllers on this armature')
+        if args.controller:
+            trees = controller_nodes.hierarchy(trees[0])
+        document, _ = controller_nodes.export_document(trees)
+        exporter_geo.write_json(args.output, document)
+        print('EXPORTED', args.output, len(trees))
+    elif args.command == 'compare-pose':
+        from blockblend_compare import compare
+        report = compare(scene, arm, read(args.reference), args.action)
+        exporter_geo.write_json(args.output, report)
+        print('POSE', len(report['frames']), report['maxima'])
     elif args.command == 'roundtrip-check':
         with TemporaryDirectory(prefix='blockblend-') as folder:
             out = Path(folder)

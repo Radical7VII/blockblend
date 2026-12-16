@@ -17,6 +17,7 @@
 | [07-3D 预览与显示](07-preview-display.md) | `js/preview/**`、`display_mode/**` | 渲染管线、场景树、相机、DisplayMode 槽位 |
 | [08-网格建模](08-mesh.md) | `js/outliner/types/mesh.js`、`modeling/mesh/**`、`weight_paint.ts` | Mesh/MeshFace、顶点 key、编辑算法、权重 |
 | [09-编辑基础设施](09-edit-infra.md) | `js/undo.js`、`edit_sessions.js`、`copy_paste.js`、`outliner.js` | Undo 快照、Property、树重排、剪贴板、事件总线 |
+| [10-箱型模板与画布尺寸](10-box-template.md) | 5.2.4 的 `texture_generator.js` 和 `cube.js` | 六面方向、排布、共用、追加、画布尺寸及桌面实测 |
 
 ## 快速阅读建议
 

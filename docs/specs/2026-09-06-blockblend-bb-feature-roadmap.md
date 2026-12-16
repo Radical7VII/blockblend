@@ -1,5 +1,7 @@
 # BlockBlend 功能补齐盘点与路线（Bedrock 实体 / 动画优先）
 
+> 此文保留 2026 年 9 月的历史盘点。当前实现和适用范围见[方块建模与像素吸附](../modeling-workflow.md)及[动画工作流](../animation-workflow.md)。
+
 - 日期：2026-09-06
 - 依据：Blockbench 官网（blockbench.net 功能页）+ `docs/blockbench/01-09`（源码原理，逐行核对）+ `docs/specs/2026-08-23-blockblend-features.md`（功能域/状态）+ CLAUDE.md。
 - 架构约束（用户终局设计 2026-09-06）：**自动同步只走 BL→BB 且只增量；BB 永不自动推回；BB→BL 与全量同步只靠按钮**。下列所有实现都落在这条约束内。
@@ -11,7 +13,7 @@
 |---|---|
 | G1 几何/Outliner：Cube/Group(bone)/Mesh/ArmatureBone 元素、层级树、属性面板字段 | Cube+bone 层级 [已实现]；Mesh/ArmatureBone [待做]；Locator 等非 cube 类型拉取安全跳过 |
 | G2 变换编辑：move/rotate/roll/镜像/居中/缩放/枢轴/吸附/格式能力 | [已实现]（roll=BL 对象旋转、负尺寸镜像、inflate/stretch、centered_grid） |
-| G3 UV/纹理：UV 编辑器、box_uv/autouv、per-face、flipbook、图层/PBR、像素绘制 | per-face UV/纹理保留语义 [已实现/迁移中]（2026-09-06：面数据仅 uv/纹理真变才重写，几何-only push 不复位 BB 手工 per-face UV/启用/贴图）；box_uv/autouv/uv_offset/per-face 传输/flipbook/PBR [待做] |
+| G3 UV 与纹理 | 已实现箱型展开、镜像、整块偏移、逐面矩形、贴图生成和追加。移动、UV 像素吸附和纹理绘制使用 Blender 原生工具。自建画笔和图层已移除。完整 autouv、flipbook、PBR 仍待验证。 |
 | G4 动画：通道/插值/loop/时间/Molang/动画控制器 | BL→BB [已实现 F3.1-3.10]；Molang 表达式保留/四元数/Bedrock 动画字段 [待做]；**BB→BL 拉取动画导入 [搁置]**；动画控制器 [不做] |
 | G5 显示模式/预览：DisplaySlot、相机、view_mode | [不做]（展示层） |
 | G6 文件/格式：bbmodel/geometry、格式能力、版本、Java/Bedrock | snapshot/离线导入/格式能力 [已实现]；版本兼容 [待做]；multi-file/导出路径 [不做] |
@@ -29,7 +31,7 @@
 | cube from/to/origin/rotation/size、局部定位 | [已实现] |
 | inflate/stretch、mirror 负尺寸、rotation ZYX | [已实现] |
 | per-face UV + v 翻转/u0>u1 镜像 | [已实现（旧体系）/迁移中（mcblend 编辑检测）] |
-| **box_uv 十字布局 + uv_offset + mirror_uv + autouv 0/1/2** | **[待做]** |
+| **box_uv 十字布局 + uv_offset + mirror_uv + autouv 0/1/2** | 箱型 UV、偏移、镜像已支持独立工程导入导出。完整 autouv 规则待做。 |
 | 六面独立 texture 差异传输 | **[待做]**（现状只保留语义） |
 | visibility（部件显隐） | [已实现]（轮询） |
 | Locator/Null/Billboard/BoundingBox 等非 cube 节点 | 拉取安全跳过（不建不传） |

@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import re
 from queue import Empty, Queue
 from threading import Thread
 import shutil
@@ -20,7 +21,9 @@ _responses = None
 _tracks = None
 _arm_name = ""
 _action_id = ""
-_generation = 0
+_timeline_effects = None
+_timeline_pose = None
+_missing = []
 _paused = 0
 _error = ""
 
@@ -56,7 +59,9 @@ def status() -> str:
 
 
 def close():
-    global _process, _responses, _tracks, _arm_name, _action_id
+    global _process, _responses, _tracks, _arm_name, _action_id, _missing
+    _stop_playback()
+    _missing = []
     if _process is not None:
         _process.terminate()
         try:
@@ -98,7 +103,7 @@ def _evaluate(request):
     _process.stdin.write(json.dumps(request, ensure_ascii=False).encode() + b"\n")
     _process.stdin.flush()
     try:
-        line = _responses.get(timeout=0.5)
+        line = _responses.get(timeout=2 if request.get("program") else 0.5)
     except Empty:
         close()
         raise RuntimeError("Molang 求值超时") from None
@@ -111,7 +116,10 @@ def _evaluate(request):
     return result["values"]
 
 
-def set_variables(scene, variables):
+def set_variables(scene, variables, arm=None):
+    if arm is not None and 'blockblend_project_variables' in arm:
+        arm['blockblend_project_variables'] = str(variables)
+        return
     if hasattr(scene, "blockblend_molang_variables"):
         scene.blockblend_molang_variables = str(variables)
     else:
@@ -230,6 +238,14 @@ def authored_pose(scene, arm):
             setattr(pb, path, value)
 
 
+def _uses_runtime(action, arm):
+    entry = animlib.entry_for_id(arm, action.get('blockblend_id')) or {}
+    meta = json.loads(action.get('blockblend_metadata', '{}'))
+    return bool((animlib.kf_sidecar(action) or {}).get('expr') or
+                any(entry.get(k) for k in animlib.ANIM_FIELDS) or
+                meta.get('fields') or meta.get('bone_fields'))
+
+
 def sync_for_arm(scene, arm, *, auto_enable=True):
     """Enable expression preview on demand and evaluate the current frame."""
     global _tracks
@@ -243,11 +259,11 @@ def sync_for_arm(scene, arm, *, auto_enable=True):
     if tracks_changed:
         with pause():
             scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
-    has_expr = any((animlib.kf_sidecar(action) or {}).get("expr")
-                   for action in _preview_actions(arm))
+    has_expr = any(_uses_runtime(action, arm) for action in _preview_actions(arm))
     if not has_expr:
         if _arm_name == arm.name and _tracks is not None:
             restore_pose(scene, arm)
+            _tracks[1].close()
             _tracks = None
         return
     if not getattr(scene, "blockblend_molang_preview", False):
@@ -260,23 +276,47 @@ def sync_for_arm(scene, arm, *, auto_enable=True):
     apply(scene, arm)
 
 
+def _needed_channels(arm, actions):
+    """Let native curves play directly unless their channel needs the worker."""
+    channels = set()
+    for action in actions:
+        entry = animlib.entry_for_id(arm, action.get('blockblend_id')) or {}
+        if any(entry.get(k) for k in animlib.ANIM_FIELDS):
+            # A clock/weight can affect every layer contributing to a channel.
+            return {a.get('blockblend_id'): None for a in actions}
+        expr = (animlib.kf_sidecar(action) or {}).get('expr', {})
+        channels.update((name, ch) for name, tracks in expr.items() for ch in tracks)
+        meta = json.loads(action.get('blockblend_metadata', '{}'))
+        channels.update((name, 'rotation') for name in meta.get('bone_fields', {}))
+    return {a.get('blockblend_id'): channels for a in actions}
+
+
 def refresh(scene, arm):
     """Build an exact payload from existing Blender curves and expression sidecars.
 
     This runs on demand, never once per playback frame. Numeric neighbors and
     sidecar expressions therefore share the same values used in outgoing sync.
     """
-    global _tracks, _arm_name, _action_id, _generation, _error
+    global _tracks, _arm_name, _action_id, _error, _missing
+    from .controller_preview import Session, program, action_graph
+    from .preview_ui import sync_inputs
+    _missing = []
     from .serialize_mc import serialize_mc_scene
     actions = _preview_actions(arm)
     if not actions:
+        if _tracks is not None:
+            _tracks[1].close()
         _tracks = None
         return
     try:
-        if _tracks is not None and _arm_name == arm.name:
-            restore_pose(scene, arm)
+        sync_inputs(scene, arm)
+        if _tracks is not None:
+            if _arm_name == arm.name:
+                restore_pose(scene, arm)
+            _tracks[1].close()
         with pause():
-            payload = serialize_mc_scene(scene, anim_dirty=True, arm=arm)
+            payload = serialize_mc_scene(scene, anim_dirty=True, arm=arm,
+                                         preview_channels=_needed_channels(arm, actions))
         by_id = {b["id"]: b["name"] for b in payload.get("bones", [])}
         by_action = {a["id"]: a for a in payload.get("animations", [])}
         layers = []
@@ -290,11 +330,13 @@ def refresh(scene, arm):
                 by_id[bid]: channels for bid, channels in animation["bones"].items()
                 if bid in by_id
             }
+            meta = json.loads(action.get('blockblend_metadata', '{}'))
+            animation = dict(animation, metadata=meta)
+            full = any(animation.get(k) for k in animlib.ANIM_FIELDS)
             for name, channels in channels_by_name.items():
                 for channel, keys in channels.items():
-                    if any("expr" in k for k in keys):
-                        if any(k.get("interpolation") not in ("linear", "step") for k in keys):
-                            raise ValueError("表达式通道的 Catmull-Rom/Bezier 预览尚未支持")
+                    if (full or any("expr" in k for k in keys) or
+                            (channel == 'rotation' and name in meta.get('bone_fields', {}))):
                         expr_channels.setdefault(name, set()).add(channel)
             layers.append((channels_by_name, animation))
         # Evaluate every contribution to an expression-driven channel. Other
@@ -303,91 +345,240 @@ def refresh(scene, arm):
                            if channel in expr_channels.get(name, ()) and keys}
                     for name, channels in bones.items() if name in expr_channels}, anim)
                   for bones, anim in layers]
-        _tracks = (expr_channels, layers)
+        animations = {anim['id']: dict(anim, bones=bones) for bones, anim in layers}
+        graphs = action_graph(animations)
+        _tracks = (expr_channels, Session(program(arm, graphs, animations, 'Action', timeline=True)))
         _arm_name, _action_id = arm.name, animlib.active_id(arm)
-        _generation += 1
-        _error = "" if expr_channels else "当前动画尚无 Molang 关键帧"
+        _error = ""
     except Exception as exc:
         _tracks = None
         _error = str(exc)
 
 
-def _parameters(scene):
-    lines = str(getattr(scene, "blockblend_molang_variables", "") or "")
+def variable_text(scene, arm=None):
+    if arm is not None and 'blockblend_project_variables' in arm:
+        return arm['blockblend_project_variables']
+    return str(getattr(scene, "blockblend_molang_variables", "") or "")
+
+
+def draw_variables(layout, scene, arm, text):
+    if arm is not None and 'blockblend_project_variables' in arm:
+        layout.prop(arm, '["blockblend_project_variables"]', text=text)
+    else:
+        layout.prop(scene, "blockblend_molang_variables", text=text)
+
+
+def _definitions(scene, arm=None):
+    lines = variable_text(scene, arm)
     result = {}
-    for line in lines.splitlines():
+    for line in re.split(r'[\r\n]|;\s*(?=(?:q|v|query|variable|context|c)\.[\w.]+\s*=(?!=))', lines, flags=re.I):
         line = line.strip()
-        if not line or line.startswith("#"):
+        if not line or line.startswith(("#", "//")):
             continue
         if "=" not in line:
             raise ValueError(f"预览变量缺少 =：{line}")
         key, value = line.split("=", 1)
-        result[key.strip().lower()] = value.strip()
+        key = re.sub(r'\s+', '', key).lower()
+        if key[:2] in ('q.', 'v.', 'c.', 't.'):
+            key = {'q': 'query', 'v': 'variable', 'c': 'context', 't': 'temp'}[key[0]] + key[1:]
+        result[key] = value.strip()
     return result
 
 
-def apply(scene, arm):
-    global _error
-    if _tracks is None or not _tracks[0]:
+def _parameters(scene, arm=None):
+    result = _definitions(scene, arm)
+    for item in getattr(arm, 'blockblend_inputs', ()):
+        raw = result.get(item.variable, '')
+        if raw.lower().startswith(item.kind + '('):
+            result[item.variable] = item.number()
+    return result
+
+
+def input_controls(sidecar, extra=()):
+    """Suggest controls for unassigned variables, preserving integer selectors."""
+    from .controller_preview import _BUILTINS
+    uses, assigned = {}, set()
+    pattern = re.compile(r'\b(q|v|query|variable|context|c)\.([\w.]+)\b(?!\s*\()')
+
+    def inspect(value, channel=''):
+        if not isinstance(value, str):
+            return
+        code = re.sub(r"'[^']*'|\"[^\"]*\"", '', value.lower())
+        for match in pattern.finditer(code):
+            prefix, name = match.groups()
+            if prefix.startswith('q') and name in _BUILTINS:
+                continue
+            variable = {'q': 'query', 'c': 'context', 'v': 'variable'}[prefix[0]] + '.' + name
+            left, right = code[:match.start()].rstrip(), code[match.end():].lstrip()
+            if re.match(r'=(?!=)', right):
+                assigned.add(variable)
+                continue
+            found = re.match(r'(?:==|!=)\s*(\d+)(?![\w.])', right)
+            if found:
+                kind = int(found[1])
+            elif (left.endswith('!') or name.startswith(('is_', 'can_', 'has_')) or
+                  (channel == 'scale' and prefix.startswith('v') and not left and not right)):
+                kind = 1
+            else:
+                kind = None
+            uses.setdefault(variable, set()).add(kind)
+
+    for tracks in sidecar.get('expr', {}).values():
+        for channel, keys in tracks.items():
+            for key in keys.values():
+                for axis in 'xyz':
+                    inspect(key.get(axis), channel)
+                for value in key.get('post', []):
+                    inspect(value, channel)
+    for value in extra:
+        inspect(value)
+    result = {}
+    for variable in sorted(uses.keys() - assigned):
+        values = uses[variable]
+        name = variable.split('.', 1)[1]
+        if None in values:
+            result[variable] = f"slider('{name}')"
+        elif max(values) <= 1:
+            result[variable] = f"toggle('{name}')"
+        else:
+            result[variable] = f"slider('{name}', 1, 0, {max(values)})"
+    return result
+
+
+def missing_inputs():
+    return _missing
+
+
+def timeline_pose(arm):
+    return _timeline_pose is not None and _timeline_pose[0] == arm
+
+
+def _start_playback(scene, *args):
+    global _timeline_effects, _timeline_pose
+    from .preview_effects import Effects
+    from . import watcher
+    from .props import auto_pose_position
+    if _paused or watcher._suspend_depth:
         return
-    from .jsonimport import (_anim_position_to_bl, _anim_rotation_to_bl,
-                             _anim_scale_to_bl)
-    from mathutils import Euler, Vector
-    _, layers = _tracks
+    _stop_playback()
+    arm = _active_animation_arm(scene)
+    if not arm or arm.mode == 'EDIT':
+        return
+    # Object mode normally shows the rest pose. Space must still play the
+    # selected Action, and stop must restore the original authoring view.
+    if arm.mode == 'OBJECT' and auto_pose_position():
+        _timeline_pose = (arm, arm.data.pose_position)
+        arm.data.pose_position = 'POSE'
+    if not getattr(scene, 'blockblend_molang_preview', False):
+        return
+    actions = _preview_actions(arm)
+    if not any(_uses_runtime(a, arm) for a in actions):
+        return
+    refresh(scene, arm)
+    if any(any(k in json.loads(a.get('blockblend_metadata', '{}')).get('fields', {})
+               for k in ('sound_effects', 'particle_effects')) for a in actions):
+        _timeline_effects = Effects(arm, scene)
+    apply(scene, arm)
+
+
+def _stop_playback(*args):
+    global _timeline_effects, _timeline_pose
+    if _timeline_pose is not None:
+        (arm, position), _timeline_pose = _timeline_pose, None
+        try:
+            if arm.mode == 'OBJECT':
+                arm.data.pose_position = position
+        except ReferenceError:
+            pass
+    if _timeline_effects is not None:
+        effects, _timeline_effects = _timeline_effects, None
+        effects.close()
+
+
+def apply(scene, arm):
+    global _error, _missing
+    if _tracks is None:
+        return
+    from .controller_preview import camera
+    channels, session = _tracks
     fps = scene.render.fps / scene.render.fps_base
     life_time = max(0, (scene.frame_current_final - 1) / fps)
     try:
-        variables = _parameters(scene)
-        values = {}
-        for tracks, animation in layers:
-            length = float(animation.get("length") or 0)
-            loop = animation.get("loop")
-            t = life_time
-            if length and loop == "loop":
-                t = math.fmod(t - .001, length) + .001
-            elif length and loop == "hold":
-                t = min(t, length)
-            layer = _evaluate({"session": animation["id"], "generation": _generation,
-                               "time": t, "life_time": life_time,
-                               "variables": variables, "bones": tracks})
-            for name, channels in layer.items():
-                combined = values.setdefault(name, {})
-                for channel, value in channels.items():
-                    previous = combined.get(channel)
-                    if previous is None:
-                        combined[channel] = value
-                    elif channel == "scale":
-                        combined[channel] = [a * b for a, b in zip(previous, value)]
-                    else:
-                        combined[channel] = [a + b for a, b in zip(previous, value)]
-        with pause():
-            for name, channels in values.items():
-                pb = arm.pose.bones.get(name)
-                if pb is None:
-                    continue
-                parent = pb.bone.parent
-                local_rest = (parent.matrix_local.inverted() @ pb.bone.matrix_local
-                              if parent else pb.bone.matrix_local)
-                rest_rotation = local_rest.to_3x3().normalized()
-                if "rotation" in channels:
-                    delta = _anim_rotation_to_bl(channels["rotation"])
-                    rest_euler = rest_rotation.to_euler('XZY')
-                    target = Euler(tuple(rest_euler[i] + delta[i] for i in range(3)), 'XZY')
-                    pb.rotation_mode = 'XZY'
-                    pb.rotation_euler = (rest_rotation.inverted() @ target.to_matrix()).to_euler('XZY', Euler(delta, 'XZY'))
-                if "position" in channels:
-                    pb.location = rest_rotation.inverted() @ Vector(_anim_position_to_bl(channels["position"]))
-                if "scale" in channels:
-                    pb.scale = _anim_scale_to_bl(channels["scale"])
+        variables = _parameters(scene, arm)
+        result = session.step(time=life_time, variables=variables, camera=camera(arm))
+        _missing = result['missing']
+        values = result['values']
+        for name, properties in channels.items():
+            for channel in properties:
+                values.setdefault(name, {}).setdefault(channel, [1 if channel == 'scale' else 0]*3)
+        apply_values(arm, values, result['global'])
         _error = ""
+        if _timeline_effects is not None and _timeline_effects.arm == arm:
+            _timeline_effects.update(life_time, result, variables)
+            _error = _timeline_effects.status()
     except Exception as exc:
         _error = str(exc)
+
+
+def apply_values(arm, values, global_rotations=()):
+    """Apply sampled Blockbench deltas in local Blender pose space."""
+    from .jsonimport import (_anim_position_to_bl, _anim_rotation_to_bl,
+                             _anim_scale_to_bl)
+    from mathutils import Euler, Vector
+    with pause():
+        for name, channels in values.items():
+            pb = arm.pose.bones.get(name)
+            if pb is None:
+                continue
+            parent = pb.bone.parent
+            local_rest = (parent.matrix_local.inverted() @ pb.bone.matrix_local
+                          if parent else pb.bone.matrix_local)
+            rest_rotation = local_rest.to_3x3().normalized()
+            if "rotation" in channels:
+                delta = _anim_rotation_to_bl(channels["rotation"])
+                rest_euler = rest_rotation.to_euler('XZY')
+                target = Euler(tuple(rest_euler[i] + delta[i] for i in range(3)), 'XZY')
+                pb.rotation_mode = 'XZY'
+                pb.rotation_euler = (rest_rotation.inverted() @ target.to_matrix()).to_euler('XZY', Euler(delta, 'XZY'))
+            if "position" in channels:
+                pb.location = rest_rotation.inverted() @ Vector(_anim_position_to_bl(channels["position"]))
+            if "scale" in channels:
+                scale = channels["scale"]
+                # Blockbench uses an epsilon to preserve the transform of
+                # descendants. Leaf bones can collapse exactly in Blender.
+                if 0 in scale and pb.bone.children:
+                    scale = [v or 1e-5 for v in scale]
+                pb.scale = _anim_scale_to_bl(scale)
+        if global_rotations:
+            # BB cancels the parent's evaluated rotation, retaining its pivot.
+            from mathutils import Quaternion
+            world = {}
+            def evaluate(pb):
+                if pb.name in world:
+                    return world[pb.name]
+                parent = pb.parent
+                base = pb.bone.matrix_local.to_quaternion()
+                inherited = Quaternion()
+                if parent:
+                    inherited = evaluate(parent)
+                    base = parent.bone.matrix_local.to_quaternion().inverted() @ base
+                local = pb.matrix_basis.to_quaternion()
+                if pb.name in global_rotations and parent:
+                    local = base.inverted() @ inherited.inverted() @ base @ local
+                    pb.rotation_mode = 'XZY'
+                    pb.rotation_euler = local.to_euler('XZY')
+                world[pb.name] = inherited @ base @ local
+                return world[pb.name]
+            for name in global_rotations:
+                if name in arm.pose.bones:
+                    evaluate(arm.pose.bones[name])
 
 
 def prepare_action_switch(scene, arm):
     global _tracks
     if _tracks is not None and _arm_name == arm.name:
         restore_pose(scene, arm)
+        _tracks[1].close()
         _tracks = None
 
 
@@ -434,6 +625,22 @@ def on_frame(scene):
     apply(scene, arm)
 
 
+def _playback_handlers(enable=True):
+    import bpy
+    handlers = bpy.app.handlers
+    for attr, callback in (('animation_playback_pre', _start_playback),
+                           ('animation_playback_post', _stop_playback),
+                           ('load_pre', _stop_playback)):
+        items = getattr(handlers, attr, None)
+        if items is None:
+            continue
+        if callback in items:
+            items.remove(callback)
+        if enable:
+            handlers.persistent(callback)
+            items.append(callback)
+
+
 def _on_load(_dummy):
     import bpy
     close()
@@ -443,6 +650,7 @@ def _on_load(_dummy):
 
 def register():
     import bpy
+    _playback_handlers()
     bpy.types.Scene.blockblend_molang_preview = bpy.props.BoolProperty(
         name="本地预览 Molang", default=False, update=_toggle)
     bpy.types.Scene.blockblend_molang_variables = bpy.props.StringProperty(
@@ -477,6 +685,7 @@ def _toggle(self, context):
 
 def unregister():
     import bpy
+    _playback_handlers(False)
     close()
     if on_frame in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.remove(on_frame)

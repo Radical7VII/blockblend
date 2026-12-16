@@ -5,7 +5,7 @@ def face_data(uv, size, mirror=False):
     """Rectangles for jsonimport._apply_bb_cube_uv, including signed face sizes."""
     if not isinstance(uv, dict):
         from .jsonimport import _bb_default_uv_for
-        result = _bb_default_uv_for([round(v, 4) for v in size], mirror)
+        result = _bb_default_uv_for([grid_value(v) for v in size], mirror)
         for face in result.values():
             face['uv'][0] += uv[0]
             face['uv'][1] += uv[1]
@@ -63,3 +63,31 @@ def matches(mapping, reference):
         if any(abs(a-b) > 0.0001 for a, b in zip(rect, other['uv'])):
             return False
     return True
+
+
+def grid_value(value):
+    """Remove float32 noise at model and HD UV grid lines (down to 1/16).
+
+    A rotated 5 px cube can measure 4.9999997 after Blender's decomposition.
+    Blockbench floors to-from with epsilon 1e-7, which would lose a full texel.
+    Leave intentionally fractional dimensions and very thin faces alone.
+    """
+    nearest = round(value*16)/16
+    if nearest and abs(value-nearest) <= max(1e-6, abs(value)*3e-7):
+        return nearest
+    return value
+
+
+def moved_box(mapping, size, mirror=False):
+    """Detect a rigid move of the entire box net in Blender's UV editor.
+
+    A moved individual face, a rotation or a scale must stay per-face. A
+    high-resolution image can produce a fractional logical UV offset.
+    """
+    if not mapping or len(mapping) != 6 or 'north' not in mapping:
+        return None
+    ref = faces((0, 0), size, mirror)
+    a, b = mapping['north']['uv'], ref['north']['uv']
+    offset = [round(grid_value((a[i]+a[i+2]-b[i]-b[i+2])*.5), 5) for i in (0, 1)]
+    offset = [int(round(v)) if abs(v-round(v)) < 1e-5 else v for v in offset]
+    return offset if matches(mapping, faces(offset, size, mirror)) else None

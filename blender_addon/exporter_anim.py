@@ -1,10 +1,10 @@
 """Bedrock animation files ↔ BlockBlend channels ↔ native Blender Actions."""
 import json
 import math
+import re
 from pathlib import Path
-from uuid import uuid4
 
-from . import animlib, coord, jsonimport
+from . import animation_curves, animlib, coord, jsonimport
 from .exporter_geo import write_json
 
 LOOPS = {'once': False, 'loop': True, 'hold': 'hold_on_last_frame'}
@@ -14,7 +14,21 @@ CHANNELS = ('rotation', 'position', 'scale')
 
 def _invert(value):
     if not isinstance(value, str):
-        return -value
+        return 0 if value == 0 else -value
+    if re.search(r'\breturn\s', value, re.I):
+        return re.sub(r'\breturn\s+([^;]+)', lambda m: 'return ' + _invert_term(m[1]),
+                      value, flags=re.I)
+    head, separator, term = value.rstrip(';').rpartition(';')
+    if re.match(r'^\s*(?:v|t|variable|temp)\.\w+\s*=(?!=)', term, re.I):
+        return value
+    # BB 5.2 treats any "=" in a bare final expression as assignment.
+    # An explicit return makes its Bedrock loader negate comparisons too.
+    if separator or '=' in term:
+        return f'{head}{separator}return {_invert_term(term)};'
+    return _invert_term(term)
+
+
+def _invert_term(value):
     if value.startswith('-(') and value.endswith(')'):
         depth = 0
         for char in value[2:-1]:
@@ -71,7 +85,12 @@ def parse_file(path):
         last = max((k['time'] for channels in bones.values() for keys in channels.values()
                     for k in keys), default=0)
         loop = {v: k for k, v in LOOPS.items()}[raw.get('loop', False)]
+        fields = {k: v for k, v in raw.items() if k not in
+                  ('bones', 'animation_length', 'loop', *animlib.ANIM_FIELDS)}
+        bone_fields = {bone: {k: v for k, v in channels.items() if k not in CHANNELS}
+                       for bone, channels in raw.get('bones', {}).items() if set(channels) - set(CHANNELS)}
         result.append(dict(name=name, bones=bones, loop=loop, export_group=group,
+                           metadata=dict(fields=fields, bone_fields=bone_fields),
                            length=float(raw.get('animation_length', last)),
                            extra={k: raw[k] for k in animlib.ANIM_FIELDS if k in raw}))
     if not result:
@@ -83,6 +102,8 @@ class AnimationImport:
     """Append-only transaction: an offline file must never reconcile away another group."""
     def __init__(self, scene, arm, animations):
         import bpy
+        from .native_export import bind_rig
+        bind_rig(scene, arm)
         self.data = bpy.data
         self.scene, self.armature = scene, arm
         self.fps = coord.effective_fps(scene)
@@ -124,6 +145,10 @@ class AnimationImport:
             self.created.append(action)
             action['export_group'] = anim['export_group']
             action['blockblend_length'] = anim['length']
+            metadata = dict(anim.get('metadata') or {})
+            if action.name != anim['name']:
+                metadata.update(original=anim['name'], assigned=action.name)
+            action['blockblend_metadata'] = json.dumps(metadata, ensure_ascii=False)
             animlib.add_entry(self.data, self.armature, action, loop=anim['loop'],
                               frame_start=1, frame_end=1 + round(anim['length'] * self.fps),
                               extra=anim['extra'])
@@ -148,7 +173,7 @@ class AnimationImport:
         self.scene.frame_set(self.scene.frame_current, subframe=self.scene.frame_subframe)
 
 
-def _bake_expressions(anim, variables):
+def _bake_expressions(anim, variables, context=None):
     """Use the bundled preview evaluator, preserving original off-grid key times."""
     tracks = {bid: {ch: keys for ch, keys in channels.items() if any('expr' in k for k in keys)}
               for bid, channels in anim['bones'].items()}
@@ -159,17 +184,26 @@ def _bake_expressions(anim, variables):
     times = {k['time'] for channels in tracks.values() for keys in channels.values() for k in keys}
     times.update(i / fps for i in range(math.ceil(anim['length'] * fps)))
     times.add(anim['length'])
-    from .molang_preview import _evaluate
-    session = str(uuid4())
+    from .controller_preview import Session, action_graph
+    # Bake expression values on the source clock. Controller weights and
+    # delays are playback controls, not part of an individual key's value.
+    fields = anim.get('metadata', {}).get('fields', {})
+    clips = {'clip': dict(bones=tracks, length=anim['length'], loop=anim['loop'],
+                          metadata={'fields': {'timeline': fields.get('timeline', {})}})}
+    session = Session(dict(context or {}, root='Action', timeline=True,
+                           graphs=action_graph(clips), animations=clips))
     bones = {bid: dict(channels) for bid, channels in anim['bones'].items()}
     for bid, channels in tracks.items():
         for ch in channels:
             bones[bid][ch] = []
-    for t in sorted(times):
-        values = _evaluate(dict(time=t, bones=tracks, variables=variables, session=session))
-        for bid, channels in values.items():
-            for ch, value in channels.items():
-                bones[bid][ch].append({'time': t, 'value': value})
+    try:
+        for t in sorted(times):
+            values = session.step(time=t, variables=variables)['values']
+            for bid, channels in values.items():
+                for ch, value in channels.items():
+                    bones[bid][ch].append({'time': t, 'value': value})
+    finally:
+        session.close()
     return bones
 
 
@@ -192,29 +226,52 @@ def _timeline(channel, keys, numeric):
                 if result:
                     previous = float(next(reversed(result)))
                     t = key['time']
-                    before = max((previous + t) / 2, round(t - .0001, 7))
+                    # BoneAnimator.interpolate prefers a previous key less
+                    # than 1/1200 s away, even exactly on the new key. Step
+                    # must already display the new value at t, a true pair
+                    # still displays pre at t and switches immediately after.
+                    lead = .001 if held is not None else .0001
+                    before = max((previous + t) / 2, round(t - lead, 7))
                     if previous < before < t:
                         result[str(before)] = pre
             else:
                 entry = {'pre': pre, 'post': post}
         if not numeric and key.get('interpolation') == 'catmullrom':
             entry = {'pre': pre, 'post': post, 'lerp_mode': 'catmullrom'}
-        result[str(key['time'])] = entry
+        # Keyframe.getTimecodeString represents whole seconds as "1.0".
+        # Source tracks can have integer times before the first file reload.
+        result[str(float(key['time']))] = entry
         held = post if key.get('interpolation') == 'step' else None
     return result
 
 
-def animation_file(payload, animations, numeric=True, variables=None):
+def animation_file(payload, animations, numeric=True, variables=None, *, context=None):
     names = {b['id']: b['name'] for b in payload['bones']}
     result = {}
     for anim in animations:
         names.update(anim.get('unbound_names', {}))
-        tracks = _bake_expressions(anim, variables or {}) if numeric else anim['bones']
-        bones = {names[bid]: {ch: _timeline(ch, keys, numeric) for ch, keys in channels.items() if keys}
-                 for bid, channels in tracks.items()}
-        entry = dict(loop=LOOPS[anim['loop']], animation_length=anim['length'], bones=bones)
+        tracks = _bake_expressions(anim, variables or {}, context) if numeric else anim['bones']
+        bones = {}
+        for bid, channels in tracks.items():
+            bone = bones[names[bid]] = {}
+            for ch, keys in channels.items():
+                if not keys:
+                    continue
+                kinds = {k.get('interpolation') for k in keys}
+                if 'bezier' in kinds or (numeric and 'catmullrom' in kinds):
+                    if any('expr' in k for k in keys):
+                        raise ValueError("基岩版无法直接保存含表达式的贝塞尔曲线，请使用纯数值烘焙")
+                    keys = animation_curves.linearize(keys, ch, anim['loop'], fps=anim.get('fps'))
+                bone[ch] = _timeline(ch, keys, numeric)
+        meta = anim.get('metadata', {})
+        for bone, fields in meta.get('bone_fields', {}).items():
+            bones.setdefault(bone, {}).update(fields)
+        entry = dict(meta.get('fields', {}), loop=LOOPS[anim['loop']],
+                     animation_length=anim['length'], bones=bones)
         if not numeric:
             entry.update({k: anim[k] for k in animlib.ANIM_FIELDS if k in anim})
+        if anim['name'] in result:
+            raise ValueError(f"同一文件存在重名动画：{anim['name']}")
         result[anim['name']] = entry
     if not result:
         raise ValueError('没有符合导出条件的动画')
@@ -237,11 +294,11 @@ def grouped(payload, path, groups, *, current=None, group=None, batch=False, suf
 
 
 def export(payload, path, groups, *, current=None, group=None, batch=False, numeric=True,
-           variables=None, sidecar=None):
+           variables=None, sidecar=None, context=None):
     sets = grouped(payload, path, groups, current=current, group=group, batch=batch)
     files = []
     for target, animations in sets.items():
-        content = animation_file(payload, animations, numeric, variables)
+        content = animation_file(payload, animations, numeric, variables, context=context)
         extra = sidecar(target, animations) if sidecar else None
         write_json(target, content)
         files.append(target)

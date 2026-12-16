@@ -2,7 +2,7 @@
 import bpy
 
 from . import animlib
-from .ui import _mcblend_arm
+from .ui import _mcblend_arm, _panel_arm
 
 
 def _target(context):
@@ -162,7 +162,8 @@ def draw_keyframe_controls(layout, context):
     edit.operator("blockblend.molang_edit", text="编辑选中骨骼当前时间的表达式")
     col.prop(context.scene, "blockblend_molang_preview", text="在 Blender 中预览")
     if context.scene.blockblend_molang_preview:
-        col.prop(context.scene, "blockblend_molang_variables", text="预览变量")
+        from .ui import _mcblend_arm
+        molang_preview.draw_variables(col, context.scene, _mcblend_arm(context.scene), "预览变量")
         col.operator("blockblend.molang_refresh", text="更新预览曲线", icon='FILE_REFRESH')
         if molang_preview.status():
             col.label(text=molang_preview.status()[:100], icon='INFO')
@@ -177,7 +178,7 @@ class BlockBlendMolangPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        arm = _mcblend_arm(context.scene)
+        arm = _panel_arm(context)
         return arm is not None and animlib.current_action(arm) is not None
 
     def draw(self, context):

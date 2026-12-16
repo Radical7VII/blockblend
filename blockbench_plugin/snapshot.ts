@@ -1,4 +1,5 @@
 /// <reference types="blockbench-types" />
+import { animationItems, handles } from './animation.ts';
 import { applier } from './applier.ts';
 import type { SyncPayload, BonePayload, CubePayload, PolyMeshPayload, AnimationPayload, BoneChannel, KeyframePayload, TexturePayload } from './types.ts';
 import { fnv1a } from './diff.ts';
@@ -163,7 +164,7 @@ function mapInterpolation(interp: string): KeyframePayload['interpolation'] {
     case 'linear': return 'linear';
     case 'step': return 'step';
     case 'catmullrom': return 'catmullrom';
-    case 'bezier': return 'catmullrom';
+    case 'bezier': return 'bezier';
     default: return 'linear';
   }
 }
@@ -186,6 +187,7 @@ function extractChannel(kfs: _Keyframe[]): KeyframePayload[] {
     const base: KeyframePayload = {
       time: kf.time,
       interpolation: mapInterpolation(kf.interpolation),
+      ...handles(kf),
     };
     const read = (index: number) => {
       const x = kf.get('x', index);
@@ -195,17 +197,15 @@ function extractChannel(kfs: _Keyframe[]): KeyframePayload[] {
     };
     const raw = read(0);
     const [x, y, z] = raw.map(numericAxis);
-    if (x === undefined || y === undefined || z === undefined) {
+    const post = (kf.data_points?.length ?? 1) > 1 ? read(1) : undefined;
+    if (x === undefined || y === undefined || z === undefined ||
+        post?.some(axis => numericAxis(axis) === undefined)) {
       base.expr = { x: raw[0], y: raw[1], z: raw[2] };
     } else {
       base.value = [x, y, z];
-      if ((kf.data_points?.length ?? 1) > 1) {
-        const [px, py, pz] = read(1).map(numericAxis);
-        if (px !== undefined && py !== undefined && pz !== undefined
-            && (px !== x || py !== y || pz !== z)) {
-          base.post = [px, py, pz];
-        }
-      }
+    }
+    if (post && post.some((v, i) => String(v) !== String(raw[i]))) {
+      base.post = post.map(v => numericAxis(v) ?? v) as KeyframePayload['post'];
     }
     out.push(base);
   }
@@ -296,7 +296,7 @@ export function objectFingerprints(): Map<string, string> {
     walk(Outliner.root, ROOT_ID);
   }
   if (typeof AnimationItem !== 'undefined') {
-    for (const anim of AnimationItem.all) {
+    for (const anim of animationItems()) {
       const kfParts: string[] = [];
       for (const id of Object.keys(anim.animators ?? {})) {
         const at = anim.animators[id] as Partial<BoneAnimator>;
@@ -310,7 +310,7 @@ export function objectFingerprints(): Map<string, string> {
             const raw1 = has2 ? [k.get('x', 1), k.get('y', 1), k.get('z', 1)] : [];
             kfParts.push(`${id}:${ch}:${k.time}:${raw0.join(',')}`
               + (has2 ? `|p:${raw1.join(',')}` : '')
-              + `:${k.interpolation}:${k.uniform === true}`);
+              + `:${k.interpolation}:${k.uniform === true}:${JSON.stringify(handles(k))}`);
           }
         }
       }
@@ -353,12 +353,15 @@ export function serializeTextures(onlyNames?: Set<string>): TexturePayload[] {
       src = (t as any).source;
     }
     if (!src) continue; // 拿不到位图（纯路径/异常）→ 不带，BL 端用户手动指定
+    const side = (t as {render_sides?: string}).render_sides;
+    const render_sides = side === 'front' || side === 'double' ? side : 'auto';
     out.push({
       name: t.name,
       width: t.width,
       height: t.height,
       source: src,
-      fingerprint: fnv1a(src),
+      render_sides,
+      fingerprint: fnv1a(render_sides + ':' + src),
     });
   }
   return out;
@@ -642,7 +645,7 @@ function serializeAll(filter?: {
   walk(Outliner.root, ROOT_ID);
 
   const animations: AnimationPayload[] = [];
-  for (const anim of AnimationItem.all) {
+  for (const anim of animationItems()) {
     const aid = applier.getAnimId(anim) ?? anim.uuid;
     if (filter && !filter.anims.has(aid)) continue;
     const bonesByAnim: Record<string, BoneChannel> = {};
@@ -704,7 +707,7 @@ export function serializeProject(): SnapshotResult {
     textures: serializeTextures(),
     centered_grid: centeredGrid(),
     active_animation_id: selected ? (applier.getAnimId(selected) ?? selected.uuid) : null,
-    playing_animation_ids: AnimationItem.all.filter(a => a.playing)
+    playing_animation_ids: animationItems().filter(a => a.playing)
       .map(a => applier.getAnimId(a) ?? a.uuid),
     timeline_time: typeof Timeline !== 'undefined' ? Number(Timeline.time || 0) : 0,
     molang_variables: String((Project as { variable_placeholders?: unknown })?.variable_placeholders ?? ''),

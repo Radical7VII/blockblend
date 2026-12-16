@@ -154,6 +154,10 @@ def _get_inflate(obj):
 def _set_inflate(obj, value):
     from .serialize_mc import set_cube_inflate
     meta = obj.get("blockblend_bb")
+    if meta is None:
+        from . import model_uv
+        if model_uv.is_cube(obj) and obj.mode == 'OBJECT':
+            meta = model_uv.ensure_metadata(obj)
     if meta is None or meta.get("type") == "mesh":
         return
     if obj.data.users > 1 and value != _get_inflate(obj):
@@ -170,7 +174,15 @@ def _set_mirror(obj, value):
     from .serialize_mc import clear_size_cache
     meta = obj.get("blockblend_bb")
     if meta is not None and meta.get("type") != "mesh":
-        meta["mirror"] = value
+        if meta.get('box_uv') is not None and obj.mode == 'OBJECT':
+            from .model_uv import apply_box, current_offset
+            offset = current_offset(obj)
+            if offset is not None:
+                apply_box(obj, offset, mirror=value, check=False)
+            else:
+                meta["mirror"] = value
+        else:
+            meta["mirror"] = value
         clear_size_cache()
         request_sync(bpy.context.scene)
 
@@ -263,7 +275,7 @@ def register():
         name="宽 / 高", size=2, min=0.001, default=(2, 3))
     bpy.types.Scene.blockblend_offset = bpy.props.FloatVectorProperty(name="中心偏移")
     bpy.types.Scene.blockblend_numeric = bpy.props.BoolProperty(
-        name="纯数值关键帧（0 Molang）", default=True)
+        name="烘焙为纯数值关键帧", default=False)
     bpy.types.Action.blockblend_export_group = bpy.props.StringProperty(
         name="导出分组", get=lambda a: a.get("export_group", "default"),
         set=lambda a, v: a.__setitem__("export_group", v.strip() or "default"))

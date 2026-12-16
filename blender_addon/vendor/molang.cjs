@@ -4,8 +4,9 @@ const radify = n => (((n + 180) % 360) +180) % 360;
 
 var MathUtil = {
 	clamp(number, min, max) {
+		if (isNaN(number)) return 0;
 		if (number > max) number = max;
-		if (number < min || isNaN(number)) number = min;
+		if (number < min) number = min;
 		return number;
 	},
 	random(a, b) {
@@ -801,7 +802,8 @@ function Molang() {
 					case 1:		return iterateExp(T.a, context) + iterateExp(T.b, context);
 					case 2:		return iterateExp(T.a, context) - iterateExp(T.b, context);
 					case 3:		return iterateExp(T.a, context) * iterateExp(T.b, context);
-					case 4:		return iterateExp(T.a, context) / iterateExp(T.b, context);
+					case 4:		let divisor = iterateExp(T.b, context);
+								return divisor == 0 ? 0 : iterateExp(T.a, context) / divisor;
 					case 5:		return iterateExp(T.a, context) == 0 ? 1 : 0;
 
 					//Logical

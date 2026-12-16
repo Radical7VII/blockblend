@@ -73,6 +73,27 @@ def test_constant_jump_is_two_sided_when_mixed_with_linear():
     assert list(result) == [1, 5]
 
 
+def test_file_constant_switches_on_key_instead_of_next_subframe():
+    def position(f):
+        return (0 if f < 7 else (-16 if f < 15 else (16 if f < 24.9999 else 0)), 0, 0)
+
+    result = bake.bake_channel(position, [], {1, 7, 15, 25}, 'position', affected=True,
+                               jump_frames={7, 15, 25}, file_export=True, file_fps=24)
+    assert list(result) == [1, 7, 15, 25]
+    for f, (value, post, mode) in result.items():
+        assert value == position(f) and post is None
+        assert mode == ('linear' if f == 25 else 'step')
+
+
+def test_file_jump_keeps_motion_on_continuous_axes():
+    result = bake.bake_channel(lambda f: (10 if f >= 5 else 0, f-1, 0), [], {1, 5},
+                               'position', affected=True, jump_frames={5}, file_export=True, file_fps=24)
+    start, hold, end = result
+    assert (start, end) == (1, 5) and (5-hold)/24 > 1/1200
+    assert result[hold] == ((0, hold-1, 0), None, 'step')
+    assert result[end] == ((10, 4, 0), None, 'linear')
+
+
 def test_singular_scale_and_continuous_rotation_in_time_order():
     for hidden_axis in range(3):
         matrix = [[float(row == col and row != hidden_axis) for col in range(3)]

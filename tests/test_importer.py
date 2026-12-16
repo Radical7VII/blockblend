@@ -4,17 +4,7 @@
 通过 apply_snapshot(scene, payload, scale, data=fake_data) 注入。
 """
 import math
-import pytest
 from blender_addon.importer import apply_snapshot, _topo_order
-
-try:
-    import bpy  # noqa: F401  （UV 用例走 mcblend 原版 CubePolygons.build，需真实 bpy）
-    _HAS_BPY = True
-except ImportError:
-    _HAS_BPY = False
-
-_REQUIRES_BPY = pytest.mark.skipif(
-    not _HAS_BPY, reason="需要真实 Blender (bpy)，离线跳过")
 
 
 class FakeFCurves:
@@ -636,7 +626,6 @@ def _uvs(mesh):
     return [c.uv for c in mesh.uv_layers.active.data]
 
 
-@_REQUIRES_BPY
 def test_cube_with_texture_writes_uv_layer_and_material():
     scene = FakeScene()
     data = FakeData()
@@ -656,7 +645,6 @@ def test_cube_with_texture_writes_uv_layer_and_material():
     assert data.materials.get('skin') is mesh.materials[0]
 
 
-@_REQUIRES_BPY
 def test_uv_skips_disabled_faces():
     scene = FakeScene()
     data = FakeData()
@@ -870,7 +858,6 @@ def test_negative_size_flips_faces():
     assert mesh.faces[0] == (0, 2, 3, 1)
 
 
-@_REQUIRES_BPY
 def test_uv_idempotent_replay_single_layer():
     scene = FakeScene()
     data = FakeData()

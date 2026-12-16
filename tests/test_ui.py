@@ -8,6 +8,7 @@ import types
 from unittest import mock
 
 import pytest
+import numpy  # Load the C extension once, before isolated_addon_import restores sys.modules.
 
 
 @pytest.fixture
@@ -220,8 +221,10 @@ def test_menu_func_import_adds_operator(ui):
         "blockblend.import_json", text="BlockBlend (.bbmodel / .json)",
         icon='FILE_FOLDER')
     layout.operator.assert_any_call("blockblend.import_animation", icon='ACTION')
+    items = [types.SimpleNamespace() for _ in range(3)]
+    layout.operator.side_effect = items
     ui.menu_func_export(types.SimpleNamespace(layout=layout), None)
-    assert layout.operator.return_value.kind == 'geo'
+    assert [op.kind for op in items] == ['bbmodel', 'geo', 'current']
 
 
 def test_register_attaches_file_import_menu(ui):
@@ -359,21 +362,20 @@ def test_action_editor_header_and_sidebar(ui):
     assert panel.poll(context)
     assert panel in ui._classes
     ui.draw_action_header(types.SimpleNamespace(layout=layout), context)
-    layout.row.return_value.operator.assert_has_calls([
-        mock.call("blockblend.anim_loop", text="保持"),
-        mock.call("blockblend.anim_delete", text="", icon='TRASH'),
-    ], any_order=True)
+    assert layout.row.return_value.operator.call_args_list == [
+        mock.call("blockblend.anim_find", text="", icon='VIEWZOOM'),
+        mock.call("blockblend.anim_loop", text="保持")]
 
     layout.reset_mock()
     panel.draw(types.SimpleNamespace(layout=layout), context)
     for field in ("loop", "anim_time_update", "blend_weight", "start_delay", "loop_delay"):
         assert any(call.args[:2] == (context.scene, f"blockblend_anim_{field}")
                    for call in layout.prop.call_args_list)
-    assert any(call.args[:2] == (action, "frame_end")
-               for call in layout.row.return_value.prop.call_args_list)
+    assert not any(call.args[:2] == (action, "frame_end")
+                   for call in layout.row.return_value.prop.call_args_list)
     for operator in ("anim_new", "anim_dup", "anim_rename", "anim_delete"):
-        assert any(call.args[0] == f"blockblend.{operator}"
-                   for call in layout.row.return_value.operator.call_args_list)
+        assert not any(call.args[0] == f"blockblend.{operator}"
+                       for call in layout.row.return_value.operator.call_args_list)
     edit = layout.box.return_value.column.return_value.row.return_value
     assert edit.operator.call_args.args[0] == "blockblend.molang_edit"
     assert molang_ui.BlockBlendMolangPanel.bl_space_type == 'GRAPH_EDITOR'
@@ -516,12 +518,13 @@ def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
         "blockblend_replace_on_pull",
     ):
         assert low_freq not in drawn_props
-    assert any("Walk · 保持" in call.kwargs["text"] for call in layout.label.call_args_list)
+    layout.operator.assert_any_call("blockblend.anim_find", text="Walk · 保持", icon='VIEWZOOM')
     layout.row.return_value.operator.assert_any_call("preferences.addon_show", text="", icon='PREFERENCES')
-    layout.row.return_value.operator.assert_has_calls([
-        mock.call("blockblend.add_cube", icon='MESH_CUBE'),
-        mock.call("blockblend.mirror_selected", icon='MOD_MIRROR'),
-    ])
+    layout.row.return_value.operator.assert_any_call("blockblend.mirror_selected", icon='MOD_MIRROR')
+    assert not any(call.args[0] in {'blockblend.add_cube', 'blockblend.new_model',
+                                    'blockblend.anim_new', 'blockblend.anim_dup'}
+                   for call in layout.row.return_value.operator.call_args_list)
+    assert 'VIEW3D_MT_mesh_add' not in dict(ui._UI_CALLBACKS)
 
 
 def test_preferences_panel_exposes_low_frequency_toggles():
