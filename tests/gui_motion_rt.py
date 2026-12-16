@@ -33,6 +33,14 @@ def click(window, x, y, event='LEFTMOUSE'):
         window.event_simulate(type=event, value=value, **coords)
 
 
+def press_key(window, x, y, key):
+    coords = dict(x=round(x), y=round(y))
+    window.event_simulate(type='MOUSEMOVE', value='NOTHING', **coords)
+    yield .15
+    for value in ('PRESS', 'RELEASE'):
+        window.event_simulate(type=key, value=value, **coords)
+
+
 def selected_y(window, region):
     # The width and vertical offset of the native panel differ between versions.
     # Locate the wide blue active-row button in a factory dark theme.
@@ -47,7 +55,7 @@ def selected_y(window, region):
         roi = pixels[region.y:region.y+region.height, region.x:region.x+region.width]
         red, green, blue = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
         counts = ((blue > green*1.32) & (green > red*1.25) & (blue > .22)).sum(axis=1)
-        rows = np.where(counts > region.width*.36)[0]
+        rows = np.where(counts > region.width*.32)[0]
         assert len(rows) > 3, (counts.max(), region.width, region.height)
         return region.y + round(float(np.median(rows)))
     finally:
@@ -70,72 +78,130 @@ def run():
     yield .8
     arm = scene.blockblend_active_armature
     (walk, a), (idle, b) = animlib.action_entries(bpy.data, arm)
+
+    # Selecting a child cube in Object Mode still shows the rig's animation UIList.
+    cube = next(obj for obj in arm.children if obj.type == 'MESH')
+    for obj in c.selected_objects:
+        obj.select_set(False)
+    cube.select_set(True)
+    c.view_layer.objects.active = cube
     area.spaces.active.context = 'OBJECT'
     yield .5
     with c.temp_override(window=win, area=area, region=region):
-        assert motion_ui.editing(c)
+        assert motion_ui._owner(c) == arm
+        assert motion_ui.BLOCKBLEND_PT_motion_library.poll(c)
         assert bpy.ops.view2d.pan(deltay=-1200) == {'FINISHED'}
     yield .5
+
     y = selected_y(win, region)
     scale = c.preferences.system.ui_scale
-    x = region.x + region.width*.38
-    play_x = region.x + region.width - 46*scale
-    print('PROPS ROW', x, y, play_x, scale, flush=True)
+    x = region.x + region.width * .38
+    view_cx = view.x + view.width * .5
+    view_cy = view.y + view.height * .5
+    print('PROPS UILIST ROW', x, y, scale, flush=True)
+
+    # Right-clicking an inactive UIList row opens its context menu without switching mode.
     bpy.types.UI_MT_button_context_menu.append(on_menu)
-    yield from click(win, x, y - 20*scale, 'RIGHTMOUSE')
+    yield from click(win, x, y - 20 * scale, 'RIGHTMOUSE')
     yield .45
     bpy.types.UI_MT_button_context_menu.remove(on_menu)
     assert idle['id'] in seen, (seen, idle)
     yield from click(win, x, y, 'ESC')
     yield .3
     assert arm.animation_data.action == a
-    yield from click(win, x, y - 20*scale)
-    yield .45
+    assert c.mode == 'OBJECT' and c.active_object == cube
+
+    # Left-clicking a UIList row activates that animation AND enters Pose Mode on the rig.
+    yield from click(win, x, y - 20 * scale)
+    yield .5
     assert arm.animation_data.action == b
+    assert c.mode == 'POSE' and c.active_object == arm and arm.data.pose_position == 'POSE'
+
+    # Re-locate active row (idle) after switching from Cube to Armature, then right-click active & click back to walk.
+    idle_y = selected_y(win, region)
+    seen.clear()
+    bpy.types.UI_MT_button_context_menu.append(on_menu)
+    yield from click(win, x, idle_y, 'RIGHTMOUSE')
+    yield .45
+    bpy.types.UI_MT_button_context_menu.remove(on_menu)
+    assert idle['id'] in seen, (seen, idle)
+    yield from click(win, x, idle_y, 'ESC')
+    yield .3
+    yield from click(win, x, idle_y + 20 * scale)
+    yield .4
+    assert arm.animation_data.action == a
+
+    # Native Spacebar playback: loop mode skips closing duplicate frame (end - 1) and restores range.
     with c.temp_override(window=win, area=area, region=region):
         assert ops.motion_loop(anim_id=walk['id'], mode='loop') == {'FINISHED'}
-    scene.use_preview_range = True
-    scene.frame_preview_start, scene.frame_preview_end = 4, 6
-    yield from click(win, play_x, y)
-    yield .65
+    scene.use_preview_range = False
+    yield from press_key(win, view_cx, view_cy, 'SPACE')
+    yield .55
     assert arm.animation_data.action == a and win.screen.is_animation_playing
     assert (scene.frame_start, scene.frame_end) == (1, 25)
-    assert (scene.frame_preview_start, scene.frame_preview_end) == (1, 24)
+    assert scene.use_preview_range and (scene.frame_preview_start, scene.frame_preview_end) == (1, 24)
     assert arm.data.pose_position == 'POSE'
-    yield from click(win, play_x, y)
-    yield .5
+    yield from press_key(win, view_cx, view_cy, 'SPACE')
+    yield .45
+    assert not win.screen.is_animation_playing
+    assert not scene.use_preview_range
+
+    # User-defined Blender preview range is respected on Spacebar playback.
+    scene.use_preview_range = True
+    scene.frame_preview_start, scene.frame_preview_end = 4, 6
+    yield from press_key(win, view_cx, view_cy, 'SPACE')
+    yield .45
+    assert win.screen.is_animation_playing
+    assert (scene.frame_preview_start, scene.frame_preview_end) == (4, 6)
+    yield from press_key(win, view_cx, view_cy, 'SPACE')
+    yield .4
     assert not win.screen.is_animation_playing
     assert scene.use_preview_range and (scene.frame_preview_start, scene.frame_preview_end) == (4, 6)
     scene.use_preview_range = False
+
+    # Native Spacebar playback: hold stops at end frame and auto-rewinds on next Spacebar press.
     with c.temp_override(window=win, area=area, region=region):
         assert ops.motion_speed(anim_id=walk['id'], factor=3) == {'FINISHED'}
         assert ops.motion_loop(anim_id=walk['id'], mode='hold') == {'FINISHED'}
-        assert ops.motion_play(anim_id=walk['id']) == {'FINISHED'}
+    scene.frame_set(scene.frame_start)
+    yield from press_key(win, view_cx, view_cy, 'SPACE')
     yield .85
     assert not win.screen.is_animation_playing and scene.frame_current == scene.frame_end
-    assert not scene.use_preview_range
+    yield from press_key(win, view_cx, view_cy, 'SPACE')
+    yield .25
+    assert win.screen.is_animation_playing
+    yield from press_key(win, view_cx, view_cy, 'SPACE')
+    yield .35
+    assert not win.screen.is_animation_playing
+
+    # Native Spacebar playback: once stops and rewinds to start frame.
+    with c.temp_override(window=win, area=area, region=region):
+        assert ops.motion_loop(anim_id=walk['id'], mode='once') == {'FINISHED'}
+    scene.frame_set(scene.frame_start)
+    yield from press_key(win, view_cx, view_cy, 'SPACE')
+    yield .85
+    assert not win.screen.is_animation_playing and scene.frame_current == scene.frame_start
+
+    # Opening Action Editor still leaves native editors free of custom addon panels.
     with c.temp_override(window=win, area=area, region=region):
         assert ops.open_action_editor() == {'FINISHED'}
     yield .6
     assert area.type == 'PROPERTIES' and area.spaces.active.context == 'OBJECT'
     editor = next(a for a in win.screen.areas if a.type == 'DOPESHEET_EDITOR' and a.spaces.active.mode == 'ACTION')
-    assert editor.width >= view.width*.95
+    assert editor.width >= view.width * .95
     assert not any(panel.bl_space_type in ('DOPESHEET_EDITOR', 'GRAPH_EDITOR')
                    for panel in bpy.types.Panel.__subclasses__() if panel.is_registered
                    and panel.__module__.startswith('blender_addon.'))
     with c.temp_override(window=win, area=area, region=region):
-        editor.spaces.active.show_region_ui = False
-        assert ops.open_action_editor() == {'FINISHED'}
-        assert not editor.spaces.active.show_region_ui
         if c.mode == 'POSE':
-            assert ops.motion_pose() == {'FINISHED'}
+            bpy.ops.object.mode_set(mode='OBJECT')
         assert ops.anim_new('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
     yield .5
     yield from click(win, x, y, 'RET')
     yield .6
     assert len(animlib.entries(arm)) == 3
     assert animlib.current_action(arm).name == 'animation.demo.new'
-    file = folder/'animations/extra.animation.json'
+    file = folder / 'animations/extra.animation.json'
     write(file, {'animations': {'animation.test.spin': dict(bones={'body': dict(rotation=[10, 0, 0])})}})
     with c.temp_override(window=win, area=area, region=region):
         assert ops.import_animation(filepath=str(file)) == {'RUNNING_MODAL'}

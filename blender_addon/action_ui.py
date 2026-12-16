@@ -2,7 +2,6 @@
 import json
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 
 from . import animlib, coord
 from .ui import (_LOOP_TEXTS,
@@ -91,7 +90,7 @@ class BlockBlendFindAction(bpy.types.Operator):
     bl_idname = "blockblend.anim_find"
     bl_label = "查找当前模型的动作"
     bl_property = "clip"
-    clip: EnumProperty(items=_clips, options={'SKIP_SAVE'})
+    clip: bpy.props.EnumProperty(items=_clips, options={'SKIP_SAVE'})
 
     def invoke(self, context, event):
         context.window_manager.invoke_search_popup(self)
@@ -102,6 +101,8 @@ class BlockBlendFindAction(bpy.types.Operator):
 
 
 _EVENTS = {'timeline': '时间轴脚本', 'sound_effects': '声音', 'particle_effects': '粒子'}
+_MARKER_PREFIX = {'sound_effects': '[音] ', 'particle_effects': '[粒] ', 'timeline': '[脚] '}
+_MARKER_KEY = 'blockblend_event_markers'
 
 
 def _metadata(action):
@@ -128,15 +129,15 @@ class BlockBlendEventEdit(bpy.types.Operator):
     bl_label = "编辑动画事件"
     bl_options = {'REGISTER', 'UNDO'}
 
-    kind: EnumProperty(name="类型", items=[(key, label, '') for key, label in _EVENTS.items()])
-    stamp: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
-    index: IntProperty(default=-1, options={'HIDDEN', 'SKIP_SAVE'})
-    seconds: FloatProperty(name="时间（秒）", min=0, precision=4)
-    effect: StringProperty(name="效果别名", options={'SKIP_SAVE'})
-    locator: StringProperty(name="挂点", options={'SKIP_SAVE'})
-    script: StringProperty(name="脚本", options={'SKIP_SAVE'})
-    bind: BoolProperty(name="跟随实体", default=True, options={'SKIP_SAVE'})
-    remove: BoolProperty(name="删除该事件", options={'SKIP_SAVE'})
+    kind: bpy.props.EnumProperty(name="类型", items=[(key, label, '') for key, label in _EVENTS.items()])
+    stamp: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    index: bpy.props.IntProperty(default=-1, options={'HIDDEN', 'SKIP_SAVE'})
+    seconds: bpy.props.FloatProperty(name="时间（秒）", min=0, precision=4)
+    effect: bpy.props.StringProperty(name="效果别名", options={'SKIP_SAVE'})
+    locator: bpy.props.StringProperty(name="挂点", options={'SKIP_SAVE'})
+    script: bpy.props.StringProperty(name="脚本", options={'SKIP_SAVE'})
+    bind: bpy.props.BoolProperty(name="跟随实体", default=True, options={'SKIP_SAVE'})
+    remove: bpy.props.BoolProperty(name="删除该事件", options={'SKIP_SAVE'})
 
     def invoke(self, context, event):
         scene = context.scene
@@ -227,13 +228,162 @@ class BlockBlendEventEdit(bpy.types.Operator):
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         action['blockblend_metadata'] = json.dumps(metadata, ensure_ascii=False)
-        from . import molang_preview
+        sync_event_markers(context.scene, arm, action)
+        from . import molang_preview, props
         molang_preview.sync_for_arm(context.scene, arm)
+        props.request_sync(context.scene, animation=True)
         return {'FINISHED'}
 
 
+def _action_origin(scene, arm, action):
+    if arm is not None and action == animlib.current_action(arm):
+        return animlib.time_origin(scene, arm)
+    fs, _ = animlib.stored_frames(action)
+    if fs is not None:
+        return fs
+    return getattr(scene, 'frame_start', 1)
+
+
+def _marker_payload(action):
+    raw = action.get(_MARKER_KEY) if action is not None else None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get('items'), list):
+        return data
+    return None
+
+
+def sync_event_markers(scene, arm, action):
+    """Mirror Bedrock animation events to native Action pose_markers."""
+    if action is None or not hasattr(action, 'pose_markers') or scene is None:
+        return
+    old = _marker_payload(action) or {}
+    old_counts = {}
+    for rec in old.get('items', ()):
+        name = rec.get('name')
+        if name:
+            old_counts[name] = old_counts.get(name, 0) + 1
+    markers = action.pose_markers
+    for marker in list(markers)[::-1]:
+        if old_counts.get(marker.name, 0) > 0:
+            old_counts[marker.name] -= 1
+            markers.remove(marker)
+    fields = _metadata(action).get('fields', {})
+    fps = coord.effective_fps(scene)
+    origin = _action_origin(scene, arm, action)
+    records = []
+    for kind, stamp, i, item in sorted(_events(fields), key=lambda e: (float(e[1]), e[0], e[2])):
+        frame = round(coord.time_to_frame(float(stamp), fps, origin))
+        label = item if kind == 'timeline' else item.get('effect', '未命名')
+        marker = markers.new(f"{_MARKER_PREFIX[kind]}{str(label)[:28]}")
+        marker.frame = frame
+        records.append({
+            'kind': kind,
+            'stamp': stamp,
+            'index': i,
+            'frame': int(frame),
+            'name': marker.name,
+        })
+    if records:
+        action[_MARKER_KEY] = json.dumps(
+            {'origin': float(origin), 'fps': float(fps), 'items': records},
+            ensure_ascii=False,
+        )
+    elif _MARKER_KEY in action:
+        del action[_MARKER_KEY]
+
+
+def reconcile_event_markers(scene, arm, action):
+    """Propagate user drags or deletions on Action pose_markers back to Bedrock events."""
+    if action is None or not hasattr(action, 'pose_markers') or scene is None:
+        return False
+    payload = _marker_payload(action)
+    if not payload:
+        return False
+    records = payload.get('items') or []
+    if not records:
+        return False
+    fps = coord.effective_fps(scene)
+    origin = _action_origin(scene, arm, action)
+    if abs(float(payload.get('origin', origin)) - float(origin)) > 1e-6 or abs(
+            float(payload.get('fps', fps)) - float(fps)) > 1e-6:
+        sync_event_markers(scene, arm, action)
+        return False
+    by_name = {}
+    for marker in action.pose_markers:
+        by_name.setdefault(marker.name, []).append(marker)
+    seen = {}
+    matched = []
+    changed = False
+    for rec in records:
+        name = rec.get('name', '')
+        idx = seen.get(name, 0)
+        seen[name] = idx + 1
+        candidates = by_name.get(name, ())
+        marker = candidates[idx] if idx < len(candidates) else None
+        if marker is None or int(marker.frame) != int(rec.get('frame', 0)):
+            changed = True
+        matched.append((rec, marker))
+    if not changed:
+        return False
+
+    metadata = _metadata(action)
+    fields = metadata.setdefault('fields', {})
+    # Collect items from records whose marker moved or vanished before mutating lists.
+    removals = []
+    additions = []
+    for rec, marker in matched:
+        kind, stamp, index = rec['kind'], rec['stamp'], rec['index']
+        if marker is None:
+            removals.append((kind, stamp, index))
+        elif int(marker.frame) != int(rec['frame']):
+            table = fields.get(kind, {})
+            try:
+                item = _event_at(table, stamp, index)[index]
+            except ValueError:
+                continue
+            new_sec = max(0.0, round(coord.frame_to_time(marker.frame, fps, origin), 4))
+            new_stamp = next((t for t in table if abs(float(t) - new_sec) < 0.00005), str(new_sec))
+            removals.append((kind, stamp, index))
+            additions.append((kind, new_stamp, item))
+
+    for kind, stamp, index in sorted(removals, key=lambda x: (x[0], x[1], -x[2])):
+        table = fields.get(kind)
+        if not isinstance(table, dict) or stamp not in table:
+            continue
+        raw = table[stamp]
+        values = list(raw) if isinstance(raw, list) else [raw]
+        if 0 <= index < len(values):
+            values.pop(index)
+        if values:
+            table[stamp] = values[0] if len(values) == 1 else values
+        else:
+            del table[stamp]
+        if not table:
+            del fields[kind]
+
+    for kind, new_stamp, item in additions:
+        table = fields.setdefault(kind, {})
+        raw = table.get(new_stamp, [])
+        values = list(raw) if isinstance(raw, list) else [raw]
+        values.append(item)
+        table[new_stamp] = values[0] if len(values) == 1 else values
+
+    action['blockblend_metadata'] = json.dumps(metadata, ensure_ascii=False)
+    sync_event_markers(scene, arm, action)
+    from . import molang_preview, props
+    molang_preview.sync_for_arm(scene, arm)
+    props.request_sync(scene, animation=True)
+    return True
+
+
 def _event_action(context):
-    arm = _animation_rig(context)
+    from .motion_ui import _owner
+    arm = _owner(context) or _animation_rig(context)
     if arm and arm.get('blockblend_bb_bones') is None:
         return getattr(arm.animation_data, 'action', None)
     return animlib.current_action(arm)
@@ -250,14 +400,20 @@ class BLOCKBLEND_PT_action_events(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        from .motion_ui import editing
-        return editing(context) and _event_action(context) is not None
+        from .motion_ui import _owner
+        return _owner(context) is not None and _event_action(context) is not None
+
+    def draw_header_preset(self, context):
+        action = _event_action(context)
+        if action is None:
+            return
+        count = sum(1 for _ in _events(_metadata(action).get('fields', {})))
+        if count:
+            self.layout.label(text=str(count))
 
     def draw(self, context):
         action = _event_action(context)
         layout = self.layout
-        if _animation_rig(context).get('blockblend_bb_bones') is not None:
-            layout.operator('blockblend.controller_play', text='预览当前动作', icon='PLAY').action_only = True
         layout.operator('blockblend.anim_event', text="在播放头添加事件", icon='ADD')
         fields = _metadata(action).get('fields', {})
         for kind, stamp, i, item in sorted(_events(fields), key=lambda e: float(e[1])):

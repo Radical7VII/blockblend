@@ -1216,6 +1216,9 @@ def _on_frame_poll():
                     animlib.release_pose_channels(arm, old, current_action)
                     if hasattr(scene, 'blockblend_molang_preview'):
                         animlib.activate(scene, arm, animlib.active_id(arm))
+        if hasattr(arm, 'blockblend_motion_rows'):
+            from . import motion_ui
+            motion_ui.sync_motion_rows(arm, sync_index=True)
         if enabled and changed and sig[4] != previous[4]:
             aid = animlib.active_id(arm)
             # A newly adopted native Action is selected after the push ACK.
@@ -1224,6 +1227,13 @@ def _on_frame_poll():
                 if cur_binding != _last_active_action_binding:
                     _last_active_action_binding = cur_binding
                     _send_anim_active(str(aid))
+    active_arm = arm or _active_managed_arm(scene)
+    if active_arm is not None:
+        from . import animlib
+        cur_act = animlib.current_action(active_arm)
+        if cur_act is not None and hasattr(cur_act, 'pose_markers') and animlib._g(cur_act, 'blockblend_event_markers') is not None:
+            from . import action_ui
+            action_ui.reconcile_event_markers(scene, active_arm, cur_act)
     _last_length_sig = _frame_poll_sig(scene) if arm is not None else sig
 
     if enabled and (changed or range_changed):

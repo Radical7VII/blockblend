@@ -134,6 +134,7 @@ def _preview_tracks(arm):
 
 def sync_preview_overlay_tracks(arm, overlay_actions):
     """Build locked NLA strips from the imported library's playback selection."""
+    import bpy
     ad = getattr(arm, "animation_data", None)
     if ad is None and not overlay_actions:
         return
@@ -141,27 +142,37 @@ def sync_preview_overlay_tracks(arm, overlay_actions):
         ad = arm.animation_data_create()
     for track in _preview_tracks(arm):
         ad.nla_tracks.remove(track)
+    scene = getattr(bpy.context, "scene", None)
+    origin = int(animlib.time_origin(scene, arm)) if scene is not None else 1
     for aid, action in overlay_actions.items():
         track = ad.nla_tracks.new()
         track.name = f"{PREVIEW_TRACK_PREFIX}:{aid}"
         try:
-            strip = track.strips.new(action.name, 1, action)
+            stored_start = animlib._g(action, "blockblend_frame_start")
+            if stored_start is not None:
+                action_start = int(stored_start)
+            elif getattr(action, "use_frame_range", False):
+                action_start = int(action.frame_start)
+            else:
+                action_start = 1
+            end = max(action_start + 1, animlib._g(action, "blockblend_frame_end") or action_start,
+                      action.frame_range[1])
+            span = end - action_start
+            strip = track.strips.new(action.name, origin, action)
             if action.slots:
                 strip.action_slot = action.slots[0]
-            end = max(2, animlib._g(action, "blockblend_frame_end") or 1,
-                      action.frame_range[1])
-            strip.action_frame_start = 1
+            strip.action_frame_start = action_start
             strip.action_frame_end = end
-            strip.frame_start = 1
-            strip.frame_end = end
+            strip.frame_start = origin
+            strip.frame_end = origin + span
             strip.extrapolation = 'HOLD'
             if animlib._g(action, "blockblend_loop") == "loop":
                 strip.use_animated_time = True
                 strip.use_animated_time_cyclic = True
-                strip.strip_time = 1
-                strip.keyframe_insert(data_path="strip_time", frame=1)
+                strip.strip_time = action_start
+                strip.keyframe_insert(data_path="strip_time", frame=origin)
                 strip.strip_time = end
-                strip.keyframe_insert(data_path="strip_time", frame=end)
+                strip.keyframe_insert(data_path="strip_time", frame=origin + span)
                 for curve in strip.fcurves:
                     for key in curve.keyframe_points:
                         key.interpolation = 'LINEAR'

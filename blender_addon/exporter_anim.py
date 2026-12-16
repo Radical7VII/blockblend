@@ -153,6 +153,9 @@ class AnimationImport:
             if action.name != anim['name']:
                 metadata.update(original=anim['name'], assigned=action.name)
             action['blockblend_metadata'] = json.dumps(metadata, ensure_ascii=False)
+            if metadata.get('fields') and hasattr(action, 'pose_markers'):
+                from . import action_ui
+                action_ui.sync_event_markers(self.scene, self.armature, action)
             # Enclose the final subframe, even if it is a fraction past the
             # nearest integer. Never crop an imported end pose on first edit.
             last = math.ceil(coord.time_to_frame(anim['length'], self.fps))

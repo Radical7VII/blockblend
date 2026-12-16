@@ -367,13 +367,15 @@ def test_animation_tools_leave_native_editors_untouched(ui):
         'PROPERTIES', 'WINDOW', 'object', 'BLOCKBLEND_PT_motion_library')
     panel.draw(types.SimpleNamespace(layout=layout), context)
     for field in props._ANIM_MOLANG_PROPS:
-        layout.prop.assert_any_call(context.scene, f"blockblend_anim_{field}")
+        assert mock.call(context.scene, f"blockblend_anim_{field}") not in layout.prop.call_args_list
+    assert mock.call(context.scene, "blockblend_molang_preview", text="在 Blender 中预览") not in layout.column.return_value.prop.call_args_list
     edit = layout.column.return_value.row.return_value
     assert edit.operator.call_args.args[0] == "blockblend.molang_edit"
 
 
 def test_native_properties_panels_poll_and_draw(ui):
     obj_panel = ui.BLOCKBLEND_PT_object_cube
+    assert obj_panel.bl_order == 10
     bone_panel = ui.BLOCKBLEND_PT_bone_props
     context, _ = _native_context()
     context.bone = types.SimpleNamespace(name="body")

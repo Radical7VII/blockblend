@@ -1062,6 +1062,7 @@ class BLOCKBLEND_PT_object_cube(bpy.types.Panel):
     bl_space_type = 'PROPERTIES'
     bl_region_type = 'WINDOW'
     bl_context = 'object'
+    bl_order = 10
 
     @classmethod
     def poll(cls, context):
@@ -1235,8 +1236,9 @@ class BlockBlendAnimNewOperator(bpy.types.Operator):
     frames: bpy.props.IntProperty(default=24, min=1, max=1048573, options={'HIDDEN', 'SKIP_SAVE'})
 
     def invoke(self, context, event):
-        from . import animlib
-        action = animlib.current_action(_mcblend_arm(context.scene))
+        from . import animlib, motion_ui
+        arm = motion_ui._owner(context) or _mcblend_arm(context.scene)
+        action = animlib.current_action(arm) if arm else None
         if action and not self.target_file:
             self.group = action.blockblend_export_group
         if action:
@@ -1254,12 +1256,21 @@ class BlockBlendAnimNewOperator(bpy.types.Operator):
             layout.label(text="名称已存在，Blender 将自动添加编号", icon='INFO')
 
     def execute(self, context):
-        from . import animlib
+        from . import animlib, motion_ui
         scene = context.scene
-        arm = _mcblend_arm(scene)
+        arm = motion_ui._owner(context) or _mcblend_arm(scene)
+        if arm is None and getattr(context.object, 'type', None) == 'ARMATURE' and context.object.data.bones:
+            arm = context.object
         if arm is None:
             self.report({'ERROR'}, "请先选择 BlockBlend 骨架")
             return {'CANCELLED'}
+        if arm.get("blockblend_bb_bones") is None:
+            from . import native_export
+            try:
+                native_export.bind_rig(scene, arm)
+            except ValueError as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
         name, group = self.name.strip(), self.group.strip() or "default"
         manual = self.duration_mode != 'SCENE' or (not self.properties.is_property_set('duration_mode')
                                                   and self.properties.is_property_set('seconds'))

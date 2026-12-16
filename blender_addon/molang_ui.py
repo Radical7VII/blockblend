@@ -5,8 +5,15 @@ from . import animlib
 from .ui import _mcblend_arm
 
 
+def _rig(context):
+    if getattr(getattr(context, "area", None), "type", "") == "PROPERTIES":
+        from .motion_ui import _owner
+        return _owner(context) or _mcblend_arm(context.scene)
+    return _mcblend_arm(context.scene)
+
+
 def _target(context):
-    arm = _mcblend_arm(context.scene)
+    arm = _rig(context)
     pb = getattr(context, "active_pose_bone", None)
     if arm is None or pb is None or pb.id_data != arm:
         return None
@@ -139,14 +146,19 @@ class BlockBlendMolangJump(bpy.types.Operator):
         from .coord import time_to_frame
         scene = context.scene
         frame = time_to_frame(self.time, scene.render.fps / scene.render.fps_base,
-                              animlib.time_origin(scene, _mcblend_arm(scene)))
+                              animlib.time_origin(scene, _rig(context)))
         whole = math.floor(frame)
         scene.frame_set(whole, subframe=frame - whole)
         return {'FINISHED'}
 
 
+def _expr_count(action):
+    expr = animlib.kf_sidecar(action).get("expr", {})
+    return sum(len(keys) for channels in expr.values() if isinstance(channels, dict)
+               for keys in channels.values() if isinstance(keys, dict))
+
+
 def draw_keyframe_controls(layout, context):
-    from . import molang_preview
     col = layout.column(align=True)
     target = _target(context)
     if target is not None:
@@ -158,16 +170,23 @@ def draw_keyframe_controls(layout, context):
                 op = col.operator("blockblend.molang_jump",
                                   text=f"{channel} · {time_key} 秒", icon='KEYFRAME')
                 op.time = float(time_key)
+    else:
+        arm = _rig(context)
+        action = animlib.current_action(arm) if arm else None
+        if action is not None:
+            for bone_name, channels in (animlib.kf_sidecar(action).get("expr", {}) or {}).items():
+                if not isinstance(channels, dict):
+                    continue
+                for channel, keys in channels.items():
+                    if not isinstance(keys, dict):
+                        continue
+                    for time_key in sorted(keys, key=float):
+                        op = col.operator("blockblend.molang_jump",
+                                          text=f"{bone_name} · {channel} · {time_key} 秒", icon='KEYFRAME')
+                        op.time = float(time_key)
     edit = col.row()
     edit.enabled = target is not None
-    edit.operator("blockblend.molang_edit", text="编辑选中骨骼当前时间的表达式")
-    col.prop(context.scene, "blockblend_molang_preview", text="在 Blender 中预览")
-    if context.scene.blockblend_molang_preview:
-        from .ui import _mcblend_arm
-        molang_preview.draw_variables(col, context.scene, _mcblend_arm(context.scene), "预览变量")
-        col.operator("blockblend.molang_refresh", text="更新预览曲线", icon='FILE_REFRESH')
-        if molang_preview.status():
-            col.label(text=molang_preview.status()[:100], icon='INFO')
+    edit.operator("blockblend.molang_edit", text="编辑当前时间表达式" if target is not None else "在姿态模式选中骨骼以编辑")
 
 
 class BlockBlendMolangPanel(bpy.types.Panel):
@@ -182,13 +201,18 @@ class BlockBlendMolangPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        from .motion_ui import editing
-        return editing(context) and animlib.current_action(_mcblend_arm(context.scene)) is not None
+        from .motion_ui import _owner
+        arm = _owner(context)
+        return arm is not None and animlib.current_action(arm) is not None
+
+    def draw_header_preset(self, context):
+        arm = _rig(context)
+        action = animlib.current_action(arm) if arm else None
+        count = _expr_count(action) if action else 0
+        if count:
+            self.layout.label(text=str(count))
 
     def draw(self, context):
-        from . import props
-        for field in props._ANIM_MOLANG_PROPS:
-            self.layout.prop(context.scene, f"blockblend_anim_{field}")
         draw_keyframe_controls(self.layout, context)
 
 

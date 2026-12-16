@@ -280,6 +280,24 @@ def _set_anim_loop(scene, value):
         request_sync(scene, animation=True)
 
 
+def _get_anim_duration(scene):
+    from . import coord
+    if scene.frame_end <= scene.frame_start:
+        return 0.0
+    return coord.animation_length(scene.frame_end, coord.effective_fps(scene), scene.frame_start)
+
+
+def _set_anim_duration(scene, value):
+    from . import animlib, coord
+    fps = coord.effective_fps(scene)
+    new_end = max(scene.frame_start, min(1048574, round(scene.frame_start + max(0.0, float(value)) * fps)))
+    scene.frame_end = new_end
+    arm, _ = _active_entry(scene)
+    if arm is not None:
+        animlib.sync_active_range(scene, arm)
+    request_sync(scene, animation=True)
+
+
 def _scene_toggle(name, label, default):
     def get(scene):
         addon = bpy.context.preferences.addons.get(__package__)
@@ -327,6 +345,10 @@ def register():
         setattr(bpy.types.Scene, f"blockblend_anim_{field}", _molang_property(field, label))
     bpy.types.Scene.blockblend_anim_loop = bpy.props.EnumProperty(
         name="循环形式", items=_LOOP_ITEMS, get=_get_anim_loop, set=_set_anim_loop)
+    bpy.types.Scene.blockblend_anim_duration = bpy.props.FloatProperty(
+        name="时长 (秒)", min=0.0, soft_max=60.0, precision=2, unit='NONE',
+        description="当前动画的基岩版时长（秒），修改将同步调整场景结束帧",
+        get=_get_anim_duration, set=_set_anim_duration)
     bpy.types.Scene.blockblend_enabled = bpy.props.BoolProperty(
         name="已开启", default=False,
         description="同步已开启；开启即立即推送一次全量快照，之后 Blender 编辑确认后增量推送，并联动实时交互；接收当前绑定工程的增量",
@@ -400,7 +422,7 @@ def unregister():
         "blockblend_identifier", "blockblend_manual_bounds", "blockblend_bounds",
         "blockblend_offset", "blockblend_numeric",
         *(f"blockblend_anim_{field}" for field in _ANIM_MOLANG_PROPS),
-        "blockblend_anim_loop", "blockblend_enabled",
+        "blockblend_anim_loop", "blockblend_anim_duration", "blockblend_enabled",
         "blockblend_bb_auto_sync", "blockblend_sync_camera",
         "blockblend_status", "blockblend_last_sync", "blockblend_last_error",
         "blockblend_anim_warning",

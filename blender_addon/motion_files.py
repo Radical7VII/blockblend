@@ -92,6 +92,9 @@ def _store(arm, key, bindings):
         link = json.loads(arm[LINK])
         link['count'] = len(bindings)
         arm[LINK] = json.dumps(link)
+    if hasattr(arm, 'blockblend_motion_rows'):
+        from . import motion_ui
+        motion_ui.sync_motion_rows(arm, sync_index=False)
 
 
 def forget(arm, uid):

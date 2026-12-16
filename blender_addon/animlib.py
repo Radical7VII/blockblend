@@ -304,6 +304,9 @@ def store(arm: Any, lst: List[dict]) -> None:
         seen.add(e["id"])
         clean.append(e)
     _s(arm, _REG_KEY, json.dumps(clean, ensure_ascii=False))
+    if hasattr(arm, "blockblend_motion_rows"):
+        from . import motion_ui
+        motion_ui.sync_motion_rows(arm, sync_index=False)
 
 
 # ── keyframe sidecar（S2/S3，2026-09-06）────────────────────────────
@@ -771,6 +774,14 @@ def activate(scene: Any, arm: Any, target: Any, *, apply_scene_state: bool = Tru
         with molang_preview.pause():
             scene.frame_set(math.floor(cursor), subframe=cursor - math.floor(cursor))
         molang_preview.sync_for_arm(scene, arm)
+    if hasattr(arm, "blockblend_motion_rows"):
+        from . import motion_ui
+        motion_ui.sync_motion_rows(arm, sync_index=True)
+    if (hasattr(action, "pose_markers") and hasattr(scene, "frame_start")
+            and _g(action, "blockblend_metadata")
+            and _g(action, "blockblend_event_markers") is None):
+        from . import action_ui
+        action_ui.sync_event_markers(scene, arm, action)
     return True
 
 

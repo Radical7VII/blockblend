@@ -172,6 +172,9 @@ def retime(context, arm, entry, action, factor):
         for key, value in (('blockblend_unbound', unbound), ('blockblend_metadata', metadata)):
             if value:
                 action[key] = json.dumps(value, ensure_ascii=False)
+        if hasattr(action, 'pose_markers') and (metadata.get('fields') or 'blockblend_event_markers' in action):
+            from . import action_ui
+            action_ui.sync_event_markers(scene, arm, action)
         _set_range(scene, arm, entry, action, start, end)
         active = animlib.current_action(arm) == action
         if not active and 'blockblend_cursor' in action:

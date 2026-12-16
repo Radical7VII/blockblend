@@ -8,7 +8,7 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from headless_workspace_assets_rt import fixture, write, blender_addon
-from blender_addon import animlib, exporter_anim, motion_files, motion_ui, serialize_mc, workspace_ui
+from blender_addon import action_ui, animlib, exporter_anim, motion_files, motion_ui, serialize_mc, ui, workspace_ui
 
 
 def reject(op, expected, **kwargs):
@@ -259,6 +259,78 @@ def test(directory):
     scene.frame_start, scene.frame_end = 1, 12
     assert ops.motion_save(anim_id=short) == {'FINISHED'}
     assert json.loads(offgrid.read_bytes())['animations']['animation.short'] == clip
+
+    # Redesigned Object Properties UIList, group folding, inline rename, duration, overlay & pose_markers.
+    assert motion_ui.BLOCKBLEND_PT_motion_library.bl_order > ui.BLOCKBLEND_PT_object_cube.bl_order
+    assert not hasattr(bpy.types.Scene, 'blockblend_anim_list_index')
+    motion_ui.sync_motion_rows(arm)
+    assert any(r.row_type == 'GROUP' and r.file_path == 'animations/shared.animation.json'
+               for r in arm.blockblend_motion_rows)
+    assert ops.motion_toggle_group(file_path='animations/shared.animation.json') == {'FINISHED'}
+    assert 'animations/shared.animation.json' in motion_ui._collapsed_files(arm)
+    assert ops.motion_toggle_group(file_path='animations/shared.animation.json') == {'FINISHED'}
+    assert 'animations/shared.animation.json' not in motion_ui._collapsed_files(arm)
+
+    # Inline rename preserves stripped prefix.
+    action = animlib.entry_action(bpy.data, animlib.entry_for_id(arm, uid))
+    walk_row = next(r for r in arm.blockblend_motion_rows if r.row_type == 'CLIP' and r.anim_id == uid)
+    assert walk_row.name == 'walk' and walk_row.prefix == 'animation.demo'
+    walk_row.name = 'sprint'
+    assert action.name == 'animation.demo.sprint'
+    walk_row.name = 'walk'
+    assert action.name == 'animation.demo.walk'
+
+    # Duration property & fit-to-keyframes.
+    assert ops.anim_use(anim_id=uid) == {'FINISHED'}
+    scene.blockblend_anim_duration = 1.0
+    assert scene.frame_end == 25 and abs(scene.blockblend_anim_duration - 1.0) < 1e-6
+    assert ops.motion_fit_length() == {'FINISHED'}
+    assert scene.frame_end == 13
+
+    # Overlay NLA track toggle.
+    assert ops.motion_overlay(anim_id=other) == {'FINISHED'}
+    assert any(t.name == f'__blockblend_preview__:{other}' for t in arm.animation_data.nla_tracks)
+    assert ops.motion_overlay(anim_id=other) == {'FINISHED'}
+    assert not any(t.name == f'__blockblend_preview__:{other}' for t in arm.animation_data.nla_tracks)
+
+    # Extended animation properties dialog fields (Molang + override_previous).
+    assert ops.motion_properties(
+        anim_id=uid, name=action.name, group=action.blockblend_export_group,
+        loop=animlib.entry_for_id(arm, uid)['loop'],
+        override_previous=True, anim_time_update='q.anim_time * 2',
+    ) == {'FINISHED'}
+    assert animlib.entry_for_id(arm, uid)['anim_time_update'] == 'q.anim_time * 2'
+    assert json.loads(action['blockblend_metadata'])['fields']['override_previous_animation'] is True
+    # Partial call preserves untouched Molang fields.
+    assert ops.motion_properties(
+        anim_id=uid, name=action.name, group=action.blockblend_export_group,
+        loop=animlib.entry_for_id(arm, uid)['loop'],
+    ) == {'FINISHED'}
+    assert animlib.entry_for_id(arm, uid)['anim_time_update'] == 'q.anim_time * 2'
+
+    # Pose markers <-> Bedrock events sync (including sub-frame preservation and clean status).
+    assert ops.anim_use(anim_id=short) == {'FINISHED'}
+    short_action = animlib.current_action(arm)
+    assert ops.anim_event(kind='sound_effects', seconds=0.125, effect='step') == {'FINISHED'}
+    assert ops.anim_event(kind='particle_effects', seconds=0.25, effect='dust') == {'FINISHED'}
+    assert ops.motion_save(anim_id=short) == {'FINISHED'}
+    assert status(short) == '已保存'
+    assert not action_ui.reconcile_event_markers(scene, arm, short_action)
+    assert status(short) == '已保存'
+    assert len(short_action.pose_markers) == 2
+    sound_marker = next(m for m in short_action.pose_markers if m.name.startswith('[音] '))
+    assert sound_marker.frame == 4  # 0.125s at 24fps from frame 1
+    particle_marker = next(m for m in short_action.pose_markers if m.name.startswith('[粒] '))
+    particle_marker.frame = 10  # 0.375s
+    assert action_ui.reconcile_event_markers(scene, arm, short_action)
+    fields_after_move = json.loads(short_action['blockblend_metadata'])['fields']
+    assert '0.125' in fields_after_move['sound_effects']  # untouched sub-frame precision kept!
+    assert '0.375' in fields_after_move['particle_effects']
+    particle_marker = next(m for m in short_action.pose_markers if m.name.startswith('[粒] '))
+    short_action.pose_markers.remove(particle_marker)
+    assert action_ui.reconcile_event_markers(scene, arm, short_action)
+    assert 'particle_effects' not in json.loads(short_action['blockblend_metadata'])['fields']
+
     print('MOTION LIBRARY PASS', bpy.app.version_string)
 
 
