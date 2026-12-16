@@ -19,6 +19,13 @@ _icons = None
 _indices = {}
 
 
+def directory_label(path):
+    """Use the component name for pack roots in the picker and its menu."""
+    if path.name.lower() in {'rp', 'resource_pack', 'resource_packs'} and path.parent.name:
+        return path.parent.name
+    return path.name or str(path)
+
+
 def root(scene):
     if not scene.blockblend_directory:
         raise ValueError('请先选择工作目录')
@@ -77,6 +84,7 @@ class BlockBlendWorkspaceItem(bpy.types.PropertyGroup):
 class BLOCKBLEND_OT_scan_models(bpy.types.Operator):
     bl_idname = 'blockblend.scan_models'
     bl_label = '扫描工作目录'
+    bl_description = '重新扫描当前目录，更新模型、贴图和动画列表'
 
     def execute(self, context):
         scene = context.scene

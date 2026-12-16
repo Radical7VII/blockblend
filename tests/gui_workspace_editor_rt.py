@@ -8,6 +8,7 @@ import sys
 import tempfile
 import traceback
 from types import SimpleNamespace
+from unittest.mock import patch
 import bpy
 from bpy_extras.view3d_utils import location_3d_to_region_2d
 
@@ -38,6 +39,69 @@ def send(event, values, ctrl=False, index=2):
     window.event_simulate(type='MOUSEMOVE', value='NOTHING', **coords)
     for value in values:
         window.event_simulate(type=event, value=value, ctrl=ctrl, **coords)
+
+
+def check_directory_picker(alternative):
+    window, area, region, state = regions()
+    scene = window.scene
+    original = scene.blockblend_directory
+    scene.blockblend_model_search = 'test13'
+    scale = bpy.context.preferences.system.ui_scale
+    arrow, refresh = state.left-37, state.left-18
+
+    def send_at(event, value, x=arrow, y=18):
+        window.event_simulate(type=event, value=value, x=region.x+round(x*scale),
+                              y=region.y+region.height-round(y*scale))
+
+    def click(x, y=18):
+        send_at('MOUSEMOVE', 'NOTHING', x, y)
+        send_at('LEFTMOUSE', 'PRESS', x, y)
+        send_at('LEFTMOUSE', 'RELEASE', x, y)
+
+    # Never let the button-up event that opens the menu choose a directory.
+    source = editor.ui.workspace
+    with patch.object(source, 'scan', wraps=source.scan) as scan:
+        yield .25
+        click(65)
+        yield .4
+        send_at('ESC', 'PRESS', 65)
+        send_at('ESC', 'RELEASE', 65)
+        yield .25
+        send_at('LEFTMOUSE', 'PRESS', refresh)
+        send_at('LEFTMOUSE', 'RELEASE', arrow)
+        yield .25
+        assert bpy.ops.blockblend.asset_directory(directory=original+'/') == {'FINISHED'}
+        assert scene.blockblend_model_search == 'test13'
+        assert scene.blockblend_directory == original
+        scan.assert_not_called()
+
+        send_at('MOUSEMOVE', 'NOTHING')
+        send_at('LEFTMOUSE', 'PRESS')
+        yield .3
+        send_at('LEFTMOUSE', 'RELEASE')
+        yield .65
+        scan.assert_not_called()
+        assert scene.blockblend_model_search == 'test13'
+        # A separate click on the second row must still reach the open menu.
+        click(arrow-16, 38)
+        yield .5
+        scan.assert_called_once_with(alternative.resolve())
+        assert scene.blockblend_directory == str(alternative)
+        assert len(scene.blockblend_models) == 1
+        click(refresh)
+        yield .5
+        assert scan.call_count == 2
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            assert bpy.ops.blockblend.asset_directory('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+        yield .9
+        picker, browser = next((w, a) for w in bpy.context.window_manager.windows
+                               for a in w.screen.areas if a.type == 'FILE_BROWSER')
+        with bpy.context.temp_override(window=picker, area=browser,
+                                       region=next(r for r in browser.regions if r.type == 'WINDOW')):
+            bpy.ops.file.cancel()
+        yield .4
+        assert scan.call_count == 2 and scene.blockblend_directory == str(alternative)
+    print('DIRECTORY PICKER PASS')
 
 
 def run():
@@ -184,6 +248,7 @@ def run():
         assert scene.blockblend_directory == tmp.name
         assert regions()[3].catalog.counts['entity'] == 33
         assert list(bpy.context.preferences.filepaths.asset_libraries.keys()) == libraries
+        yield from check_directory_picker(directory)
     finally:
         editor._prefs = old_prefs
     print('DIRECT EDITOR PASS')

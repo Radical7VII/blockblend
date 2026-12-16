@@ -129,6 +129,7 @@ class BLOCKBLEND_OT_open_editor(bpy.types.Operator):
 class BLOCKBLEND_OT_asset_directory(bpy.types.Operator):
     bl_idname = 'blockblend.asset_directory'
     bl_label = '选择组件目录'
+    bl_description = '浏览文件夹，确认新目录后扫描其中的模型'
     directory: bpy.props.StringProperty(subtype='DIR_PATH')
 
     def invoke(self, context, event):
@@ -137,8 +138,7 @@ class BLOCKBLEND_OT_asset_directory(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
-        context.scene.blockblend_directory = self.directory
-        return bpy.ops.blockblend.scan_models()
+        return bpy.ops.blockblend.library_switch(path=self.directory)
 
 
 class BLOCKBLEND_OT_library_switch(bpy.types.Operator):
@@ -146,11 +146,22 @@ class BLOCKBLEND_OT_library_switch(bpy.types.Operator):
     bl_label = '切换组件目录'
     path: bpy.props.StringProperty(options={'SKIP_SAVE'})
 
+    @classmethod
+    def description(cls, context, properties):
+        return f'切换组件目录并扫描模型\n{bpy.path.abspath(properties.path)}'
+
     def execute(self, context):
-        if not Path(bpy.path.abspath(self.path)).is_dir():
+        scene = context.scene
+        directory = Path(bpy.path.abspath(self.path))
+        if not self.path or not directory.is_dir():
             self.report({'WARNING'}, '目录不可用，请重新选择组件目录')
             return {'CANCELLED'}
-        context.scene.blockblend_directory = self.path
+        if scene.blockblend_directory and directory == Path(bpy.path.abspath(scene.blockblend_directory)):
+            # A manually typed path may still be waiting for its first scan.
+            if scene.blockblend_models or scene.blockblend_scan_status:
+                return {'FINISHED'}
+        else:
+            scene.blockblend_directory = self.path
         return bpy.ops.blockblend.scan_models()
 
 
@@ -163,11 +174,19 @@ class BLOCKBLEND_MT_asset_library(bpy.types.Menu):
         for arm in scene.objects:
             if arm.type == 'ARMATURE' and ui.LINK in arm:
                 paths.append(json.loads(arm[ui.LINK])['key'][0])
-        for path in dict.fromkeys(p for p in paths if p):
-            op = layout.operator('blockblend.library_switch', text=Path(path).name or path,
-                                 icon='CHECKMARK' if path == scene.blockblend_directory else 'FILE_FOLDER')
-            op.path = path
-        if any(paths):
+        seen = set()
+        for path in filter(None, paths):
+            directory = Path(bpy.path.abspath(path))
+            if directory in seen:
+                continue
+            seen.add(directory)
+            name = ui.directory_label(directory)
+            if path == scene.blockblend_directory:
+                layout.label(text=name, icon='CHECKMARK', translate=False)
+            else:
+                layout.operator('blockblend.library_switch', text=name, icon='FILE_FOLDER',
+                                translate=False).path = path
+        if seen:
             layout.separator()
         layout.operator_context = 'INVOKE_DEFAULT'
         layout.operator('blockblend.asset_directory', text='选择组件目录…', icon='FILE_FOLDER')
@@ -722,12 +741,12 @@ class BLOCKBLEND_OT_catalog_event(bpy.types.Operator):
             redraw(context)
             return bpy.ops.wm.call_menu(name='BLOCKBLEND_MT_asset_catalog' if x < view.left else 'BLOCKBLEND_MT_asset')
         elif event.type == 'LEFTMOUSE':
-            if kind == 'library':
-                if not scene.blockblend_directory:
-                    return bpy.ops.blockblend.asset_directory('INVOKE_DEFAULT')
-                return bpy.ops.wm.call_menu(name='BLOCKBLEND_MT_asset_library')
-            if kind == 'refresh':
-                return bpy.ops.blockblend.scan_models() if scene.blockblend_directory else bpy.ops.blockblend.asset_directory('INVOKE_DEFAULT')
+            if kind in {'library', 'refresh'}:
+                # A menu opened on PRESS consumes that same click's RELEASE
+                # as a selection of whichever row lies under the pointer.
+                self.task = kind
+                context.window_manager.modal_handler_add(self)
+                return {'RUNNING_MODAL'}
             if kind == 'catalog':
                 scene.blockblend_asset_catalog = target
                 view.scroll = 0
@@ -797,6 +816,18 @@ class BLOCKBLEND_OT_catalog_event(bpy.types.Operator):
             return {'CANCELLED'}
         if event.type not in {'MOUSEMOVE', 'LEFTMOUSE'}:
             return {'PASS_THROUGH'} if event.type == 'TIMER' else {'RUNNING_MODAL'}
+        if self.task in {'library', 'refresh'}:
+            if event.type != 'LEFTMOUSE' or event.value != 'RELEASE':
+                return {'RUNNING_MODAL'}
+            if _view(context).hit(*_xy(context, event)) != (self.task, None):
+                return {'CANCELLED'}
+            if not context.scene.blockblend_directory:
+                bpy.ops.blockblend.asset_directory('INVOKE_DEFAULT')
+            elif self.task == 'library':
+                bpy.ops.wm.call_menu(name='BLOCKBLEND_MT_asset_library')
+            else:
+                return bpy.ops.blockblend.scan_models()
+            return {'FINISHED'}
         if self.task != 'item':
             view = _view(context)
             x, y = _xy(context, event)

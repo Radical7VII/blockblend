@@ -200,10 +200,7 @@ class Canvas:
         self.rect(8, y-1, v.left-16, 22, edge, 4)
         bg = mix(button.inner, button.text, .12) if v.hover == ('library', None) else button.inner
         self.rect(9, y, v.left-37, 20, bg, 3)
-        path = Path(scene.blockblend_directory)
-        directory = path.name or scene.blockblend_directory or '选择组件目录'
-        if path.name.lower() in {'rp', 'resource_pack', 'resource_packs'} and path.parent.name:
-            directory = path.parent.name
+        directory = ui.directory_label(Path(scene.blockblend_directory)) if scene.blockblend_directory else '选择组件目录'
         self.text(15, y+6, directory, v.left-65, left=True, color=button.text)
         self.chevron(v.left-37, y+10, button.text)
         tool = self.widgets.wcol_tool
