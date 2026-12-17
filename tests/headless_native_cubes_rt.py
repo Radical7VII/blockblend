@@ -4,6 +4,7 @@ blender -b --factory-startup --python-exit-code 1 -P tests/headless_native_cubes
 """
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import json
 import math
 import sys
@@ -28,6 +29,21 @@ def export(root, stem, kind, suffix):
     path = root / (stem + suffix)
     assert bpy.ops.blockblend.export_asset(kind=kind, filepath=str(path)) == {'FINISHED'}
     return json.loads(path.read_text())
+
+
+def check_export_dialog(root):
+    operator = bpy.ops.blockblend.export_asset.get_rna_type()
+    assert operator.name == 'Export'
+    assert operator.properties['check_existing'].default
+    for kind, suffix in asset_io.SUFFIXES.items():
+        op = SimpleNamespace(kind=kind, filepath=str(root / 'Cube.001'))
+        assert ui.BlockBlendExport.check(op, bpy.context)
+        assert op.filepath == str(root / ('Cube.001' + suffix))
+        assert not ui.BlockBlendExport.check(op, bpy.context)
+    for kind in ('png', 'batch'):
+        op = SimpleNamespace(kind=kind, filepath=str(root))
+        assert not ui.BlockBlendExport.check(op, bpy.context)
+        assert op.filepath == str(root)
 
 
 def world(obj):
@@ -260,6 +276,7 @@ def import_action(root, mode):
 bpy.ops.wm.read_factory_settings(use_empty=False)
 bpy.ops.preferences.addon_enable(module='blender_addon')
 with TemporaryDirectory() as directory:
+    check_export_dialog(Path(directory))
     standalone(Path(directory))
     rigged(Path(directory))
     for mode in ('QUATERNION', 'XYZ', 'AXIS_ANGLE'):

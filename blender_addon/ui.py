@@ -1881,9 +1881,10 @@ _EXPORT_KINDS = (('geo', '模型 .geo.json'), ('current', '当前动作 .animati
 
 class BlockBlendExport(bpy.types.Operator):
     bl_idname = "blockblend.export_asset"
-    bl_label = "导出 / 按上次路径重新导出"
-    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
-    directory: bpy.props.StringProperty(subtype='DIR_PATH')
+    bl_label = "Export"
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
+    directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'SKIP_SAVE'})
+    check_existing: bpy.props.BoolProperty(default=True, options={'HIDDEN', 'SKIP_SAVE'})
     kind: bpy.props.StringProperty(default='geo', options={'HIDDEN'})
     repeat_last: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
     group: bpy.props.StringProperty(name="分组", options={'SKIP_SAVE'})
@@ -1938,11 +1939,24 @@ class BlockBlendExport(bpy.types.Operator):
             self.group = action.blockblend_export_group if action else 'default'
         if self.kind in asset_io.SUFFIXES:
             stem = self.group or (action.name if self.kind in ('current', 'hitbox') and action else arm.name)
-            self.filepath = previous or bpy.path.clean_name(stem) + asset_io.SUFFIXES[self.kind]
+            self.filepath = self.filepath or previous or bpy.path.clean_name(stem) + asset_io.SUFFIXES[self.kind]
         else:
-            self.directory = previous or ""
+            self.check_existing = False
+            self.directory = self.directory or previous or ""
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
+
+    def check(self, context):
+        # Let Blender check the actual output name, including compound suffixes.
+        from . import asset_io
+        suffix = asset_io.SUFFIXES.get(self.kind)
+        if not suffix or not self.filepath or self.filepath.endswith(('/', '\\')):
+            return False
+        path = bpy.path.ensure_ext(self.filepath, suffix)
+        if path == self.filepath:
+            return False
+        self.filepath = path
+        return True
 
     def execute(self, context):
         from . import asset_io, native_export
@@ -1958,8 +1972,8 @@ class BlockBlendExport(bpy.types.Operator):
         if not path:
             self.report({'ERROR'}, "请选择导出路径")
             return {'CANCELLED'}
-        if suffix and not path.lower().endswith(suffix):
-            path += suffix
+        if suffix:
+            path = bpy.path.ensure_ext(path, suffix)
         bounds = (*scene.blockblend_bounds, scene.blockblend_offset) if scene.blockblend_manual_bounds else None
         directory = arm.blockblend_hitbox_dir if subject is None and self.kind in _PAIRED_EXPORTS else ""
         group = None
