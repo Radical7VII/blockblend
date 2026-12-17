@@ -496,7 +496,6 @@ def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
     panel = types.SimpleNamespace(layout=layout)
     ui.BlockBlendPanel.draw(panel, context)
     layout.template_list.assert_not_called()
-    layout.operator.assert_any_call("blockblend.open_asset_editor", text="组件资产编辑器", icon='ASSET_MANAGER')
     assert model_ui.BlockBlendModelPanel.poll(context)
     model_ui.BlockBlendModelPanel.draw(panel, context)
     layout.prop.assert_any_call(cube, "blockblend_cube_inflate", text="外扩 (px)")
@@ -506,8 +505,9 @@ def test_viewport_panel_limits_animation_to_summary_and_exposes_tools(ui):
     assert ui.BlockBlendExportPanel.poll(context)
     ui.BlockBlendExportPanel.draw(panel, context)
     operators = [call.args[0] for call in layout.mock_calls if call[0].endswith('operator')]
-    assert not {'blockblend.import_json', 'blockblend.import_animation'}.intersection(operators)
-    for name in ('texture_template', 'mirror_selected', 'open_action_editor'):
+    assert not {'blockblend.import_json', 'blockblend.import_animation',
+                'blockblend.open_asset_editor', 'blockblend.open_action_editor'}.intersection(operators)
+    for name in ('texture_template', 'mirror_selected'):
         assert operators.count('blockblend.' + name) == 1
     assert operators.count('blockblend.export_asset') == 1
     assert not any(call.args[1] == 'blockblend_sync_camera' for call in layout.prop.call_args_list)

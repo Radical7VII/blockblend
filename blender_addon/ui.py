@@ -385,7 +385,6 @@ class BlockBlendPanel(bpy.types.Panel):
         layout = self.layout
         scene = context.scene
         arm = _animation_rig(context)
-        layout.operator("blockblend.open_asset_editor", text="组件资产编辑器", icon='ASSET_MANAGER')
         if getattr(scene, 'blockblend_active_armature', None) and 'blockblend_workspace_source' in scene.blockblend_active_armature:
             from .workspace_ui import draw_active
             draw_active(layout, scene)
@@ -401,7 +400,6 @@ class BlockBlendPanel(bpy.types.Panel):
                 _draw_managed_model(layout, scene, arm)
             else:
                 layout.label(text=arm.name, icon='ARMATURE_DATA')
-        layout.operator("blockblend.open_action_editor", text="打开动作编辑器", icon='ACTION')
         obj = context.object
         if getattr(obj, "type", None) == 'EMPTY' and exporter_hitbox.is_marker(obj):
             _draw_marker(layout.box(), obj)
