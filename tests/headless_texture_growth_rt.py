@@ -127,6 +127,55 @@ def duplicate_and_scale(root):
     check([a, b], (64, 64), 2)
 
 
+def canvas_modes(root):
+    obj = cube((3, 4, 2))
+    preview = texture_template.plan(None, [obj], sizing='SQUARE', measure=True)
+    assert preview.pixels is None and preview.size == (10, 10)
+    image = build(obj, scope='SELECTED', square=True)
+    assert canvas.settings(image)['sizing'] == 'SQUARE'
+    check([obj], preview.size)
+    assert not canvas.read(image)[6:].any()
+
+    for density in (1, 2, 4, 8, 16, 32):
+        image = build(obj, scope='SELECTED', power_of_two=True, density=str(density))
+        assert canvas.settings(image)['sizing'] == 'POWER'
+        check([obj], (16*density,)*2, density)
+
+    build(obj, scope='SELECTED', sizing='SQUARE', density='32')
+    check([obj], (320, 320), 32)
+    name, file = obj.name, str(root / 'square.blend')
+    bpy.ops.wm.save_as_mainfile(filepath=file)
+    bpy.ops.wm.open_mainfile(filepath=file)
+    obj = bpy.data.objects[name]
+    assert canvas.settings(canvas.face_image(obj))['sizing'] == 'SQUARE'
+    obj.blockblend_pixel_size = (5, 4, 2)
+    check([obj], (448, 448), 32)
+    select(obj)
+    for kind in ('bbmodel', 'geo'):
+        path = root / ('square.bbmodel' if kind == 'bbmodel' else 'square.geo.json')
+        assert bpy.ops.blockblend.export_asset(kind=kind, filepath=str(path)) == {'FINISHED'}
+        data = json.loads(path.read_text())
+        if kind == 'bbmodel':
+            assert data['resolution'] == {'width': 14, 'height': 14}
+            tex, = data['textures']
+            assert (tex['width'], tex['height']) == (448, 448)
+        else:
+            desc = data['minecraft:geometry'][0]['description']
+            assert (desc['texture_width'], desc['texture_height']) == (14, 14)
+
+    # Direct append must retain both options even without opening the dialog.
+    bpy.ops.object.duplicate()
+    copy = bpy.context.object
+    image = build(copy)
+    assert canvas.settings(image)['sizing'] == 'SQUARE'
+    check([obj, copy], (448, 448), 32)
+    obj.blockblend_pixel_size = (6, 5, 4)
+    for options, expected in [({'step16': True}, 48), ({'power': False}, 48),
+                              ({'power': True}, 64), ({'power_of_two': True}, 64)]:
+        build(obj, scope='SELECTED', density='2', **options)
+        check([obj], (expected,)*2, 2)
+
+
 def blue_template():
     obj = cube()
     # Recreate the old faulty result: all the UVs sampled the north face,
@@ -237,9 +286,10 @@ blender_addon.register()
 try:
     with TemporaryDirectory() as folder:
         duplicate_and_scale(Path(folder))
+        canvas_modes(Path(folder))
     blue_template()
     paint()
     bounds_and_styles()
-    print('PASS: tight UV growth and shrink, HD, legacy blue repair, painted areas and roundtrip')
+    print('PASS: canvas modes, six densities, UV growth and shrink, legacy blue repair, paint and roundtrip')
 finally:
     blender_addon.unregister()

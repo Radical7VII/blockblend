@@ -7,7 +7,6 @@ from . import box_uv, cube_render
 
 RESOLUTION = 'blockblend_uv_size'
 TEMPLATE = 'blockblend_template'
-SIZING = {'TIGHT': None, 'POWER': True, 'STEP16': False}
 
 
 def _digest(rgba):
@@ -16,15 +15,28 @@ def _digest(rgba):
 
 def settings(image):
     props = image.get(TEMPLATE, {})
+    sizing = props.get('sizing')
     return dict(style=props.get('style', 'GUIDE'), color=tuple(props.get('color', (255,)*4)),
-                power=SIZING.get(props.get('sizing')), padding=bool(props.get('padding')))
+                sizing=sizing if sizing in box_uv.SIZING_MODES else 'TIGHT', padding=bool(props.get('padding')))
+
+
+def pixel_density(image, size=None):
+    """Return a supported, uniform PNG-to-UV scale or None for unmatched images."""
+    if size is None:
+        size = image.get(RESOLUTION, ())
+    if len(size) != 2 or min(size) <= 0:
+        return None
+    density = int(image.size[0] // size[0])
+    if density in box_uv.DENSITIES and tuple(n*density for n in size) == tuple(image.size):
+        return density
+    return None
 
 
 def mark_template(image, pixels, clean, *, style='GUIDE', color=(255, 255, 255, 255),
-                  power=None, padding=False, **_):
+                  sizing=None, power=None, padding=False, **_):
     # A packed PNG becomes a normal editable Blender image. is_dirty alone
     # cannot distinguish the original guide from a saved Texture Paint edit.
-    sizing = next(k for k, v in SIZING.items() if v == power)
+    sizing = box_uv.sizing_mode(sizing, power)
     image[TEMPLATE] = dict(style=style, color=list(color), sizing=sizing, padding=padding,
                            digest=_digest(pixels) if clean else '')
 

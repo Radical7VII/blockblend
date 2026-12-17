@@ -18,6 +18,20 @@ PALETTE = {
 }
 MAX_PIXELS = 4096
 SIDES = tuple(PALETTE)
+# Blender stores the number of PNG pixels per UV unit. Blockbench labels
+# the same presets in pixels per 16-unit block.
+DENSITIES = (1, 2, 4, 8, 16, 32)
+BLOCKBENCH_SIZES = ('POWER', 'STEP16')
+SIZING_MODES = ('TIGHT', 'SQUARE', *BLOCKBENCH_SIZES)
+
+
+def sizing_mode(sizing=None, power=None):
+    """Accept legacy power=True/False scripts and explicit canvas policies."""
+    if sizing is None:
+        return 'TIGHT' if power is None else ('POWER' if power else 'STEP16')
+    if sizing not in SIZING_MODES:
+        raise ValueError('画布尺寸选项无效')
+    return sizing
 
 
 def bounds(rect):
@@ -117,7 +131,7 @@ class Packer:
         if u <= x or v <= y:
             return
         if max(u, v) > self.limit:
-            raise ValueError('贴图超出尺寸限制，请降低倍率或分批展开')
+            raise ValueError('贴图超出尺寸限制，请降低像素密度或分批展开')
         self.width, self.height = max(self.width, u), max(self.height, v)
         bits = ((1 << (u-x+self.pad))-1) << x
         if len(self.rows) < v + self.pad:
@@ -137,7 +151,7 @@ class Packer:
     def place(self, w, h):
         w, h = int(w), int(h)
         if min(w, h) <= 0 or max(w, h) > self.limit:
-            raise ValueError('UV 尺寸无效或超出贴图限制，请降低倍率')
+            raise ValueError('UV 尺寸无效或超出贴图限制，请降低像素密度')
         best = None
         for y in range(min(self.limit-h, len(self.rows))+1):
             if best and y > best[0]:
@@ -150,21 +164,18 @@ class Packer:
             if best is None or order < best:
                 best, pos = order, (x, y)
         if best is None:
-            raise ValueError('贴图无法容纳所有方块，请降低倍率或减少选区')
+            raise ValueError('贴图无法容纳所有方块，请降低像素密度或减少选区')
         x, y = pos
         self.reserve((x, y, x+w, y+h))
         return pos
 
 
-def arrange(parts, *, density=1, power=None, padding=False, reserved=(), minimum=(0, 0),
+def arrange(parts, *, density=1, sizing=None, power=None, padding=False, reserved=(), minimum=(0, 0),
             preferred=None):
-    """Pack UV units before applying the physical pixel multiplier.
-
-    None crops each axis to the occupied footprint. True and False reproduce
-    Blockbench's square power-of-two and 16-pixel step modes respectively.
-    """
-    if density not in (1, 2, 4, 8, 16):
-        raise ValueError('贴图倍率无效')
+    """Pack once in UV units, then size the canvas without stretching any face."""
+    sizing = sizing_mode(sizing, power)
+    if density not in DENSITIES:
+        raise ValueError('像素密度无效')
     allocator = Packer(MAX_PIXELS // density, padding)
     for rect in reserved:
         allocator.reserve(rect)
@@ -188,13 +199,16 @@ def arrange(parts, *, density=1, power=None, padding=False, reserved=(), minimum
         if part.box:
             offsets[part.key] = (dx, dy)
     size = (max(1, allocator.width, minimum[0]), max(1, allocator.height, minimum[1]))
-    n = max(size) * density
-    if power is None and n <= MAX_PIXELS:
-        return size, mapping, offsets
-    rounded = max(16, 1 << (n-1).bit_length()) if power else max(16, (n+15)//16*16)
-    if rounded > MAX_PIXELS:
-        raise ValueError('生成的贴图大于 4096 px，请降低倍率')
-    return (rounded // density,)*2, mapping, offsets
+    if sizing == 'SQUARE':
+        size = (max(size),)*2
+    elif sizing in BLOCKBENCH_SIZES:
+        # Blockbench rounds in physical pixels, then derives the UV grid.
+        n = max(size) * density
+        edge = 1 << (n-1).bit_length() if sizing == 'POWER' else (n+15)//16*16
+        size = (max(16, edge)//density,)*2
+    if max(size)*density > MAX_PIXELS:
+        raise ValueError('生成的贴图大于 4096 px，请降低像素密度')
+    return size, mapping, offsets
 
 
 def pack(parts, *, power=True, **options):

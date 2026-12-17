@@ -36,6 +36,31 @@ def test_desktop_template(density, power, padding, edge, sha):
     assert hashlib.sha256(canvas).hexdigest() == sha
 
 
+@pytest.mark.parametrize('preset,sizing,pixels,sha', [
+    # Blockbench 5.2.4, one 3 x 4 x 2 box, six Pixel Density presets, no padding.
+    (16, 'POWER', 16, 'a4ebb811c93f8bf7127516bfa3779ca80501a807613df95ee4e6311a7ceb13d5'),
+    (16, 'STEP16', 16, 'a4ebb811c93f8bf7127516bfa3779ca80501a807613df95ee4e6311a7ceb13d5'),
+    (32, 'POWER', 32, 'fda439fd0c9df350b09bf3037f5ee86b6c3c660fc18685db1a20a118b6ac6629'),
+    (32, 'STEP16', 32, 'fda439fd0c9df350b09bf3037f5ee86b6c3c660fc18685db1a20a118b6ac6629'),
+    (64, 'POWER', 64, '1995d58646d6eb3ecdef13fb70b9e422a7d752e49a3aafb4947e8c34ab975785'),
+    (64, 'STEP16', 48, '76e81b79afb0f87340c0893b05f4b11bd2ec1e06822777df39a86e16b187be4e'),
+    (128, 'POWER', 128, 'aae31045de61d76ae3e6fb47346e6779aec3db596ec590a496dd63c744956f5c'),
+    (128, 'STEP16', 80, '9aa5a6367cadf89c1c8d3bd0a510ec2e7f4b9fdd25824f6bb73c7c71f28e6707'),
+    (256, 'POWER', 256, 'be9fa0f72176f918c7bfbc04c5980b2af124c47eb5e3c0abbf21c41e974a1a43'),
+    (256, 'STEP16', 160, 'c2674a9067760ad7e3ba9210127dc1ff93b2d621b0daf8224f974ccef450e112'),
+    (512, 'POWER', 512, '456abd53bcc27d70c102a9cf26bf3378085d761d97da1657c0488aa13cbf5453'),
+    (512, 'STEP16', 320, '4724bf5d259c134078bc812bfdf3dd94dd779b4d1448e5d327e45218f19d3f2c'),
+])
+def test_desktop_density_presets(preset, sizing, pixels, sha):
+    density = preset // 16
+    size, layout, _ = uv.arrange(uv.islands('box', (3, 4, 2)), density=density, sizing=sizing)
+    assert size == (pixels//density,)*2
+    canvas = np.zeros((pixels, pixels, 4), np.uint8)
+    for side, rect in layout['box'].items():
+        uv.paint_guide(canvas, side, rect, density)
+    assert hashlib.sha256(canvas).hexdigest() == sha
+
+
 def test_signed_boxes_and_subpixel_protection():
     for size in [(-3.7, -5, -2), (.125, 4, 2), (0, 3, 4), (-4, 2, 1), (2, 4, 8)]:
         parts = uv.islands('x', size, mirror=True)
@@ -140,6 +165,34 @@ def test_tight_and_blockbench_canvases_use_same_two_nets(power, density, expecte
         for s, rect in group.items():
             left, top, right, bottom = uv.bounds(rect)
             assert 0 <= left < right <= size[0] and 0 <= top < bottom <= size[1], s
+
+
+@pytest.mark.parametrize('dimensions,footprint', [
+    ((29, 25, 20), (98, 45)), ((2, 30, 1), (6, 31)), ((1, 1, 1), (4, 2)),
+])
+@pytest.mark.parametrize('density', (1, 2, 4, 8, 16, 32))
+def test_square_and_power_of_two_preserve_face_texels(dimensions, footprint, density):
+    parts = uv.islands('box', dimensions)
+    tight, layout, offsets = uv.arrange(parts, density=density)
+    assert tight == footprint
+    physical = max(footprint)*density
+    for mode, pixels in [('SQUARE', physical), ('POWER', max(16, 1 << (physical-1).bit_length())),
+                         ('STEP16', (physical+15)//16*16)]:
+        size, faces, positions = uv.arrange(parts, density=density, sizing=mode)
+        assert size == (pixels//density,)*2
+        assert faces == layout and positions == offsets
+
+
+def test_square_includes_reserved_area_and_honors_maximum_pixels():
+    parts = uv.islands('box', (3, 3, 3))
+    size, _, _ = uv.arrange(parts, sizing='SQUARE', reserved=[(0, 67, 5, 68)])
+    assert size == (68, 68)
+    assert uv.arrange(parts, sizing='SQUARE', minimum=(60, 33))[0] == (60, 60)
+    assert uv.arrange(parts, sizing='POWER', density=32, minimum=(128, 0))[0] == (128, 128)
+    with pytest.raises(ValueError):
+        uv.arrange(parts, sizing='SQUARE', density=32, minimum=(0, 129))
+    with pytest.raises(ValueError):
+        uv.arrange(parts, sizing='INVALID')
 
 
 def test_proposed_placement_respects_padding_peers_and_limit():

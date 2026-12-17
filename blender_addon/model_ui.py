@@ -115,6 +115,20 @@ class BlockBlendBoxMode(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _set_square(props, enabled):
+    if not enabled:
+        props.sizing = 'TIGHT'
+    elif props.sizing == 'TIGHT':
+        props.sizing = 'SQUARE'
+
+
+def _set_rounding(props, enabled, mode):
+    if enabled:
+        props.sizing = mode
+    elif props.sizing == mode:
+        props.sizing = 'SQUARE'
+
+
 class BlockBlendTemplate(bpy.types.Operator):
     bl_idname = 'blockblend.texture_template'
     bl_label = '生成箱型 UV 与贴图'
@@ -125,8 +139,9 @@ class BlockBlendTemplate(bpy.types.Operator):
         ('ALL', '整个模型', '重排当前模型的所有方块，包含隐藏部件'),
         ('SELECTED', '选中方块', '仅为选中方块建图'),
         ('APPEND', '追加选中方块', '在已有单张贴图上追加，其他方块的像素坐标不动')))
-    density: bpy.props.EnumProperty(name='贴图倍率', items=tuple(
-        (str(n), f'{n}×', f'每 UV 单位对应 {n} 像素') for n in (1, 2, 4, 8, 16)))
+    density: bpy.props.EnumProperty(name='像素密度', items=tuple(
+        (str(n), f'{16*n}×', f'每格 {16*n} 像素，每个 UV 单位对应 {n} 个图像像素')
+        for n in box_uv.DENSITIES))
     style: bpy.props.EnumProperty(name='新面底色', items=(
         ('GUIDE', '六面彩色模板', 'Blockbench 方向色和一像素描边'),
         ('LINE', '仅描边', '面内透明'), ('SOLID', '纯色', '统一底色'),
@@ -134,10 +149,22 @@ class BlockBlendTemplate(bpy.types.Operator):
     color: bpy.props.FloatVectorProperty(name='底色', subtype='COLOR_GAMMA', size=3,
                                          default=(.85, .85, .85), min=0, max=1)
     padding: bpy.props.BoolProperty(name='方块间留一格', default=False)
-    sizing: bpy.props.EnumProperty(name='画布尺寸', items=(
+    # Store one policy for undo, redo and scripts. The controls below expose
+    # its flags without admitting conflicting combinations of rounding rules.
+    sizing: bpy.props.EnumProperty(name='画布尺寸', default='TIGHT', items=(
         ('TIGHT', '按实际占用', '宽高分别贴合 UV，去掉右侧和下方多余的透明区域'),
         ('POWER', 'Blockbench · 2 的幂', '正方形，按最长边向上取到 2 的幂，最小 16 像素'),
-        ('STEP16', 'Blockbench · 16 的倍数', '正方形，按最长边向上取到 16 的倍数')))
+        ('STEP16', 'Blockbench · 16 的倍数', '正方形，按最长边向上取到 16 的倍数'),
+        ('SQUARE', '正方形（1:1）', '按实际占用的长边补齐短边，不拉伸六面 UV')))
+    square: bpy.props.BoolProperty(name='正方形（1:1）', options={'SKIP_SAVE'},
+        description='按最长边补齐透明区域。关闭后按 UV 的实际宽高生成',
+        get=lambda p: p.sizing != 'TIGHT', set=_set_square)
+    power_of_two: bpy.props.BoolProperty(name='2 的幂（Blockbench）', options={'SKIP_SAVE'},
+        description='自动启用 1:1，PNG 边长向上取到 16、32、64、128 等，与 Blockbench 一致',
+        get=lambda p: p.sizing == 'POWER', set=lambda p, value: _set_rounding(p, value, 'POWER'))
+    step16: bpy.props.BoolProperty(name='16 的倍数', options={'SKIP_SAVE'},
+        description='自动启用 1:1，PNG 边长向上取到最近的 16 的倍数，与 2 的幂互斥',
+        get=lambda p: p.sizing == 'STEP16', set=lambda p, value: _set_rounding(p, value, 'STEP16'))
     # Accept scripts saved with the old power=True/False operator signature.
     power: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
     keep: bpy.props.BoolProperty(name='保留已有绘制', default=True,
@@ -155,16 +182,29 @@ class BlockBlendTemplate(bpy.types.Operator):
     def invoke(self, context, event):
         arm = current_arm(context)
         self.name = (arm or context.active_object).name + '.png'
+        cubes = _cubes(context, arm, 'SELECTED')
         if not arm:
-            cubes = _cubes(context, None, 'SELECTED')
-            self.scope = 'APPEND' if _atlas_peers(context, cubes) else 'SELECTED'
-            return context.window_manager.invoke_props_dialog(self, width=380)
-        self.scope = 'ALL'
-        self.reuse = True
-        selected = set(context.selected_objects)
-        if any(o in selected and not canvas.face_image(o) for o in _cubes(context, arm, 'SELECTED')):
-            if any(o not in selected and canvas.face_image(o) for o in _cubes(context, arm, 'ALL')):
-                self.scope = 'APPEND'
+            peers = _atlas_peers(context, cubes)
+            self.scope = 'APPEND' if peers else 'SELECTED'
+            members = peers or cubes
+        else:
+            self.reuse = True
+            members = _cubes(context, arm, 'ALL')
+            selected = set(cubes)
+            peers = [o for o in members if o not in selected and canvas.face_image(o)]
+            self.scope = 'APPEND' if peers and any(not canvas.face_image(o) for o in cubes) else 'ALL'
+            if self.scope == 'APPEND':
+                members = peers
+        # Restore the actual template's choices, even after reopening the .blend.
+        images = {canvas.face_image(o) for o in members} - {None}
+        if len(images) == 1:
+            image = images.pop()
+            if canvas.TEMPLATE in image and canvas.RESOLUTION in image:
+                if not any(self.properties.is_property_set(k, ghost=False) for k in ('sizing', 'power')):
+                    self.sizing = canvas.settings(image)['sizing']
+                density = canvas.pixel_density(image)
+                if density and not self.properties.is_property_set('density', ghost=False):
+                    self.density = str(density)
         return context.window_manager.invoke_props_dialog(self, width=380)
 
     def _options(self, context):
@@ -173,8 +213,13 @@ class BlockBlendTemplate(bpy.types.Operator):
         auto = not arm and not self.properties.is_property_set('scope')
         append = self.scope == 'APPEND'
         peers = _atlas_peers(context, objects) if not arm and (auto or append) else ()
-        power = self.power if self.properties.is_property_set('power') else canvas.SIZING[self.sizing]
-        options = dict(density=int(self.density), padding=self.padding, power=power, keep=self.keep,
+        sizing = self.sizing
+        if not self.properties.is_property_set('sizing'):
+            if self.properties.is_property_set('power'):
+                sizing = box_uv.sizing_mode(power=self.power)
+            elif append or peers:
+                sizing = None  # Inherit on direct operator calls without a dialog.
+        options = dict(density=int(self.density), padding=self.padding, sizing=sizing, keep=self.keep,
                        style=self.style, protect=self.protect, reuse=self.keep and self.reuse,
                        append=append or bool(peers), peers=peers,
                        color=(*[round(v*255) for v in self.color], 255))
@@ -190,10 +235,10 @@ class BlockBlendTemplate(bpy.types.Operator):
                 plan = texture_template.plan(arm, objects, measure=True, **options)
                 w, h = plan.size
                 d = plan.density
-                self._summary = f'UV {w} × {h}    ·    PNG {w*d} × {h*d} px    ·    {d}×'
+                self._summary = f'UV {w} × {h}    ·    PNG {w*d} × {h*d} px    ·    {16*d}×'
                 self._detail = f'箱型 {len(plan.offsets)}    逐面 {len(objects)-len(plan.offsets)}    共用 {len(plan.shared)}'
             except (ValueError, RuntimeError, MemoryError) as exc:
-                self._summary, self._detail = str(exc) or '内存不足，请降低贴图倍率', ''
+                self._summary, self._detail = str(exc) or '内存不足，请降低像素密度', ''
         box = self.layout.box()
         box.label(text=self._summary, icon='IMAGE_DATA' if self._detail else 'ERROR')
         if self._detail:
@@ -217,7 +262,10 @@ class BlockBlendTemplate(bpy.types.Operator):
         layout.prop(self, 'style')
         if self.style == 'SOLID':
             layout.prop(self, 'color')
-        layout.prop(self, 'sizing')
+        sizes = layout.column(align=True)
+        sizes.prop(self, 'square')
+        sizes.prop(self, 'power_of_two')
+        sizes.prop(self, 'step16')
         layout.prop(self, 'padding')
         layout.prop(self, 'keep')
         if self.keep:
@@ -233,7 +281,7 @@ class BlockBlendTemplate(bpy.types.Operator):
             arm, objects, options = self._options(context)
             image, template = texture_template.build(arm, objects, name=self.name, **options)
         except (ValueError, RuntimeError, MemoryError) as exc:
-            self.report({'ERROR'}, str(exc) or '内存不足，请降低贴图倍率')
+            self.report({'ERROR'}, str(exc) or '内存不足，请降低像素密度')
             return {'CANCELLED'}
         if context.active_object not in objects:
             if objects[0].visible_get():

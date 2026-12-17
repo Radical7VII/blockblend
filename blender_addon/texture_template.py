@@ -21,6 +21,7 @@ def clear_previews(_source=None):
 class Template:
     size: tuple
     density: int
+    sizing: str
     pixels: object
     layout: dict
     offsets: dict
@@ -89,9 +90,9 @@ def _atlas_info(objects):
     if len(sizes) != 1:
         raise ValueError('旧方块的 UV 尺寸不同，请统一后再追加')
     size = sizes.pop()
-    density = previous.size[0] // size[0]
-    if density not in (1, 2, 4, 8, 16) or tuple(n*density for n in size) != tuple(previous.size):
-        raise ValueError('追加需要等比整数倍率的底图')
+    density = canvas.pixel_density(previous, size)
+    if density is None:
+        raise ValueError('追加需要宽高使用同一档像素密度的底图')
     return previous, size, density
 
 
@@ -146,7 +147,7 @@ def _background(images, previous, size, density, objects, untouched, old, source
     return base, reserved
 
 
-def plan(arm, objects, *, density=1, padding=False, power=None, style='GUIDE',
+def plan(arm, objects, *, density=1, padding=False, sizing=None, power=None, style='GUIDE',
          color=(255, 255, 255, 255), keep=True, protect=True, append=False, reuse=None,
          peers=(), resize=None, measure=False, _images=None):
     if not objects:
@@ -170,10 +171,8 @@ def plan(arm, objects, *, density=1, padding=False, power=None, style='GUIDE',
     base = None
     if append or resize:
         previous, original_size, density = _atlas_info(pool if resize else untouched)
-        if append and power is not None:
-            # Blockbench append preserves the old canvas. Tight mode retains
-            # pixel coordinates but allows empty right/bottom margins to shrink.
-            minimum = original_size
+        if sizing is None and power is None:
+            sizing = canvas.settings(previous)['sizing']
     elif any(canvas.face_image(o) for o in untouched):
         raise ValueError('其他方块已有贴图。请使用「追加选中方块」，或选择整个模型')
     elif keep:
@@ -186,6 +185,10 @@ def plan(arm, objects, *, density=1, padding=False, power=None, style='GUIDE',
                 original_size = tuple(image[canvas.RESOLUTION])
                 if tuple(n*density for n in original_size) == tuple(image.size):
                     previous = image
+    sizing = box_uv.sizing_mode(sizing, power)
+    if append and sizing in box_uv.BLOCKBENCH_SIZES:
+        # Only Blockbench's rounded modes retain empty margins on append.
+        minimum = original_size
     parts, sources, seen, shared = [], {}, {}, {}
     old, preferred = {}, {}
     for obj in objects:
@@ -197,7 +200,7 @@ def plan(arm, objects, *, density=1, padding=False, power=None, style='GUIDE',
         if resize:
             before, offset = resize[obj]
             old[obj] = box_uv.box_faces(before, offset, mirror)
-            if untouched and power is not None:
+            if untouched and sizing in box_uv.BLOCKBENCH_SIZES:
                 preferred[key] = model_uv.resized_offset(offset, before, size, original_size)
         src, required = (_source(obj, refs, density, protect, images, old.get(obj))
                          if keep else ({}, {}))
@@ -220,7 +223,7 @@ def plan(arm, objects, *, density=1, padding=False, power=None, style='GUIDE',
     if previous:
         base, reserved = _background(images, previous, original_size, density, objects, untouched,
                                      old, sources, keep)
-    size, layout, offsets = box_uv.arrange(parts, density=density, padding=padding, power=power,
+    size, layout, offsets = box_uv.arrange(parts, density=density, padding=padding, sizing=sizing,
                                           reserved=reserved, minimum=minimum, preferred=preferred)
     clean = not any(sources.values()) and (not previous or images.guide(previous))
     pixels = None
@@ -240,7 +243,7 @@ def plan(arm, objects, *, density=1, padding=False, power=None, style='GUIDE',
     for key, (original, size_xyz, mirror) in shared.items():
         offsets[key] = offsets[original]
         layout[key] = box_uv.box_faces(size_xyz, offsets[key], mirror)
-    return Template(size, density, pixels, layout, offsets, previous, untouched, shared, clean)
+    return Template(size, density, sizing, pixels, layout, offsets, previous, untouched, shared, clean)
 
 
 def _replace_materials(objects, old, image):
@@ -276,6 +279,7 @@ def build(arm, objects, name='atlas.png', **settings):
                    if node.type == 'GROUP' and node.outputs[0].is_linked)
     previous_sizes = {o: model_uv.resolution(o) for o in template.untouched if canvas.face_image(o)}
     image = canvas.new_image(name, template.pixels, template.size, mode)
+    settings['sizing'] = template.sizing
     canvas.mark_template(image, template.pixels, template.clean, **settings)
     if settings.get('resize'):
         _replace_materials([*objects, *previous_sizes], template.previous, image)
@@ -386,7 +390,7 @@ def reflow(scene, changes):
                 if canvas.face_image(obj) == image and obj.data.users == 1:
                     mapping = box_uv.box_faces(before, offset, obj['blockblend_bb'].get('mirror'))
                     model_uv.write_uv(obj, mapping, model_uv.resolution(obj))
-            errors.append(str(exc) or '内存不足，请降低倍率')
+            errors.append(str(exc) or '内存不足，请降低像素密度')
     if errors:
         raise ValueError('已保留原 UV。' + '。'.join(errors))
 
